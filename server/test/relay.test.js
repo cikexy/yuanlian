@@ -1,0 +1,372 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { WebSocket } from 'ws';
+import { loadConfig } from '../src/config.js';
+import { createYuanLianServer } from '../src/index.js';
+
+const silentLogger = { info() {}, warn() {}, error() {} };
+
+class Client {
+  constructor(ws) {
+    this.ws = ws;
+    this.queue = [];
+    this.waiters = [];
+    this.closed = new Promise((resolve) => ws.on('close', (code, reason) => resolve({ code, reason: reason.toString() })));
+    ws.on('message', (data, isBinary) => {
+      const item = { data: isBinary ? Buffer.from(data) : data.toString('utf8'), isBinary };
+      if (!isBinary) item.json = JSON.parse(item.data);
+      const index = this.waiters.findIndex((waiter) => waiter.match(item));
+      if (index >= 0) {
+        const [waiter] = this.waiters.splice(index, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(item);
+      } else {
+        this.queue.push(item);
+      }
+    });
+    ws.on('error', () => {});
+  }
+
+  static async connect(url, options) {
+    const ws = new WebSocket(url, options);
+    const client = new Client(ws);
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('unexpected-response', (_req, res) => reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { statusCode: res.statusCode })));
+    });
+    return client;
+  }
+
+  next(match = () => true, timeout = 2000) {
+    const predicate = typeof match === 'string' ? (item) => item.json?.type === match : typeof match === 'function' ? match : () => true;
+    const index = this.queue.findIndex(predicate);
+    if (index >= 0) return Promise.resolve(this.queue.splice(index, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        match: predicate,
+        resolve,
+        timer: setTimeout(() => {
+          this.waiters = this.waiters.filter((w) => w !== waiter);
+          const error = new Error(`Timed out waiting for message; queued=${JSON.stringify(this.queue.map((q) => q.json || '<binary>'))}`);
+          error.stack = `${error.message}\n    at Client.next (${new Error().stack.split('\n').slice(2, 5).join('\n')}`;
+          reject(error);
+        }, timeout),
+      };
+      this.waiters.push(waiter);
+    });
+  }
+
+  async nextJson(type, timeout) {
+    const item = await this.next(type, timeout);
+    return item.json;
+  }
+
+  async nextBinary(timeout) {
+    const item = await this.next((m) => m.isBinary, timeout);
+    return item.data;
+  }
+
+  sendJson(payload) {
+    this.ws.send(JSON.stringify(payload));
+  }
+
+  sendBinary(data) {
+    this.ws.send(data, { binary: true });
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+async function makeServer(overrides = {}, dataDir) {
+  const dir = dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'yuanlian-test-'));
+  const config = loadConfig({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: dir,
+    logRequests: false,
+    ...overrides,
+  });
+  const app = createYuanLianServer(config, { logger: silentLogger });
+  const address = await app.start();
+  const base = `127.0.0.1:${address.port}`;
+  return {
+    app,
+    dir,
+    base,
+    controlUrl: (id) => `ws://${base}/ws/control?id=${encodeURIComponent(id)}`,
+    agentUrl: `ws://${base}/ws/agent`,
+    cleanup: async ({ keepDir = false } = {}) => {
+      await app.close();
+      if (!keepDir) fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function registerHost(env, overrides = {}) {
+  const client = await Client.connect(env.agentUrl);
+  client.sendJson({
+    type: 'register',
+    name: 'Test Mac',
+    platform: 'macos',
+    version: '0.1.0',
+    ...overrides,
+  });
+  const registered = await client.nextJson('registered');
+  return { client, id: registered.id, secret: registered.secret };
+}
+
+async function startSession(env, host, { password = 'secret-pass', name = 'Viewer' } = {}) {
+  const ctrl = await Client.connect(env.controlUrl(host.id));
+  const requesting = await ctrl.nextJson('requesting');
+  const incoming = await host.client.nextJson('incoming');
+  assert.equal(incoming.requestId, requesting.requestId);
+  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password });
+  const auth = await host.client.nextJson('auth');
+  assert.equal(auth.password, password);
+  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true });
+  const connected = await ctrl.nextJson('connected');
+  const peerConnected = await host.client.nextJson('peer_connected');
+  return { ctrl, requestId: requesting.requestId, connected, peerConnected };
+}
+
+test('registration issues a stable 9-digit ID and persists it across restarts', async () => {
+  const env = await makeServer();
+  const first = await registerHost(env);
+  assert.match(first.id, /^[1-9]\d{8}$/);
+  assert.ok(first.secret.length >= 24);
+  assert.equal(env.app.hub.stats().onlineHosts, 1);
+
+  // A parallel identity with the same secret reuses the ID and replaces the old socket.
+  const second = await registerHost(env, { id: first.id, secret: first.secret });
+  assert.equal(second.id, first.id);
+  assert.equal(second.secret, first.secret);
+  const oldClose = await first.client.closed;
+  assert.equal(oldClose.code, 4001);
+  assert.equal(env.app.hub.stats().onlineHosts, 1);
+
+  // Wrong secret must never be allowed to claim an existing ID.
+  const impostor = await registerHost(env, { id: first.id, secret: 'wrong-secret' });
+  assert.notEqual(impostor.id, first.id);
+
+  second.client.close();
+  impostor.client.close();
+  await env.cleanup({ keepDir: true });
+
+  const restarted = await makeServer({}, env.dir);
+  const again = await registerHost(restarted, { id: first.id, secret: first.secret });
+  assert.equal(again.id, first.id);
+  assert.equal(again.secret, first.secret);
+  assert.equal(restarted.app.registry.size(), 2);
+  again.client.close();
+  await restarted.cleanup();
+  fs.rmSync(env.dir, { recursive: true, force: true });
+});
+
+test('complete session: auth, frames, input, ping, busy rejection and host kick', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const { ctrl, requestId, connected, peerConnected } = await startSession(env, host);
+    assert.equal(connected.host.name, 'Test Mac');
+    assert.equal(connected.host.platform, 'macos');
+    assert.equal(peerConnected.requestId, requestId);
+    assert.equal(env.app.hub.stats().activeSessions, 1);
+
+    const frame = Buffer.concat([Buffer.from('YLF1'), Buffer.from([0, 0, 0, 1]), Buffer.from([0xff, 0xd8, 0xff, 0xd9])]);
+    host.client.sendBinary(frame);
+    assert.deepEqual(await ctrl.nextBinary(), frame);
+
+    ctrl.sendJson({ type: 'input', kind: 'mouse_move', x: 0.25, y: 0.75 });
+    const move = await host.client.nextJson('input');
+    assert.deepEqual(move, { type: 'input', kind: 'mouse_move', x: 0.25, y: 0.75 });
+
+    ctrl.sendJson({ type: 'input', kind: 'bogus', x: 1 });
+    ctrl.sendJson({ type: 'input', kind: 'text', text: '' });
+    ctrl.sendJson({ type: 'input', kind: 'key', code: 'KeyA', action: 'down' });
+    const key = await host.client.nextJson('input');
+    assert.equal(key.code, 'KeyA');
+
+    ctrl.sendJson({ type: 'ping', t: 12345 });
+    const ping = await host.client.nextJson('ping');
+    assert.equal(ping.t, 12345);
+    host.client.sendJson({ type: 'pong', t: 12345 });
+    const pong = await ctrl.nextJson('pong');
+    assert.equal(pong.t, 12345);
+
+    // A second viewer is rejected while a session is active.
+    const busy = await Client.connect(env.controlUrl(host.id));
+    const busyError = await busy.nextJson('error');
+    assert.equal(busyError.code, 'host_busy');
+    assert.equal((await busy.closed).code, 4005);
+
+    // Host ends the session: viewer is told and closed, host stays online.
+    host.client.sendJson({ type: 'kick' });
+    const kicked = await ctrl.nextJson((m) => m.json?.type === 'error');
+    assert.equal(kicked.code, 'disconnected_by_host');
+    assert.equal((await host.client.nextJson('kicked')).requestId, requestId);
+    assert.equal((await ctrl.closed).code, 4008);
+    assert.equal(env.app.hub.stats().activeSessions, 0);
+
+    // The host can accept a new viewer after kicking.
+    await startSession(env, host, { password: 'another-pass' });
+    assert.equal(env.app.hub.stats().activeSessions, 1);
+    host.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('wrong passwords are rejected and the viewer is closed after five failures', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const ctrl = await Client.connect(env.controlUrl(host.id));
+    const { requestId } = await ctrl.nextJson('requesting');
+    await host.client.nextJson('incoming');
+
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      ctrl.sendJson({ type: 'auth', requestId, password: `wrong-${attempt}` });
+      const auth = await host.client.nextJson('auth');
+      assert.equal(auth.password, `wrong-${attempt}`);
+      host.client.sendJson({ type: 'auth_result', requestId, ok: false, reason: '密码错误' });
+      const result = await ctrl.nextJson('auth_result');
+      assert.deepEqual(result, { type: 'auth_result', ok: false, reason: '密码错误' });
+    }
+
+    ctrl.close();
+    await host.client.nextJson('request_cancelled');
+    await ctrl.closed;
+
+    const ctrl2 = await Client.connect(env.controlUrl(host.id));
+    const req2 = await ctrl2.nextJson('requesting');
+    await host.client.nextJson('incoming');
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      ctrl2.sendJson({ type: 'auth', requestId: req2.requestId, password: 'nope' });
+      await host.client.nextJson('auth');
+      host.client.sendJson({ type: 'auth_result', requestId: req2.requestId, ok: false, reason: '密码错误' });
+      if (attempt < 5) await ctrl2.nextJson('auth_result');
+    }
+    const error = await ctrl2.nextJson('error');
+    assert.equal(error.code, 'auth_failed');
+    const closed = await ctrl2.closed;
+    assert.equal(closed.code, 4003);
+    const cancelled = await host.client.nextJson('request_cancelled');
+    assert.equal(cancelled.requestId, req2.requestId);
+    assert.equal(env.app.hub.stats().pending, 0);
+    host.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('disconnects in both directions propagate cleanly and free the host', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+
+    // Viewer leaves while paired -> host notified, can accept again.
+    const first = await startSession(env, host);
+    first.ctrl.close();
+    const peerDisconnected = await host.client.nextJson('peer_disconnected');
+    assert.equal(peerDisconnected.requestId, first.requestId);
+    assert.equal(env.app.hub.stats().activeSessions, 0);
+
+    // Host leaves while paired -> viewer receives host_offline and closes.
+    const second = await startSession(env, host);
+    host.client.close();
+    const error = await second.ctrl.nextJson('error');
+    assert.equal(error.code, 'host_offline');
+    assert.equal((await second.ctrl.closed).code, 4004);
+    assert.equal(env.app.hub.stats().onlineHosts, 0);
+    assert.equal(env.app.hub.stats().activeSessions, 0);
+
+    // New connections to the offline ID are rejected immediately.
+    const offline = await Client.connect(env.controlUrl(host.id));
+    assert.equal((await offline.nextJson('error')).code, 'host_offline');
+    assert.equal((await offline.closed).code, 4004);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('pending request cancellation is forwarded to the host and host replacement evicts the old session', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const waiting = await Client.connect(env.controlUrl(host.id));
+    const req = await waiting.nextJson('requesting');
+    await host.client.nextJson('incoming');
+    waiting.close();
+    const cancelled = await host.client.nextJson('request_cancelled');
+    assert.equal(cancelled.requestId, req.requestId);
+    assert.equal(env.app.hub.stats().pending, 0);
+
+    const session = await startSession(env, host);
+    const replacement = await registerHost(env, { id: host.id, secret: host.secret });
+    const err = await session.ctrl.nextJson('error');
+    assert.equal(err.code, 'host_reconnected');
+    assert.equal((await session.ctrl.closed).code, 4006);
+    assert.equal((await host.client.closed).code, 4001);
+    assert.equal(env.app.hub.stats().onlineHosts, 1);
+    replacement.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('invalid IDs, cross-origin browsers and abusive connection rates are rejected at the edge', async () => {
+  const env = await makeServer();
+  try {
+    const invalid = await Client.connect(env.controlUrl('abc'));
+    assert.equal((await invalid.nextJson('error')).code, 'invalid_id');
+
+    await assert.rejects(
+      Client.connect(env.controlUrl('123456789'), { origin: 'https://evil.example' }),
+      (error) => error.statusCode === 403,
+    );
+  } finally {
+    await env.cleanup();
+  }
+
+  const env2 = await makeServer({ controlConnectionsPerMinute: 2 });
+  try {
+    await assert.rejects(
+      Client.connect(env2.controlUrl('123456789'), { origin: 'https://evil.example' }),
+      (error) => error.statusCode === 403,
+    );
+    const first = await Client.connect(env2.controlUrl('123456789'));
+    assert.equal((await first.nextJson('error')).code, 'host_offline');
+    await first.closed;
+    const second = await Client.connect(env2.controlUrl('123456789'));
+    assert.equal((await second.nextJson('error')).code, 'host_offline');
+    await second.closed;
+    await assert.rejects(
+      Client.connect(env2.controlUrl('123456789')),
+      (error) => error.statusCode === 429,
+    );
+  } finally {
+    await env2.cleanup();
+  }
+});
+
+test('health endpoint reports version and live counters', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const response = await fetch(`http://${env.base}/api/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.onlineHosts, 1);
+    assert.equal(body.activeSessions, 0);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    host.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});

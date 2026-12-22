@@ -1,0 +1,755 @@
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::protocol;
+
+pub type State = Arc<Mutex<Shared>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Connecting { title: String, detail: String },
+    Connected { peer_name: String, platform: String },
+    Error { title: String, detail: String },
+}
+
+impl Status {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Status::Connected { .. })
+    }
+}
+
+pub struct FrameImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub struct Shared {
+    pub status: Status,
+    pub attempt: u64,
+    pub frame: Option<Arc<FrameImage>>,
+    /// Incremented for every decoded frame; the UI uses it to detect new frames.
+    pub frame_gen: u64,
+    pub rtt_ms: Option<u32>,
+}
+
+pub fn new_state() -> State {
+    Arc::new(Mutex::new(Shared {
+        status: Status::Idle,
+        attempt: 0,
+        frame: None,
+        frame_gen: 0,
+        rtt_ms: None,
+    }))
+}
+
+pub enum Command {
+    Json(String),
+    Disconnect,
+}
+
+pub struct ConnHandle {
+    pub tx: mpsc::UnboundedSender<Command>,
+}
+
+fn lock(shared: &State) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn update<F: FnOnce(&mut Shared)>(shared: &State, attempt: u64, f: F) {
+    let mut guard = lock(shared);
+    if guard.attempt == attempt {
+        f(&mut guard);
+    }
+}
+
+/// Drops the current connection back to the landing page without waiting for the network task.
+pub fn set_idle_if_current(shared: &State, attempt: u64) {
+    update(shared, attempt, |s| {
+        s.status = Status::Idle;
+        s.frame = None;
+        s.rtt_ms = None;
+    });
+}
+
+pub fn connect(
+    rt: &tokio::runtime::Handle,
+    shared: State,
+    server: String,
+    id: String,
+    password: String,
+) -> ConnHandle {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
+    let attempt = {
+        let mut guard = lock(&shared);
+        guard.attempt += 1;
+        guard.status = Status::Connecting {
+            title: "正在连接…".to_string(),
+            detail: "正在通过中继联系对方设备".to_string(),
+        };
+        guard.frame = None;
+        guard.frame_gen = 0;
+        guard.rtt_ms = None;
+        guard.attempt
+    };
+    let shared_clone = shared.clone();
+    rt.spawn(async move {
+        run_attempt(shared_clone, attempt, server, id, password, &mut rx).await;
+    });
+    ConnHandle { tx }
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+fn fail(shared: &State, attempt: u64, title: &str, detail: String) {
+    update(shared, attempt, |s| {
+        if !matches!(s.status, Status::Error { .. }) {
+            s.status = Status::Error {
+                title: title.to_string(),
+                detail,
+            };
+        }
+        s.frame = None;
+    });
+}
+
+async fn run_attempt(
+    shared: State,
+    attempt: u64,
+    server: String,
+    id: String,
+    password: String,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+) {
+    let url = match protocol::control_ws_url(&server, &id) {
+        Ok(url) => url,
+        Err(error) => {
+            fail(&shared, attempt, "无法建立连接", format!("中继服务器地址无效：{error}"));
+            return;
+        }
+    };
+
+    update(&shared, attempt, |s| {
+        s.status = Status::Connecting {
+            title: "正在连接…".to_string(),
+            detail: "正在连接中继服务器".to_string(),
+        };
+    });
+
+    let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async(url.as_str())).await {
+        Err(_) => {
+            fail(&shared, attempt, "无法建立连接", "连接中继服务器超时，请检查网络或服务器地址。".to_string());
+            return;
+        }
+        Ok(Err(error)) => {
+            fail(&shared, attempt, "无法建立连接", describe_connect_error(&error.to_string(), &url));
+            return;
+        }
+        Ok(Ok((ws, _))) => ws,
+    };
+
+    // The user may have cancelled while the handshake was in flight.
+    {
+        let active = {
+            let guard = lock(&shared);
+            guard.attempt == attempt && matches!(guard.status, Status::Connecting { .. })
+        };
+        if !active {
+            let mut ws = ws;
+            let _ = ws.close(None).await;
+            return;
+        }
+    }
+
+    update(&shared, attempt, |s| {
+        if matches!(s.status, Status::Connecting { .. }) {
+            s.status = Status::Connecting {
+                title: "正在连接…".to_string(),
+                detail: "已连接中继，正在等待对方响应".to_string(),
+            };
+        }
+    });
+
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let mut auth_sent = false;
+    let mut connected = false;
+    let mut ping_timer = tokio::time::interval(Duration::from_millis(2500));
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_timer.tick().await;
+
+    loop {
+        tokio::select! {
+            command = cmd_rx.recv() => {
+                match command {
+                    Some(Command::Json(text)) => {
+                        let _ = out_tx.send(Message::Text(text.into()));
+                    }
+                    _ => {
+                        // User cancelled or disconnected.
+                        let _ = out_tx.send(Message::Close(None));
+                        drop(out_tx);
+                        let _ = tokio::time::timeout(Duration::from_millis(600), writer).await;
+                        update(&shared, attempt, |s| {
+                            if !matches!(s.status, Status::Error { .. }) {
+                                s.status = Status::Idle;
+                            }
+                            s.frame = None;
+                            s.rtt_ms = None;
+                        });
+                        return;
+                    }
+                }
+            }
+            incoming = stream.next() => {
+                let Some(incoming) = incoming else {
+                    finish_closed(&shared, attempt, None, false);
+                    drop(out_tx);
+                    let _ = writer.await;
+                    return;
+                };
+                match incoming {
+                    Err(error) => {
+                        finish_closed(&shared, attempt, None, true);
+                        eprintln!("[net] ws error: {error}");
+                        drop(out_tx);
+                        let _ = writer.await;
+                        return;
+                    }
+                    Ok(Message::Binary(bytes)) => {
+                        if connected {
+                            handle_binary(&shared, attempt, &bytes).await;
+                        }
+                    }
+                    Ok(Message::Text(text)) => {
+                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue; };
+                        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                        match kind {
+                            "requesting" => {
+                                if !auth_sent {
+                                    if let Some(request_id) = value.get("requestId").and_then(Value::as_str) {
+                                        auth_sent = true;
+                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password});
+                                        let _ = out_tx.send(Message::Text(auth.to_string().into()));
+                                        update(&shared, attempt, |s| {
+                                            if matches!(s.status, Status::Connecting { .. }) {
+                                                s.status = Status::Connecting {
+                                                    title: "正在验证临时密码…".to_string(),
+                                                    detail: "如果对方开启了连接确认，请让对方在客户端上点击「允许」".to_string(),
+                                                };
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            "connected" => {
+                                connected = true;
+                                let host = value.get("host");
+                                let peer_name = host
+                                    .and_then(|h| h.get("name"))
+                                    .and_then(Value::as_str)
+                                    .filter(|name| !name.trim().is_empty())
+                                    .unwrap_or("远程设备")
+                                    .to_string();
+                                let platform = host
+                                    .and_then(|h| h.get("platform"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                update(&shared, attempt, |s| {
+                                    s.status = Status::Connected { peer_name, platform };
+                                    s.rtt_ms = None;
+                                });
+                                let _ = out_tx.send(Message::Text(
+                                    json!({"type": "ping", "t": now_ms()}).to_string().into(),
+                                ));
+                            }
+                            "pong" => {
+                                if let Some(t) = value.get("t").and_then(Value::as_f64) {
+                                    let rtt = ((now_ms() - t).max(0.0).round() as u32).min(9999);
+                                    update(&shared, attempt, |s| s.rtt_ms = Some(rtt));
+                                }
+                            }
+                            "auth_result" => {
+                                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                                if !ok {
+                                    let detail = value
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .filter(|reason| !reason.trim().is_empty())
+                                        .unwrap_or("临时密码错误，请向对方确认后重试。")
+                                        .to_string();
+                                    fail(&shared, attempt, "密码不正确", detail);
+                                    let _ = out_tx.send(Message::Close(None));
+                                    drop(out_tx);
+                                    let _ = tokio::time::timeout(Duration::from_millis(600), writer).await;
+                                    return;
+                                }
+                            }
+                            "error" => {
+                                let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+                                let message = value.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                                let title = protocol::error_title(code);
+                                let detail = if message.is_empty() {
+                                    default_detail_for_code(code).to_string()
+                                } else {
+                                    message
+                                };
+                                fail(&shared, attempt, title, detail);
+                                let _ = out_tx.send(Message::Close(None));
+                                drop(out_tx);
+                                let _ = tokio::time::timeout(Duration::from_millis(600), writer).await;
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        let close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                        finish_closed(&shared, attempt, close, false);
+                        drop(out_tx);
+                        let _ = writer.await;
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            _ = ping_timer.tick(), if connected => {
+                let _ = out_tx.send(Message::Text(json!({"type": "ping", "t": now_ms()}).to_string().into()));
+            }
+        }
+    }
+}
+
+async fn handle_binary(shared: &State, attempt: u64, bytes: &[u8]) {
+    let Some((_width, _height, _seq, jpeg)) = protocol::parse_frame(bytes) else {
+        return;
+    };
+    let jpeg = jpeg.to_vec();
+    let decoded = tokio::task::spawn_blocking(move || {
+        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .ok()
+            .map(|img| img.to_rgba8())
+    })
+    .await;
+    let Ok(Some(rgba)) = decoded else {
+        return;
+    };
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return;
+    }
+    let frame = Arc::new(FrameImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    });
+    update(shared, attempt, |s| {
+        if s.status.is_connected() {
+            s.frame = Some(frame);
+            s.frame_gen = s.frame_gen.wrapping_add(1);
+        }
+    });
+}
+
+fn default_detail_for_code(code: &str) -> &'static str {
+    match code {
+        "invalid_id" => "设备 ID 格式不正确或不存在，请核对后重试。",
+        "host_offline" => "对方设备当前不在线，请确认对方已打开远联客户端。",
+        "host_busy" => "该设备正在被其他人控制，请稍后再试。",
+        "auth_failed" => "临时密码错误次数过多，请稍后重新连接。",
+        "auth_timeout" => "等待验证或确认超时，请重新连接。",
+        "disconnected_by_host" => "对方已结束本次会话。",
+        "host_reconnected" => "对方设备重新连接了中继，请重新建立会话。",
+        _ => "无法建立远程会话，请稍后重试。",
+    }
+}
+
+fn finish_closed(shared: &State, attempt: u64, close: Option<(u16, String)>, transport_error: bool) {
+    let mut guard = lock(shared);
+    if guard.attempt != attempt {
+        return;
+    }
+    let was_connected = match &guard.status {
+        Status::Connected { .. } => true,
+        Status::Connecting { .. } => false,
+        // Idle means the user closed the session; Error was already reported.
+        Status::Idle | Status::Error { .. } => return,
+    };
+    let title = if was_connected { "连接已断开" } else { "无法建立连接" };
+    let detail = close_description(close.as_ref(), was_connected, transport_error);
+    guard.status = Status::Error {
+        title: title.to_string(),
+        detail,
+    };
+    guard.frame = None;
+}
+
+fn close_description(close: Option<&(u16, String)>, was_connected: bool, transport_error: bool) -> String {
+    if let Some((code, reason)) = close {
+        let reason = reason.trim();
+        if let Some(text) = protocol::close_reason_text(reason) {
+            return text.to_string();
+        }
+        if *code == 4001 || reason == "replaced" {
+            return "连接已被新的连接替换。".to_string();
+        }
+        if *code == 1006 {
+            return "连接意外中断。请检查网络，或确认服务端是否可访问。".to_string();
+        }
+        if *code == 1001 {
+            return "中继服务正在重启，请稍后重试。".to_string();
+        }
+        if !reason.is_empty() {
+            return reason.to_string();
+        }
+    }
+    if transport_error {
+        "连接意外中断。请检查网络，或确认服务端是否可访问。".to_string()
+    } else if was_connected {
+        "与对方或中继服务的连接已中断。".to_string()
+    } else {
+        "连接被中断，请确认网络与对方设备状态后重试。".to_string()
+    }
+}
+
+fn describe_connect_error(error: &str, url: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("connection refused") || lower.contains("os error 61") || lower.contains("10061") {
+        format!("无法连接中继服务器（{url}），请确认服务端已启动且地址正确。")
+    } else if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("nodename") {
+        format!("无法解析中继服务器地址（{url}），请检查域名是否正确。")
+    } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
+        format!("TLS 握手失败（{url}）：{error}")
+    } else if error.contains("403") {
+        "中继服务器拒绝了连接（403）。".to_string()
+    } else if error.contains("404") {
+        "中继服务器不支持客户端连接（404），请确认地址与版本。".to_string()
+    } else if error.contains("429") {
+        "连接过于频繁（429），请稍后再试。".to_string()
+    } else {
+        format!("无法连接中继服务器（{url}）：{error}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, Stream, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
+
+    async fn wait_until(state: &State, what: &str, pred: impl Fn(&Shared) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if pred(&state.lock().unwrap_or_else(|e| e.into_inner())) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for {what}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn next_text<S>(ws: &mut S) -> String
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(8), ws.next())
+                .await
+                .expect("timed out waiting for a websocket message")
+                .expect("websocket closed unexpectedly")
+                .expect("websocket error");
+            match message {
+                Message::Text(text) => return text.to_string(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected websocket message: {other:?}"),
+            }
+        }
+    }
+
+    async fn drain_until_close<S>(ws: &mut S)
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(8), ws.next()).await {
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => return,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    async fn connect_test(addr: std::net::SocketAddr, password: &str) -> (State, ConnHandle) {
+        let state = new_state();
+        let handle = tokio::runtime::Handle::current();
+        let conn = connect(
+            &handle,
+            state.clone(),
+            format!("http://{addr}"),
+            "123456789".to_string(),
+            password.to_string(),
+        );
+        (state, conn)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_handshake_input_frame_and_disconnect() {
+        const SAMPLE_JPEG: &[u8] = include_bytes!("testdata/sample.jpg");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            ws.send(Message::Text(
+                json!({"type": "requesting", "requestId": "req-7"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(auth["type"], "auth");
+            assert_eq!(auth["requestId"], "req-7");
+            assert_eq!(auth["password"], "pw-secret");
+
+            ws.send(Message::Text(
+                json!({
+                    "type": "connected",
+                    "requestId": "req-7",
+                    "host": {"name": "测试主机", "platform": "macos"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut got_ping = false;
+            let mut got_input = false;
+            while !(got_ping && got_input) {
+                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                match value["type"].as_str().unwrap_or("") {
+                    "ping" => {
+                        got_ping = true;
+                        ws.send(Message::Text(
+                            json!({"type": "pong", "t": value["t"]}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "input" => {
+                        assert_eq!(value["kind"], "key");
+                        assert_eq!(value["code"], "KeyA");
+                        assert_eq!(value["action"], "down");
+                        got_input = true;
+                    }
+                    other => panic!("unexpected client message: {other}"),
+                }
+            }
+
+            let mut frame = Vec::new();
+            frame.extend_from_slice(b"YLF1");
+            frame.extend_from_slice(&32u32.to_be_bytes());
+            frame.extend_from_slice(&24u32.to_be_bytes());
+            frame.extend_from_slice(&5u32.to_be_bytes());
+            frame.extend_from_slice(SAMPLE_JPEG);
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+
+            // The client should close the socket cleanly after Command::Disconnect.
+            drain_until_close(&mut ws).await;
+        });
+
+        let (state, conn) = connect_test(addr, "pw-secret").await;
+        wait_until(&state, "connected status with host info", |s| {
+            matches!(
+                &s.status,
+                Status::Connected { peer_name, platform } if peer_name == "测试主机" && platform == "macos"
+            )
+        })
+        .await;
+        wait_until(&state, "rtt from pong", |s| s.rtt_ms.is_some()).await;
+
+        conn.tx
+            .send(Command::Json(
+                json!({"type": "input", "kind": "key", "code": "KeyA", "action": "down"}).to_string(),
+            ))
+            .unwrap();
+        wait_until(&state, "decoded frame", |s| {
+            s.frame_gen >= 1
+                && s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.width == 32 && f.height == 24 && f.rgba.len() == 32 * 24 * 4)
+        })
+        .await;
+
+        conn.tx.send(Command::Disconnect).unwrap();
+        wait_until(&state, "idle after disconnect", |s| matches!(s.status, Status::Idle)).await;
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.frame.is_none());
+            assert!(guard.rtt_ms.is_none());
+        }
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_wrong_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type": "requesting", "requestId": "req-1"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(auth["type"], "auth");
+            ws.send(Message::Text(
+                json!({"type": "auth_result", "ok": false, "reason": "临时密码不正确，请核对对方客户端上显示的密码"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            drain_until_close(&mut ws).await;
+        });
+
+        let (state, _conn) = connect_test(addr, "bad").await;
+        wait_until(&state, "password error", |s| {
+            matches!(
+                &s.status,
+                Status::Error { title, detail }
+                    if title == "密码不正确" && detail == "临时密码不正确，请核对对方客户端上显示的密码"
+            )
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn maps_error_and_close_frames() {
+        // 1) Structured error message with a known code.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type": "error", "code": "host_offline", "message": "被控设备已离线"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            drain_until_close(&mut ws).await;
+        });
+        let (state, _conn) = connect_test(addr, "pw").await;
+        wait_until(&state, "host offline error", |s| {
+            matches!(
+                &s.status,
+                Status::Error { title, detail } if title == "设备不在线" && detail == "被控设备已离线"
+            )
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+
+        // 2) Unknown error code falls back to the timeout copy from the server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type": "error", "code": "invalid_id"}).to_string().into()))
+                .await
+                .unwrap();
+            drain_until_close(&mut ws).await;
+        });
+        let (state, _conn) = connect_test(addr, "pw").await;
+        wait_until(&state, "invalid id error", |s| {
+            matches!(
+                &s.status,
+                Status::Error { title, detail }
+                    if title == "设备 ID 不正确" && detail.contains("设备 ID 格式不正确")
+            )
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+
+        // 3) Close frame: known reason and 1001 relay restart.
+        for (frame, expected_detail) in [
+            (
+                CloseFrame { code: CloseCode::Normal, reason: "disconnected_by_host".into() },
+                "对方已断开本次会话。",
+            ),
+            (
+                CloseFrame { code: CloseCode::Away, reason: "server_shutdown".into() },
+                "中继服务正在重启，请稍后重试。",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.send(Message::Close(Some(frame))).await;
+                drain_until_close(&mut ws).await;
+            });
+            let (state, _conn) = connect_test(addr, "pw").await;
+            wait_until(&state, expected_detail, |s| {
+                matches!(
+                    &s.status,
+                    Status::Error { title, detail }
+                        if title == "无法建立连接" && detail == expected_detail
+                )
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(8), server)
+                .await
+                .expect("server task timed out")
+                .unwrap();
+        }
+    }
+}

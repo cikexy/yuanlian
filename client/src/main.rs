@@ -1,0 +1,286 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod control;
+mod fonts;
+mod host;
+mod host_capture;
+mod host_config;
+mod host_input;
+mod host_ops;
+mod host_protocol;
+mod host_state;
+mod input;
+mod keys;
+mod protocol;
+
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::sync::{mpsc, watch};
+
+use crate::host_config as config;
+use crate::host_state::{HostCommand, HostState, Runtime};
+use crate::host_input::InputCmd;
+
+struct Cli {
+    server: Option<String>,
+    name: Option<String>,
+    id: String,
+    password: String,
+    fullscreen: bool,
+    reset_id: bool,
+}
+
+enum Parsed {
+    Run(Cli),
+    Print(String),
+    Error(String),
+}
+
+fn version() -> String {
+    format!("yuanlian {}\n", env!("CARGO_PKG_VERSION"))
+}
+
+fn help() -> String {
+    format!(
+        "{}\n\
+远联 YuanLian 原生客户端 — 同一个程序：既能接受别人远程协助本机，也能连接并控制另一台电脑。\n\
+无需注册或登录；两台电脑安装同一客户端，输入对方显示的 9 位设备 ID 和临时密码即可连接。\n\
+\n\
+用法:\n\
+  yuanlian [选项]\n\
+\n\
+选项:\n\
+  --server <地址>    设置并保存中继服务器地址，例如 ws://127.0.0.1:8080 或 wss://remote.example.com\n\
+                     （也支持 http:// / https://，会自动转换为 ws:// / wss://）\n\
+  --name <名称>      设置并保存本机在对方客户端显示的名称（最多 48 个字符）\n\
+  --id <设备ID>      预填要连接的对方设备 ID（可带空格）\n\
+  --password <密码>  预填对方的临时密码；与 --id 同时提供时启动后自动连接\n\
+  --fullscreen       以全屏启动\n\
+  --reset-id         清除本机设备 ID 与凭据，重新注册后分配新设备 ID\n\
+  -h, --help         显示此帮助\n\
+  -V, --version      显示版本号\n\
+\n\
+环境变量:\n\
+  YUANLIAN_SERVER    未指定 --server 时使用的中继服务器地址\n\
+  YUANLIAN_CJK_FONT  指定中文字体文件路径（默认自动探测系统字体）\n\
+\n\
+示例:\n\
+  yuanlian --server wss://remote.example.com\n\
+  yuanlian --server ws://127.0.0.1:8080 --id 312973047 --password abcd2345\n",
+        version().trim_end()
+    )
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
+    let mut server = std::env::var("YUANLIAN_SERVER")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mut name: Option<String> = None;
+    let mut id = String::new();
+    let mut password = String::new();
+    let mut fullscreen = false;
+    let mut reset_id = false;
+
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name.to_string(), Some(value.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut take_value = |what: &str| -> Result<String, String> {
+            match inline_value.clone() {
+                Some(value) => Ok(value),
+                None => args
+                    .next()
+                    .ok_or_else(|| format!("选项 {what} 需要一个参数")),
+            }
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Parsed::Print(help()),
+            "-V" | "--version" => return Parsed::Print(version()),
+            "--fullscreen" => {
+                if inline_value.is_some() {
+                    return Parsed::Error("选项 --fullscreen 不接受参数".to_string());
+                }
+                fullscreen = true;
+            }
+            "--reset-id" => {
+                if inline_value.is_some() {
+                    return Parsed::Error("选项 --reset-id 不接受参数".to_string());
+                }
+                reset_id = true;
+            }
+            "--server" => match take_value("--server") {
+                Ok(value) => server = Some(value),
+                Err(error) => return Parsed::Error(error),
+            },
+            "--name" => match take_value("--name") {
+                Ok(value) => name = Some(value),
+                Err(error) => return Parsed::Error(error),
+            },
+            "--id" => match take_value("--id") {
+                Ok(value) => id = value,
+                Err(error) => return Parsed::Error(error),
+            },
+            "--password" => match take_value("--password") {
+                Ok(value) => password = value,
+                Err(error) => return Parsed::Error(error),
+            },
+            other => {
+                return Parsed::Error(format!(
+                    "无法识别的参数：{other}\n使用 --help 查看用法。"
+                ));
+            }
+        }
+    }
+
+    Parsed::Run(Cli {
+        server,
+        name,
+        id,
+        password,
+        fullscreen,
+        reset_id,
+    })
+}
+
+struct HostStart {
+    state: Arc<HostState>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+/// Loads/saves config, creates the local host service (this computer as a controllable
+/// device) and starts its tokio task. The same process also acts as a controller in the GUI.
+fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
+    let config_path = config::config_path();
+    let mut cfg = config::load_config(&config_path);
+    let mut needs_save = false;
+
+    if cli.reset_id && (cfg.id.is_some() || cfg.secret.is_some()) {
+        cfg.id = None;
+        cfg.secret = None;
+        needs_save = true;
+        println!("[info] 已清除本机设备 ID，重新注册后将分配新的 ID");
+    }
+    if let Some(server) = cli.server.as_deref() {
+        let server = config::normalize_server(server)?;
+        if server != cfg.server {
+            cfg.server = server;
+            needs_save = true;
+        }
+    }
+    if let Some(name) = cli.name.as_deref() {
+        let name: String = name.trim().chars().take(49).collect();
+        if name.is_empty() {
+            bail!("设备名称不能为空");
+        }
+        if name.chars().count() > 48 {
+            bail!("设备名称不能超过 48 个字符");
+        }
+        if name != cfg.name {
+            cfg.name = name;
+            needs_save = true;
+        }
+    }
+    if needs_save {
+        config::save_config(&config_path, &cfg)
+            .with_context(|| format!("无法保存配置文件 {}", config_path.display()))?;
+    }
+
+    let (host_tx, host_rx) = mpsc::channel::<HostCommand>(32);
+    let (input_tx, input_rx) = mpsc::unbounded_channel::<InputCmd>();
+    let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let state = Arc::new(HostState {
+        config_path: config_path.clone(),
+        config: Mutex::new(cfg.clone()),
+        runtime: Mutex::new(Runtime::new()),
+        host_tx,
+        input_tx,
+        reconnect_tx,
+        save_lock: Mutex::new(()),
+    });
+
+    println!("远联 YuanLian 客户端 v{}（{}）", env!("CARGO_PKG_VERSION"), config::platform_name());
+    println!("中继服务器：{}", cfg.server);
+    println!("本机名称：{}", cfg.name);
+    println!(
+        "配置目录：{}",
+        config_path.parent().map(|p| p.display().to_string()).unwrap_or_default()
+    );
+
+    host_input::spawn_input_worker(state.clone(), input_rx);
+    state.log(
+        "info",
+        format!(
+            "本机服务已启动，设备 ID：{}",
+            cfg.id.as_deref().unwrap_or("（等待中继分配）")
+        ),
+    );
+
+    rt.spawn(host::run(state.clone(), host_rx, reconnect_rx, shutdown_rx));
+    Ok(HostStart { state, shutdown_tx })
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("yuanlian-core")
+        .enable_all()
+        .build()?;
+    let rt = runtime.handle().clone();
+    let started = start_host(&cli, &rt)?;
+    let host_state = started.state.clone();
+    let shutdown_tx = started.shutdown_tx.clone();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("远联 YuanLian")
+            .with_app_id("io.yuanlian.desktop")
+            .with_inner_size([1240.0, 840.0])
+            .with_min_inner_size([980.0, 660.0])
+            .with_fullscreen(cli.fullscreen),
+        ..Default::default()
+    };
+    let app_options = app::Options {
+        id: cli.id,
+        password: cli.password,
+        fullscreen: cli.fullscreen,
+    };
+
+    let result = eframe::run_native(
+        "远联 YuanLian",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, rt, host_state, app_options)))),
+    );
+
+    let _ = shutdown_tx.send(true);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result.map_err(|error| anyhow::anyhow!("图形界面启动失败：{error}"))
+}
+
+fn main() -> ExitCode {
+    match parse_args(std::env::args().skip(1)) {
+        Parsed::Print(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Parsed::Error(error) => {
+            eprintln!("错误：{error}");
+            ExitCode::from(2)
+        }
+        Parsed::Run(cli) => match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("错误：{error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}

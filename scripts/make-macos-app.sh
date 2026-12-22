@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Builds YuanLian.app from a compiled unified client binary.
+# Usage: make-macos-app.sh <binary> <output-app-dir>
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BINARY="${1:?usage: make-macos-app.sh <binary> <output-app-dir>}"
+APP="${2:?usage: make-macos-app.sh <binary> <output-app-dir>}"
+VERSION="${YUANLIAN_VERSION:-$(grep -m1 '^version' "$ROOT/client/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')}"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BINARY" "$APP/Contents/MacOS/yuanlian"
+chmod +x "$APP/Contents/MacOS/yuanlian"
+
+if [ -f "$ROOT/client/assets/AppIcon.icns" ]; then
+  cp "$ROOT/client/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+  ICON_KEY='<key>CFBundleIconFile</key>
+  <string>AppIcon</string>'
+else
+  ICON_KEY=''
+fi
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>远联</string>
+  <key>CFBundleName</key>
+  <string>YuanLian</string>
+  <key>CFBundleExecutable</key>
+  <string>yuanlian</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.yuanlian.desktop</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  ${ICON_KEY}
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signature so macOS can launch the locally built bundle. This is not
+# Developer ID signing or notarization; downloadable builds may require the
+# user to approve the app in System Settings -> Privacy & Security once.
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP" >/dev/null
+fi
+echo "Built macOS app: $APP (version $VERSION)"
