@@ -26,6 +26,12 @@ pub struct Mods {
 }
 
 impl Mods {
+    pub fn for_peer(mut self, local_mac: bool, platform: &str) -> Self {
+        if (local_mac && matches!(platform, "windows" | "linux")) || (!local_mac && platform == "macos") {
+            std::mem::swap(&mut self.meta, &mut self.ctrl);
+        }
+        self
+    }
     pub fn from_egui(modifiers: &Modifiers) -> Self {
         Self {
             shift: modifiers.shift,
@@ -38,6 +44,12 @@ impl Mods {
 }
 
 impl InputTracker {
+    /// egui clipboard events can arrive without a corresponding key-up event.
+    pub fn clipboard_shortcut(&mut self, code: &'static str, mac: bool, out: &mut Vec<String>) {
+        self.sync_modifiers(Mods { meta: mac, ctrl: !mac, ..Mods::default() }, out);
+        self.key_down(code, out);
+        self.key_up(code, out);
+    }
     pub fn has_button(&self, button: &str) -> bool {
         self.buttons.contains(button)
     }
@@ -183,6 +195,23 @@ pub fn wheel_delta(unit: MouseWheelUnit, delta: Vec2) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_shortcuts_follow_peer_os_and_never_stick() {
+        for (local_mac, peer, modifier) in [(true, "windows", "ControlLeft"), (false, "macos", "MetaLeft"), (true, "linux", "ControlLeft")] {
+            let mut tracker = InputTracker::default();
+            let mut out = Vec::new();
+            let mods = Mods { ctrl: !local_mac, meta: local_mac, ..Mods::default() }.for_peer(local_mac, peer);
+            tracker.sync_modifiers(mods, &mut out);
+            for code in ["KeyC", "KeyX", "KeyV", "KeyV"] {
+                tracker.clipboard_shortcut(code, peer == "macos", &mut out);
+            }
+            tracker.sync_modifiers(Mods::default(), &mut out);
+            assert!(tracker.is_empty());
+            assert_eq!(out.len(), 10);
+            assert!(out[0].contains(modifier) && out[9].contains(modifier));
+            assert!(out[7].contains("down") && out[8].contains("up"));
+        }
+    }
     use super::*;
 
     #[test]

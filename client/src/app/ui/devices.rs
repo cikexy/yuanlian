@@ -2,7 +2,7 @@ use super::dashboard::{centered, danger_button, small_primary, small_secondary};
 use super::*;
 
 use eframe::egui::{
-    Align, CentralPanel, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea,
+    Align, CentralPanel, Frame, Label, Layout, Margin, RichText, ScrollArea,
     Stroke, TextEdit, Ui,
 };
 
@@ -33,12 +33,21 @@ impl App {
 
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new("设备列表").size(20.0).strong().color(TEXT));
-                                    ui.label(
-                                        RichText::new("成功连接过的电脑会自动保存在这里，方便下次一键填入设备 ID；也可以手动添加常用设备。")
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
+                                    if self.favorites_only {
+                                        ui.label(RichText::new("收藏设备").size(20.0).strong().color(TEXT));
+                                        ui.label(
+                                            RichText::new("收藏的设备会置顶显示在「我的设备」中，方便快速找到常连的电脑。")
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                    } else {
+                                        ui.label(RichText::new("设备列表").size(20.0).strong().color(TEXT));
+                                        ui.label(
+                                            RichText::new("成功连接过的电脑会自动保存在这里，方便下次一键填入设备 ID；也可以手动添加常用设备。")
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(14.0);
@@ -51,7 +60,7 @@ impl App {
                                     ui.set_width(left);
                                     action = self.ui_device_list(ui);
                                 });
-                                ui.add_space(gap);
+                                ui.add_space(gap - 8.0);
                                 ui.vertical(|ui| {
                                     ui.set_width(right);
                                     self.ui_add_device_card(ui, cfg);
@@ -86,13 +95,16 @@ impl App {
         let mut action = None;
         let all = self.host.history.devices();
         let query = self.device_search.trim().to_lowercase();
+        let favorites_only = self.favorites_only;
+        let visible_total = all.iter().filter(|device| !favorites_only || device.favorite).count();
         let devices: Vec<SavedDevice> = all
             .iter()
             .filter(|device| {
-                query.is_empty()
-                    || device.id.contains(&query)
-                    || device.display_name().to_lowercase().contains(&query)
-                    || protocol::format_device_id(&device.id).contains(&query)
+                (!favorites_only || device.favorite)
+                    && (query.is_empty()
+                        || device.id.contains(&query)
+                        || device.display_name().to_lowercase().contains(&query)
+                        || protocol::format_device_id(&device.id).contains(&query))
             })
             .cloned()
             .collect();
@@ -100,21 +112,26 @@ impl App {
         Frame::NONE
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(18)
+            .corner_radius(10)
             .inner_margin(Margin::symmetric(22, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("我的设备").size(16.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(if favorites_only { "收藏的设备" } else { "我的设备" })
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT),
+                    );
                     Frame::NONE
-                        .fill(Color32::from_rgb(11, 33, 37))
+                        .fill(TOPBAR_BG)
                         .corner_radius(10)
                         .inner_margin(Margin::symmetric(8, 2))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("{} 台", all.len())).size(11.0).color(ACCENT));
+                            ui.label(RichText::new(format!("{} 台", visible_total)).size(11.0).color(ACCENT));
                         });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if all.len() > 4 {
+                        if visible_total > 4 {
                             ui.add(
                                 TextEdit::singleline(&mut self.device_search)
                                     .hint_text("搜索名称或设备 ID")
@@ -126,18 +143,24 @@ impl App {
                 });
                 ui.add_space(10.0);
 
-                if all.is_empty() {
+                if visible_total == 0 {
                     ui.add_space(14.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("还没有保存的设备").size(14.0).strong().color(TEXT));
+                        let (title, hint) = if favorites_only {
+                            (
+                                "还没有收藏的设备",
+                                "在「我的设备」中点击设备右侧的「收藏」，常用电脑就会出现在这里并置顶显示。",
+                            )
+                        } else {
+                            (
+                                "还没有保存的设备",
+                                "在「远程协助」成功连接过一台电脑后，它会自动出现在这里；也可以在右侧手动添加设备的 9 位 ID。",
+                            )
+                        };
+                        ui.label(RichText::new(title).size(14.0).strong().color(TEXT));
                         ui.add_space(4.0);
                         ui.add(
-                            Label::new(
-                                RichText::new("在「远程协助」成功连接过一台电脑后，它会自动出现在这里；也可以在右侧手动添加设备的 9 位 ID。")
-                                    .size(12.0)
-                                    .color(MUTED),
-                            )
-                            .wrap(),
+                            Label::new(RichText::new(hint).size(12.0).color(MUTED)).wrap(),
                         );
                     });
                     ui.add_space(14.0);
@@ -150,7 +173,7 @@ impl App {
                 for device in &devices {
                     ui.add_space(4.0);
                     Frame::NONE
-                        .fill(Color32::from_rgb(10, 18, 32))
+                        .fill(BG)
                         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
                         .corner_radius(13)
                         .inner_margin(Margin::symmetric(14, 11))
@@ -158,12 +181,12 @@ impl App {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let avatar_color = if device.favorite {
-                                    Color32::from_rgb(251, 191, 36)
+                                    WARN
                                 } else {
-                                    Color32::from_rgb(45, 212, 191)
+                                    ACCENT
                                 };
                                 let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-                                ui.painter().circle_filled(rect.center(), 19.0, Color32::from_rgb(15, 30, 48));
+                                ui.painter().circle_filled(rect.center(), 19.0, TOPBAR_BG);
                                 ui.painter().circle_stroke(rect.center(), 19.0, Stroke::new(1.0_f32, BORDER));
                                 let initial = device
                                     .display_name()
@@ -235,7 +258,7 @@ impl App {
         Frame::NONE
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(18)
+            .corner_radius(10)
             .inner_margin(Margin::symmetric(20, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -321,7 +344,7 @@ impl App {
 
 fn ui_device_notes_card(ui: &mut Ui, config_path: &std::path::Path) {
     Frame::NONE
-        .fill(Color32::from_rgb(10, 18, 32))
+        .fill(BG)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(16)
         .inner_margin(Margin::symmetric(20, 16))
@@ -332,7 +355,7 @@ fn ui_device_notes_card(ui: &mut Ui, config_path: &std::path::Path) {
             for line in [
                 "• 连接成功后自动记录对方的设备 ID、名称和平台，并更新「上次连接时间」。",
                 "• 备注名（别名）只保存在本机，会覆盖对方上报的设备名称显示。",
-                "• 收藏的设备会排在最前面，并显示在首页「最近连接的设备」中（最近连接的 4 台）。",
+                "• 收藏的设备会排在列表最前面，并可从「最近连接」快速再次连接（显示最近 3 台）。",
                 "• 移除设备只会把它从列表里删除，不会删除「连接记录」和对方的任何数据。",
                 "• 设备列表保存在本机 history.json 中，与 config.json 位于同一目录。",
             ] {

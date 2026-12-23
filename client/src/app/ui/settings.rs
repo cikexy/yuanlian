@@ -63,7 +63,7 @@ impl App {
                                     ui.set_width(left);
                                     self.ui_settings_card(ui, cfg);
                                 });
-                                ui.add_space(gap);
+                                ui.add_space(gap - 8.0);
                                 ui.vertical(|ui| {
                                     ui.set_width(right);
                                     ui_logs_card(ui, rt, cfg, &self.host.config_path);
@@ -90,7 +90,7 @@ impl App {
         Frame::NONE
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(18)
+            .corner_radius(10)
             .inner_margin(Margin::symmetric(22, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -389,7 +389,6 @@ impl App {
         self.monitor_input = defaults.monitor;
         self.allow_input = defaults.allow_input;
         self.require_approval = defaults.require_approval;
-        self.custom_password_input = defaults.custom_password.unwrap_or_default();
         self.send_audio = defaults.send_audio;
         self.sync_clipboard = defaults.sync_clipboard;
     }
@@ -438,7 +437,7 @@ fn ui_logs_card(ui: &mut Ui, rt: &Runtime, cfg: &Config, config_path: &std::path
     Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(18)
+        .corner_radius(10)
         .inner_margin(Margin::symmetric(20, 18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -484,10 +483,11 @@ fn ui_logs_card(ui: &mut Ui, rt: &Runtime, cfg: &Config, config_path: &std::path
             ui.add(
                 Label::new(
                     RichText::new(format!(
-                        "当前生效：{} · 名称「{}」· 密码{} · 声音{} · 剪贴板{} · 人工确认{} · 远程输入{}",
+                        "当前生效：{} · 名称「{}」· 被协助{} · 验证码{} · 声音{} · 剪贴板{} · 人工确认{} · 远程输入{}",
                         cfg.server,
                         cfg.name,
-                        if cfg.custom_password.is_some() { "自定义（固定）" } else { "随机临时（会话后更换）" },
+                        if cfg.allow_assistance { "允许" } else { "已关闭" },
+                        if cfg.custom_password.is_some() { "自定义固定" } else { "随机临时（会话后更换）" },
                         if cfg.send_audio { "共享" } else { "关闭" },
                         if cfg.sync_clipboard { "同步" } else { "关闭" },
                         if cfg.require_approval { "开启" } else { "关闭" },

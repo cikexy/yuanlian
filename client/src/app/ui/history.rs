@@ -23,7 +23,7 @@ fn status_fill(record: &HistoryRecord) -> Color32 {
     match record.status.as_str() {
         STATUS_SUCCESS => Color32::from_rgba_unmultiplied(52, 211, 153, 26),
         STATUS_ACTIVE => Color32::from_rgba_unmultiplied(251, 191, 36, 26),
-        STATUS_CANCELLED => Color32::from_rgb(20, 32, 50),
+        STATUS_CANCELLED => BG,
         _ => Color32::from_rgba_unmultiplied(248, 113, 113, 26),
     }
 }
@@ -102,7 +102,7 @@ impl App {
                             Frame::NONE
                                 .fill(CARD)
                                 .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(18)
+                                .corner_radius(10)
                                 .inner_margin(Margin::symmetric(20, 16))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -168,9 +168,9 @@ impl App {
             // Direction icon tile.
             let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
             let tile_fill = if outgoing {
-                Color32::from_rgb(11, 36, 40)
+                TOPBAR_BG
             } else {
-                Color32::from_rgb(40, 32, 12)
+                Color32::from_rgb(255, 244, 222)
             };
             ui.painter().circle_filled(rect.center(), 19.0, tile_fill);
             ui.painter().circle_stroke(rect.center(), 19.0, Stroke::new(1.0_f32, accent));
@@ -202,7 +202,7 @@ impl App {
                         ui.label(RichText::new(platform).size(10.5).color(DIM));
                     }
                     Frame::NONE
-                        .fill(Color32::from_rgb(15, 27, 45))
+                        .fill(BG)
                         .corner_radius(8)
                         .inner_margin(Margin::symmetric(7, 2))
                         .show(ui, |ui| {
@@ -260,7 +260,7 @@ fn status_pill(ui: &mut Ui, label: &str, color: Color32, fill: Color32) {
 
 fn stat_chip(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     Frame::NONE
-        .fill(Color32::from_rgb(10, 18, 32))
+        .fill(BG)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(11)
         .inner_margin(Margin::symmetric(12, 7))

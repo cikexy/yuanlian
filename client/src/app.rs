@@ -20,22 +20,22 @@ mod ui;
 // Palette
 // ---------------------------------------------------------------------------
 
-pub const BG: egui::Color32 = egui::Color32::from_rgb(6, 10, 19);
-pub const STAGE_BG: egui::Color32 = egui::Color32::from_rgb(3, 6, 12);
-pub const TOPBAR_BG: egui::Color32 = egui::Color32::from_rgb(9, 14, 25);
-pub const CARD: egui::Color32 = egui::Color32::from_rgb(13, 22, 38);
-pub const INPUT_BG: egui::Color32 = egui::Color32::from_rgb(8, 17, 32);
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(28, 43, 66);
-pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(22, 34, 53);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(232, 238, 248);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(138, 160, 189);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(92, 113, 142);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(45, 212, 191);
-pub const DANGER: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
-pub const WARN: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
-pub const OK: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
-pub const ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(4, 24, 26);
-pub const RED_LIGHT: egui::Color32 = egui::Color32::from_rgb(255, 196, 196);
+pub const BG: egui::Color32 = egui::Color32::from_rgb(247, 249, 252);
+pub const STAGE_BG: egui::Color32 = egui::Color32::from_rgb(13, 17, 25);
+pub const TOPBAR_BG: egui::Color32 = egui::Color32::from_rgb(239, 244, 250);
+pub const CARD: egui::Color32 = egui::Color32::WHITE;
+pub const INPUT_BG: egui::Color32 = egui::Color32::WHITE;
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(214, 222, 233);
+pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(229, 234, 241);
+pub const TEXT: egui::Color32 = egui::Color32::from_rgb(25, 34, 51);
+pub const MUTED: egui::Color32 = egui::Color32::from_rgb(74, 87, 109);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(100, 114, 137);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(46, 108, 246);
+pub const DANGER: egui::Color32 = egui::Color32::from_rgb(191, 46, 55);
+pub const WARN: egui::Color32 = egui::Color32::from_rgb(170, 97, 0);
+pub const OK: egui::Color32 = egui::Color32::from_rgb(6, 137, 92);
+pub const ON_ACCENT: egui::Color32 = egui::Color32::WHITE;
+pub const RED_LIGHT: egui::Color32 = DANGER;
 
 const MAX_TEXT_INPUT: usize = 4000;
 
@@ -121,6 +121,10 @@ pub struct App {
 
     // About window opened from the top-bar menu
     show_about: bool,
+    favorites_only: bool,
+    view_only: bool,
+    remote_copy: Option<Instant>,
+    show_control_center: bool,
 
     // Remote session
     texture: Option<TextureHandle>,
@@ -199,7 +203,7 @@ impl App {
             device_id: protocol::format_device_id(&options.id),
             password: options.password,
             show_password: false,
-            show_local_password: true,
+            show_local_password: false,
             form_error: None,
             device_add_id: String::new(),
             device_add_alias: String::new(),
@@ -208,6 +212,10 @@ impl App {
             history_clear_armed: false,
             history_clear_armed_at: None,
             show_about: false,
+            favorites_only: false,
+            view_only: false,
+            remote_copy: None,
+            show_control_center: false,
             texture: None,
             frame_gen_seen: 0,
             stage_rect: None,
@@ -349,6 +357,9 @@ impl App {
         }
 
         // Dropping the previous sender makes its network task close the old socket.
+        self.view_only = false;
+        self.remote_copy = None;
+        self.show_control_center = false;
         self.conn = None;
         let mut stale = Vec::new();
         self.input.release_all(&mut stale);
@@ -399,6 +410,7 @@ impl App {
         self.text_focus = false;
         self.text_input.clear();
         self.form_error = None;
+        self.show_control_center = false;
         self.tab = HomeTab::Remote;
         if clear_password {
             self.password.clear();

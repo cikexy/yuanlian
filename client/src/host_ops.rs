@@ -116,7 +116,8 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         }
     }
 
-    let reconnect = server_changed || name_changed;
+    let sharing_changed = previous.sync_clipboard != payload.sync_clipboard || previous.send_audio != payload.send_audio;
+    let reconnect = server_changed || name_changed || (sharing_changed && app.runtime.lock().unwrap_or_else(|e| e.into_inner()).connected.is_some());
     if reconnect {
         app.log("info", "设置已保存，正在重新连接中继服务器");
         app.notify_reconnect();
@@ -124,6 +125,17 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         app.log("info", "设置已保存");
     }
     Ok(reconnect)
+}
+
+pub fn set_assistance(app: &Arc<HostState>, enabled: bool) -> Result<(), String> {
+    let previous = app.config_snapshot().allow_assistance;
+    app.config.lock().unwrap_or_else(|e| e.into_inner()).allow_assistance = enabled;
+    if let Err(error) = app.save_config() {
+        app.config.lock().unwrap_or_else(|e| e.into_inner()).allow_assistance = previous;
+        return Err(error);
+    }
+    app.notify_reconnect();
+    Ok(())
 }
 
 pub fn regenerate_password(app: &Arc<HostState>) -> String {
@@ -215,6 +227,17 @@ mod tests {
             send_audio: cfg.send_audio,
             sync_clipboard: cfg.sync_clipboard,
         }
+    }
+
+    #[test]
+    fn assistance_switch_is_persistent_and_independent_of_input() {
+        let app = test_host(config::Config::default());
+        set_assistance(&app, false).unwrap();
+        assert!(!config::load_config(&app.config_path).allow_assistance);
+        assert!(app.config_snapshot().allow_input);
+        set_assistance(&app, true).unwrap();
+        assert!(config::load_config(&app.config_path).allow_assistance);
+        std::fs::remove_dir_all(app.config_path.parent().unwrap()).unwrap();
     }
 
     #[test]

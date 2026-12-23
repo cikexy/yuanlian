@@ -19,6 +19,7 @@ pub struct Config {
     /// Index in xcap's monitor list; None means the primary display.
     pub monitor: Option<usize>,
     pub allow_input: bool,
+    pub allow_assistance: bool,
     pub require_approval: bool,
     /// Fixed connection password. When None a random password is generated and
     /// rotated automatically after every session.
@@ -41,6 +42,7 @@ impl Default for Config {
             max_width: 1920,
             monitor: None,
             allow_input: true,
+            allow_assistance: true,
             require_approval: false,
             custom_password: None,
             send_audio: true,

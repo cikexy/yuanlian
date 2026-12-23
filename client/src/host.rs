@@ -50,7 +50,8 @@ struct ActiveSession {
     /// Dropping the handle stops the system-audio capture thread.
     audio: Option<crate::audio::CaptureHandle>,
     /// Dropping the sender ends the clipboard sync worker for this session.
-    clipboard_tx: Option<std::sync::mpsc::Sender<String>>,
+    clipboard_tx: Option<std::sync::mpsc::Sender<crate::clipboard::Write>>,
+    clipboard_failed: bool,
 }
 
 struct PendingAuth {
@@ -87,6 +88,13 @@ pub async fn run(
             break;
         }
         let _ = reconnect_rx.borrow_and_update();
+        if !state.config_snapshot().allow_assistance {
+            state.set_status("paused", None);
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = reconnect_rx.changed() => continue,
+            }
+        }
         state.set_status("connecting", None);
         let started = Instant::now();
         let end = run_connection(&state, &mut cmd_rx, &mut reconnect_rx, &mut shutdown_rx).await;
@@ -353,7 +361,7 @@ async fn run_connection(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
-                            conn.handle_message(value);
+                            conn.handle_message(value).await;
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {}
@@ -404,7 +412,7 @@ impl Connection {
         rt.pending_approval = None;
     }
 
-    fn handle_message(&mut self, value: Value) {
+    async fn handle_message(&mut self, value: Value) {
         let msg_type = value.get("type").and_then(Value::as_str).unwrap_or("").to_string();
         match msg_type.as_str() {
             "incoming" => {
@@ -446,7 +454,7 @@ impl Connection {
                 if ready && self.session.is_none() {
                     let viewer = self.pending.take().and_then(|pending| pending.viewer);
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id, viewer);
+                    self.start_session(&request_id, viewer, value["clipboard"] != false);
                 }
             }
             "peer_disconnected" => {
@@ -477,7 +485,9 @@ impl Connection {
                 self.send_json(json!({ "type": "pong", "t": t }));
             }
             "input" => {
-                if self.session.is_none() {
+                let Some(session) = self.session.as_mut() else { return; };
+                if session.clipboard_failed && value["code"] == "KeyV" && value["action"] == "down" {
+                    session.clipboard_failed = false;
                     return;
                 }
                 if let Ok(event) = serde_json::from_value::<InputEvent>(value) {
@@ -494,9 +504,12 @@ impl Connection {
                 if !self.state.config_snapshot().sync_clipboard {
                     return;
                 }
-                if let Some(session) = self.session.as_ref() {
+                if let Some(session) = self.session.as_mut() {
                     if let Some(tx) = &session.clipboard_tx {
-                        let _ = tx.send(text);
+                        session.clipboard_failed = !crate::clipboard::apply_before_input(tx, text).await;
+                        if session.clipboard_failed {
+                            self.send_json(json!({"type":"clipboard_error"}));
+                        }
                     }
                 }
             }
@@ -505,6 +518,7 @@ impl Connection {
     }
 
     fn handle_auth(&mut self, request_id: &str, password: &str) {
+        if !self.state.config_snapshot().allow_assistance { return; }
         enum Decision {
             Ignore,
             Wrong(u32),
@@ -574,7 +588,7 @@ impl Connection {
                 }
             }
             Decision::Grant => {
-                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true }));
+                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
                 self.state.log("info", "连接密码验证通过，已允许对方连接");
             }
         }
@@ -600,7 +614,7 @@ impl Connection {
         }
         self.clear_pending_runtime();
         if allow {
-            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true }));
+            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
             self.state.log("info", "已允许对方连接");
         } else {
             self.send_json(json!({
@@ -641,7 +655,7 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>) {
+    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool) {
         if self.session.is_some() {
             return;
         }
@@ -680,8 +694,8 @@ impl Connection {
 
         // Plain-text clipboard sync: local changes are sent as JSON through
         // the same writer queue; remote text is applied to the local clipboard.
-        let clipboard_tx = if cfg.sync_clipboard {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let clipboard_tx = if cfg.sync_clipboard && peer_clipboard {
+            let (tx, rx) = std::sync::mpsc::channel();
             let _ = crate::clipboard::spawn_host_worker(self.state.clone(), self.ctrl_tx.clone(), rx);
             Some(tx)
         } else {
@@ -697,6 +711,7 @@ impl Connection {
             capture_task: Some(capture_task),
             audio,
             clipboard_tx,
+            clipboard_failed: false,
         });
 
         // Tell the input worker where the selected monitor lives so normalized

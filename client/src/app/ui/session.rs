@@ -52,7 +52,12 @@ impl App {
         let mut disconnect_clicked = false;
         let mut toggle_fullscreen = false;
         let audio_muted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted;
+        let clipboard_status = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.clipboard_enabled, guard.clipboard_error)
+        };
         let mut toggle_mute = false;
+        let mut toggle_center = false;
 
         TopBottomPanel::top("session_top_bar")
             .frame(
@@ -72,7 +77,7 @@ impl App {
                     ui.label(RichText::new(peer_name).size(14.5).strong().color(TEXT));
                     if !platform_label.is_empty() {
                         Frame::NONE
-                            .fill(Color32::from_rgb(15, 27, 45))
+                            .fill(BG)
                             .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
                             .corner_radius(9)
                             .inner_margin(Margin::symmetric(8, 3))
@@ -85,13 +90,18 @@ impl App {
                         if connected {
                             let disconnect = ui.add(
                                 Button::new(RichText::new("断开").size(13.0).color(RED_LIGHT))
-                                    .fill(Color32::from_rgb(58, 24, 32))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 48, 60)))
+                                    .fill(Color32::from_rgb(255, 245, 245))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(251, 211, 211)))
                                     .corner_radius(9)
                                     .min_size(Vec2::new(54.0, 30.0)),
                             );
                             if disconnect.clicked() {
                                 disconnect_clicked = true;
+                            }
+
+                            let center_label = if self.show_control_center { "收起控制中心" } else { "控制中心" };
+                            if topbar_button(ui, center_label).clicked() {
+                                toggle_center = true;
                             }
                         }
 
@@ -162,10 +172,93 @@ impl App {
                 });
             });
 
+        if toggle_center {
+            self.show_control_center = !self.show_control_center;
+        }
         if toggle_mute {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.audio_muted = !audio_muted;
         }
+
+        if self.show_control_center && connected {
+            let mut close_center = false;
+            egui::Area::new(Id::new("session_control_center"))
+                .order(Order::Foreground)
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 54.0))
+                .movable(false)
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(12)
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(268.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("控制中心").size(15.0).strong().color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("关闭").clicked() {
+                                        close_center = true;
+                                    }
+                                });
+                            });
+                            ui.separator();
+                            let mut full = self.fullscreen;
+                            if ui.checkbox(&mut full, "全屏显示").changed() {
+                                self.fullscreen = full;
+                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(full));
+                            }
+                            let mut muted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted;
+                            if ui
+                                .add_enabled(
+                                    audio_active,
+                                    egui::Checkbox::new(
+                                        &mut muted,
+                                        if audio_active { "静音远程声音" } else { "未收到远程声音" },
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted = muted;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("剪贴板同步").size(13.5).color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (label, color) = if clipboard_status.1 {
+                                        ("写入失败", DANGER)
+                                    } else if clipboard_status.0 {
+                                        ("已开启", OK)
+                                    } else {
+                                        ("已关闭", DIM)
+                                    };
+                                    ui.label(RichText::new(label).size(12.0).color(color));
+                                });
+                            });
+                            ui.add(
+                                Label::new(
+                                    RichText::new("会话中可直接用 Cmd/Ctrl+C、C、X、V 操作远端；仅同步纯文本，最多 32768 个字符。")
+                                        .size(11.0)
+                                        .color(DIM),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("发送文字").clicked() {
+                                    ctx.memory_mut(|m| m.request_focus(send_text_id()));
+                                    self.show_control_center = false;
+                                }
+                                if ui.button("断开连接").clicked() {
+                                    disconnect_clicked = true;
+                                }
+                            });
+                        });
+                });
+            if close_center {
+                self.show_control_center = false;
+            }
+        }
+
         if disconnect_clicked {
             self.leave_session(ctx, true, true);
             return;
@@ -249,7 +342,7 @@ impl App {
                     .interactable(false)
                     .show(ctx, |ui| {
                         Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(8, 14, 26, 215))
+                            .fill(CARD)
                             .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
                             .corner_radius(14)
                             .inner_margin(Margin::symmetric(14, 7))
@@ -302,9 +395,9 @@ pub(super) fn overlay(
         .movable(false)
         .show(ctx, |ui| {
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(13, 22, 38, 248))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 52, 78)))
-                .corner_radius(18)
+                .fill(CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .corner_radius(10)
                 .inner_margin(Margin::symmetric(28, 24))
                 .show(ui, |ui| {
                     ui.set_width(360.0);

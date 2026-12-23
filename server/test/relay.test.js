@@ -419,6 +419,33 @@ test('health endpoint reports version and live counters', async () => {
   }
 });
 
+test('either endpoint can disable clipboard sync for both directions', async () => {
+  for (const viewerEnabled of [true, false]) {
+    const env = await makeServer();
+    try {
+      const host = await registerHost(env);
+      const ctrl = await Client.connect(env.controlUrl(host.id));
+      const { requestId } = await ctrl.nextJson('requesting');
+      await host.client.nextJson('incoming');
+      ctrl.sendJson({ type: 'hello', clipboard: viewerEnabled });
+      ctrl.sendJson({ type: 'auth', requestId, password: 'pw' });
+      await host.client.nextJson('auth');
+      host.client.sendJson({ type: 'auth_result', requestId, ok: true, clipboard: !viewerEnabled });
+      assert.equal((await ctrl.nextJson('connected')).clipboard, false);
+      assert.equal((await host.client.nextJson('peer_connected')).clipboard, false);
+      ctrl.sendJson({ type: 'clipboard', text: 'disabled' });
+      ctrl.sendJson({ type: 'ping', t: 1 });
+      await host.client.nextJson('ping');
+      host.client.sendJson({ type: 'clipboard', text: 'disabled' });
+      host.client.sendJson({ type: 'pong', t: 1 });
+      await ctrl.nextJson('pong');
+      for (const client of [host.client, ctrl]) {
+        assert.ok(!client.queue.some(({ json }) => json?.type === 'clipboard'));
+      }
+    } finally { await env.cleanup(); }
+  }
+});
+
 test('viewer hello is sanitized and forwarded with auth; connected includes host id', async () => {
   const env = await makeServer();
   try {

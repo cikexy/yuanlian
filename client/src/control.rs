@@ -42,6 +42,8 @@ pub struct Shared {
     pub audio_active: bool,
     /// Local mute: received audio packets are dropped while true.
     pub audio_muted: bool,
+    pub clipboard_enabled: bool,
+    pub clipboard_error: bool,
 }
 
 pub fn new_state() -> State {
@@ -53,6 +55,8 @@ pub fn new_state() -> State {
         rtt_ms: None,
         audio_active: false,
         audio_muted: false,
+        clipboard_enabled: false,
+        clipboard_error: false,
     }))
 }
 
@@ -113,6 +117,8 @@ pub fn connect(
         };
         guard.frame = None;
         guard.frame_gen = 0;
+        guard.clipboard_enabled = false;
+        guard.clipboard_error = false;
         guard.rtt_ms = None;
         guard.audio_active = false;
         guard.attempt
@@ -279,6 +285,7 @@ async fn run_attempt(
     if let Some(viewer) = &viewer {
         let hello = json!({
             "type": "hello",
+            "clipboard": sync_clipboard,
             "id": viewer.id,
             "name": viewer.name,
             "platform": viewer.platform,
@@ -331,7 +338,7 @@ async fn run_attempt(
     let mut connected = false;
     let mut audio: Option<crate::audio::AudioPlayer> = None;
     let mut audio_failed = false;
-    let mut clipboard_tx: Option<std::sync::mpsc::Sender<String>> = None;
+    let mut clipboard_tx: Option<std::sync::mpsc::Sender<crate::clipboard::Write>> = None;
     let mut ping_timer = tokio::time::interval(Duration::from_millis(2500));
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping_timer.tick().await;
@@ -437,8 +444,9 @@ async fn run_attempt(
                                     }
                                 }
                             }
-                            "connected" => {
+                            "connected" if !connected => {
                                 connected = true;
+                                let clipboard_enabled = sync_clipboard && value["clipboard"] != false;
                                 let host = value.get("host");
                                 let peer_name = host
                                     .and_then(|h| h.get("name"))
@@ -462,9 +470,10 @@ async fn run_attempt(
                                     s.rtt_ms = None;
                                     s.audio_active = false;
                                     s.audio_muted = false;
+                                    s.clipboard_enabled = clipboard_enabled;
                                 });
-                                if sync_clipboard {
-                                    let (clip_tx, clip_rx) = std::sync::mpsc::channel::<String>();
+                                if clipboard_enabled {
+                                    let (clip_tx, clip_rx) = std::sync::mpsc::channel();
                                     let _ = crate::clipboard::spawn_control_worker(out_tx.clone(), clip_rx);
                                     clipboard_tx = Some(clip_tx);
                                 }
@@ -478,6 +487,7 @@ async fn run_attempt(
                                     update(&shared, attempt, |s| s.rtt_ms = Some(rtt));
                                 }
                             }
+                            "clipboard_error" => update(&shared, attempt, |s| s.clipboard_error = true),
                             "clipboard" => {
                                 if let Some(text) = value
                                     .get("text")
@@ -485,7 +495,9 @@ async fn run_attempt(
                                     .and_then(crate::clipboard::sanitize_clipboard_text)
                                 {
                                     if let Some(tx) = &clipboard_tx {
-                                        let _ = tx.send(text.to_string());
+                                        if !crate::clipboard::apply_before_input(tx, text.to_string()).await {
+                                            update(&shared, attempt, |s| s.clipboard_error = true);
+                                        }
                                     }
                                 }
                             }
@@ -1050,5 +1062,135 @@ mod tests {
         assert_eq!(store.devices().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a desktop clipboard"]
+    async fn real_clipboard_roundtrip_with_relay() {
+        use arboard::Clipboard;
+
+        let mut clipboard = Clipboard::new().expect("clipboard unavailable");
+        let saved = clipboard.get_text().ok();
+        let token = format!("yuanlian-clip-{}", std::process::id());
+        let local_text = format!("{token}-out");
+        let remote_text = format!("{token}-from-remote");
+        let expected_out = local_text.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote_expected = remote_text.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type": "requesting", "requestId": "req-clip"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let (mut hello, mut auth) = (false, false);
+            while !(hello && auth) {
+                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                match value["type"].as_str() {
+                    Some("hello") => {
+                        assert_eq!(value["clipboard"], true);
+                        hello = true;
+                    }
+                    Some("auth") => auth = true,
+                    _ => {}
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "type": "connected",
+                    "requestId": "req-clip",
+                    "clipboard": true,
+                    "host": {"id": "123456789", "name": "测试主机", "platform": "macos"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // A local copy on the controller is sent to the remote host.
+            let outgoing = expected_out.clone();
+            let started = std::time::Instant::now();
+            loop {
+                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                if value["type"] == "clipboard" {
+                    assert_eq!(value["text"], outgoing);
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5), "local copy was not forwarded");
+            }
+
+            // Remote clipboard is applied locally and must not be echoed back.
+            ws.send(Message::Text(
+                json!({"type": "clipboard", "text": remote_expected}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let echo = tokio::time::timeout(Duration::from_millis(700), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                            if value["type"] == "clipboard" {
+                                break Some(value);
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        // The viewer may finish the test and disconnect; that is not an echo.
+                        _ => break None,
+                    }
+                }
+            })
+            .await;
+            match echo {
+                Ok(Some(value)) => panic!("remote clipboard was echoed back: {value:?}"),
+                Ok(None) | Err(_) => {}
+            }
+        });
+
+        let state = new_state();
+        let handle = tokio::runtime::Handle::current();
+        let conn = connect(
+            &handle,
+            state.clone(),
+            ConnectRequest {
+                server: format!("http://{addr}"),
+                id: "123456789".to_string(),
+                password: "pw".to_string(),
+                sync_clipboard: true,
+                viewer: Some(PeerInfo {
+                    id: "987654321".to_string(),
+                    name: "测试控端".to_string(),
+                    platform: "windows".to_string(),
+                }),
+            },
+            None,
+        );
+        wait_until(&state, "connected with clipboard", |s| {
+            s.status.is_connected() && s.clipboard_enabled
+        })
+        .await;
+
+        clipboard.set_text(local_text).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if clipboard.get_text().ok().as_deref() == Some(remote_text.as_str()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "remote clipboard was not applied locally");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(!state.lock().unwrap().clipboard_error);
+        conn.tx.send(Command::Disconnect).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+        if let Some(saved) = saved {
+            let _ = clipboard.set_text(saved);
+        } else {
+            let _ = clipboard.clear();
+        }
     }
 }

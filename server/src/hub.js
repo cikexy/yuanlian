@@ -285,6 +285,8 @@ export class Hub {
 
     if (!host.controller) return;
     const ctrl = host.controller;
+    if (msg.type === 'clipboard' && (!ctrl.clipboard || typeof msg.text !== 'string'
+      || !msg.text.length || msg.text.length > MAX_CLIPBOARD_CHARS)) return;
     if (msg.type === 'pong') {
       sendJson(ctrl.ws, { type: 'pong', t: msg.t });
       return;
@@ -329,12 +331,14 @@ export class Hub {
       host.controller = ctrl;
       ctrl.host = host;
       ctrl.state = 'paired';
+      ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
         type: 'connected',
+        clipboard: ctrl.clipboard,
         requestId: ctrl.id,
         host: { id: host.id, name: host.name, platform: host.platform },
       });
-      sendJson(host.ws, { type: 'peer_connected', requestId: ctrl.id });
+      sendJson(host.ws, { type: 'peer_connected', requestId: ctrl.id, clipboard: ctrl.clipboard });
       this.logger.info?.(`[hub] session start host=${host.id} controller=${ctrl.id}`);
       return;
     }
@@ -458,7 +462,8 @@ export class Hub {
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg.type !== 'string') return;
 
-    if (msg.type === 'hello') {
+    if (msg.type === 'hello' && ctrl.state === 'pending' && !ctrl.authInFlight) {
+      ctrl.clipboard = msg.clipboard !== false;
       // Optional display identity of the viewer, forwarded to the host for
       // connection history and approval prompts. Never trusted for auth.
       ctrl.viewer = {
@@ -494,7 +499,7 @@ export class Hub {
       if (!INPUT_KINDS.has(msg.kind)) return;
       if (msg.kind === 'text' && (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_INPUT_TEXT)) return;
       sendJson(host.ws, msg);
-    } else if (msg.type === 'clipboard') {
+    } else if (msg.type === 'clipboard' && ctrl.clipboard) {
       // Plain-text clipboard sync from viewer to host.
       if (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_CLIPBOARD_CHARS) return;
       sendJson(host.ws, { type: 'clipboard', text: msg.text });
