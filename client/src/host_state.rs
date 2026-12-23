@@ -54,6 +54,8 @@ pub struct LogEntry {
 pub struct ConnectedInfo {
     pub request_id: String,
     pub connected_at_ms: u64,
+    /// Who is controlling this computer, when the relay supplied it.
+    pub viewer: Option<crate::protocol::PeerInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +63,7 @@ pub struct ConnectedInfo {
 pub struct PendingApprovalInfo {
     pub request_id: String,
     pub since_ms: u64,
+    pub viewer: Option<crate::protocol::PeerInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +111,8 @@ pub struct HostState {
     pub host_tx: mpsc::Sender<HostCommand>,
     pub input_tx: mpsc::UnboundedSender<InputCmd>,
     pub reconnect_tx: watch::Sender<u64>,
+    /// Connection history and saved devices (also written by the controller task).
+    pub history: std::sync::Arc<crate::history::HistoryStore>,
     pub(crate) save_lock: Mutex<()>,
 }
 

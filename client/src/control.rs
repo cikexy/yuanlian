@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol;
+use crate::history::{HistoryStore, STATUS_CANCELLED, STATUS_FAILED, STATUS_SUCCESS};
+use crate::protocol::{self, PeerInfo};
 
 pub type State = Arc<Mutex<Shared>>;
 
@@ -39,6 +40,8 @@ pub struct Shared {
     pub rtt_ms: Option<u32>,
     /// True while remote system audio is being played locally.
     pub audio_active: bool,
+    /// Local mute: received audio packets are dropped while true.
+    pub audio_muted: bool,
 }
 
 pub fn new_state() -> State {
@@ -49,6 +52,7 @@ pub fn new_state() -> State {
         frame_gen: 0,
         rtt_ms: None,
         audio_active: false,
+        audio_muted: false,
     }))
 }
 
@@ -82,14 +86,22 @@ pub fn set_idle_if_current(shared: &State, attempt: u64) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Everything needed to start one outgoing connection attempt.
+pub struct ConnectRequest {
+    pub server: String,
+    pub id: String,
+    pub password: String,
+    pub sync_clipboard: bool,
+    /// Identity of this computer, announced to the relay so the remote host can
+    /// show who is connecting and record it in its own connection history.
+    pub viewer: Option<PeerInfo>,
+}
+
 pub fn connect(
     rt: &tokio::runtime::Handle,
     shared: State,
-    server: String,
-    id: String,
-    password: String,
-    sync_clipboard: bool,
+    request: ConnectRequest,
+    history: Option<Arc<HistoryStore>>,
 ) -> ConnHandle {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     let attempt = {
@@ -107,7 +119,7 @@ pub fn connect(
     };
     let shared_clone = shared.clone();
     rt.spawn(async move {
-        run_attempt(shared_clone, attempt, server, id, password, sync_clipboard, &mut rx).await;
+        run_attempt(shared_clone, attempt, request, history, &mut rx).await;
     });
     ConnHandle { tx }
 }
@@ -140,19 +152,68 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Writes the outcome of an outgoing attempt into the persisted history, even
+/// when the task is cancelled or dropped unexpectedly.
+struct AttemptHistory {
+    store: Option<Arc<HistoryStore>>,
+    record_id: Option<String>,
+    connected: bool,
+    finished: bool,
+}
+
+impl AttemptHistory {
+    fn begin(store: &Option<Arc<HistoryStore>>, target_id: &str) -> Self {
+        let record_id = store.as_ref().map(|store| store.create_outgoing(target_id));
+        Self { store: store.clone(), record_id, connected: false, finished: false }
+    }
+
+    fn connected(&mut self, id: &str, name: &str, platform: &str) {
+        self.connected = true;
+        if let (Some(store), Some(record_id)) = (&self.store, &self.record_id) {
+            store.mark_connected(record_id, id, name, platform);
+        }
+    }
+
+    fn finish(&mut self, outcome: &str, detail: &str) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let (Some(store), Some(record_id)) = (&self.store, &self.record_id) {
+            store.finish(record_id, outcome, detail);
+        }
+    }
+
+    fn finish_closed(&mut self, was_connected: bool, detail: &str) {
+        let outcome = if was_connected { STATUS_SUCCESS } else { STATUS_FAILED };
+        self.finish(outcome, detail);
+    }
+}
+
+impl Drop for AttemptHistory {
+    fn drop(&mut self) {
+        if !self.finished {
+            let outcome = if self.connected { STATUS_SUCCESS } else { STATUS_FAILED };
+            self.finish(outcome, "连接已中断");
+        }
+    }
+}
+
 async fn run_attempt(
     shared: State,
     attempt: u64,
-    server: String,
-    id: String,
-    password: String,
-    sync_clipboard: bool,
+    request: ConnectRequest,
+    history_store: Option<Arc<HistoryStore>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
 ) {
+    let ConnectRequest { server, id, password, sync_clipboard, viewer } = request;
+    let mut history = AttemptHistory::begin(&history_store, &id);
     let url = match protocol::control_ws_url(&server, &id) {
         Ok(url) => url,
         Err(error) => {
-            fail(&shared, attempt, "无法建立连接", format!("中继服务器地址无效：{error}"));
+            let detail = format!("中继服务器地址无效：{error}");
+            history.finish(STATUS_FAILED, &detail);
+            fail(&shared, attempt, "无法建立连接", detail);
             return;
         }
     };
@@ -166,11 +227,15 @@ async fn run_attempt(
 
     let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async(url.as_str())).await {
         Err(_) => {
-            fail(&shared, attempt, "无法建立连接", "连接中继服务器超时，请检查网络或服务器地址。".to_string());
+            let detail = "连接中继服务器超时，请检查网络或服务器地址。".to_string();
+            history.finish(STATUS_FAILED, &detail);
+            fail(&shared, attempt, "无法建立连接", detail);
             return;
         }
         Ok(Err(error)) => {
-            fail(&shared, attempt, "无法建立连接", describe_connect_error(&error.to_string(), &url));
+            let detail = describe_connect_error(&error.to_string(), &url);
+            history.finish(STATUS_FAILED, &detail);
+            fail(&shared, attempt, "无法建立连接", detail);
             return;
         }
         Ok(Ok((ws, _))) => ws,
@@ -183,6 +248,7 @@ async fn run_attempt(
             guard.attempt == attempt && matches!(guard.status, Status::Connecting { .. })
         };
         if !active {
+            history.finish(STATUS_CANCELLED, "已取消连接");
             let mut ws = ws;
             let _ = ws.close(None).await;
             return;
@@ -208,6 +274,17 @@ async fn run_attempt(
         }
         let _ = sink.close().await;
     });
+
+    // Announce who is connecting so the remote host can show and record it.
+    if let Some(viewer) = &viewer {
+        let hello = json!({
+            "type": "hello",
+            "id": viewer.id,
+            "name": viewer.name,
+            "platform": viewer.platform,
+        });
+        let _ = out_tx.send(Message::Text(hello.to_string().into()));
+    }
 
     // Video decoding runs on its own task and always picks up the newest
     // frame, so JPEG decoding at 4K / high frame rates never blocks incoming
@@ -268,6 +345,11 @@ async fn run_attempt(
                     }
                     _ => {
                         // User cancelled or disconnected.
+                        if connected {
+                            history.finish(STATUS_SUCCESS, "已断开连接");
+                        } else {
+                            history.finish(STATUS_CANCELLED, "已取消连接");
+                        }
                         let _ = out_tx.send(Message::Close(None));
                         drop(out_tx);
                         let _ = tokio::time::timeout(Duration::from_millis(600), writer).await;
@@ -285,6 +367,8 @@ async fn run_attempt(
             }
             incoming = stream.next() => {
                 let Some(incoming) = incoming else {
+                    let detail = close_description(None, connected, false);
+                    history.finish_closed(connected, &detail);
                     finish_closed(&shared, attempt, None, false);
                     drop(out_tx);
                     let _ = writer.await;
@@ -292,6 +376,8 @@ async fn run_attempt(
                 };
                 match incoming {
                     Err(error) => {
+                        let detail = close_description(None, connected, true);
+                        history.finish_closed(connected, &detail);
                         finish_closed(&shared, attempt, None, true);
                         eprintln!("[net] ws error: {error}");
                         drop(out_tx);
@@ -320,7 +406,10 @@ async fn run_attempt(
                                 }
                             }
                             if let Some(player) = &audio {
-                                player.push_frame(&bytes);
+                                let muted = lock(&shared).audio_muted;
+                                if !muted {
+                                    player.push_frame(&bytes);
+                                }
                             }
                         } else {
                             // Keep only the newest pending frame for the decoder.
@@ -362,10 +451,17 @@ async fn run_attempt(
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
+                                let host_id = host
+                                    .and_then(|h| h.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| id.clone());
+                                history.connected(&host_id, &peer_name, &platform);
                                 update(&shared, attempt, |s| {
                                     s.status = Status::Connected { peer_name, platform };
                                     s.rtt_ms = None;
                                     s.audio_active = false;
+                                    s.audio_muted = false;
                                 });
                                 if sync_clipboard {
                                     let (clip_tx, clip_rx) = std::sync::mpsc::channel::<String>();
@@ -402,6 +498,7 @@ async fn run_attempt(
                                         .filter(|reason| !reason.trim().is_empty())
                                         .unwrap_or("连接密码错误，请向对方确认后重试。")
                                         .to_string();
+                                    history.finish(STATUS_FAILED, &detail);
                                     fail(&shared, attempt, "密码不正确", detail);
                                     let _ = out_tx.send(Message::Close(None));
                                     drop(out_tx);
@@ -418,6 +515,7 @@ async fn run_attempt(
                                 } else {
                                     message
                                 };
+                                history.finish(STATUS_FAILED, &format!("{title}：{detail}"));
                                 fail(&shared, attempt, title, detail);
                                 let _ = out_tx.send(Message::Close(None));
                                 drop(out_tx);
@@ -429,6 +527,8 @@ async fn run_attempt(
                     }
                     Ok(Message::Close(frame)) => {
                         let close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                        let detail = close_description(close.as_ref(), connected, false);
+                        history.finish_closed(connected, &detail);
                         finish_closed(&shared, attempt, close, false);
                         drop(out_tx);
                         let _ = writer.await;
@@ -587,10 +687,14 @@ mod tests {
         let conn = connect(
             &handle,
             state.clone(),
-            format!("http://{addr}"),
-            "123456789".to_string(),
-            password.to_string(),
-            false,
+            ConnectRequest {
+                server: format!("http://{addr}"),
+                id: "123456789".to_string(),
+                password: password.to_string(),
+                sync_clipboard: false,
+                viewer: None,
+            },
+            None,
         );
         (state, conn)
     }
@@ -825,5 +929,126 @@ mod tests {
                 .expect("server task timed out")
                 .unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn announces_viewer_and_records_outgoing_history() {
+        use crate::history::HistoryStore;
+
+        let dir = std::env::temp_dir().join(format!("yuanlian-control-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(HistoryStore::load(dir.join("history.json")));
+
+        // 1) Successful session: hello is sent, host info updates the record.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type": "requesting", "requestId": "req-h"}).to_string().into()))
+                .await
+                .unwrap();
+            let mut saw_hello = false;
+            let mut saw_auth = false;
+            while !(saw_hello && saw_auth) {
+                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                match value["type"].as_str().unwrap_or("") {
+                    "hello" => {
+                        assert_eq!(value["id"], "952897884");
+                        assert_eq!(value["name"], "家里的 Mac");
+                        assert_eq!(value["platform"], "macos");
+                        saw_hello = true;
+                    }
+                    "auth" => saw_auth = true,
+                    other => panic!("unexpected message: {other}"),
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "type": "connected",
+                    "requestId": "req-h",
+                    "host": {"id": "123456789", "name": "办公室 Mac", "platform": "macos"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            drain_until_close(&mut ws).await;
+        });
+
+        let state = new_state();
+        let handle = tokio::runtime::Handle::current();
+        let conn = connect(
+            &handle,
+            state.clone(),
+            ConnectRequest {
+                server: format!("http://{addr}"),
+                id: "123456789".to_string(),
+                password: "pw".to_string(),
+                sync_clipboard: false,
+                viewer: Some(crate::protocol::PeerInfo {
+                    id: "952897884".to_string(),
+                    name: "家里的 Mac".to_string(),
+                    platform: "macos".to_string(),
+                }),
+            },
+            Some(store.clone()),
+        );
+        wait_until(&state, "connected", |s| s.status.is_connected()).await;
+        conn.tx.send(Command::Disconnect).unwrap();
+        wait_until(&state, "idle", |s| matches!(s.status, Status::Idle)).await;
+        tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+
+        let records = store.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].direction, "out");
+        assert_eq!(records[0].peer_id, "123456789");
+        assert_eq!(records[0].peer_name, "办公室 Mac");
+        assert_eq!(records[0].status, "success");
+        assert_eq!(records[0].detail, "已断开连接");
+        assert!(records[0].connected_at_ms.is_some());
+        let devices = store.devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "123456789");
+        assert_eq!(devices[0].connect_count, 1);
+
+        // 2) Failed attempt (host offline): recorded as failed with the reason.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type": "error", "code": "host_offline", "message": "被控设备不在线"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            drain_until_close(&mut ws).await;
+        });
+        let state = new_state();
+        let _conn = connect(
+            &handle,
+            state.clone(),
+            ConnectRequest {
+                server: format!("http://{addr}"),
+                id: "222333444".to_string(),
+                password: "pw".to_string(),
+                sync_clipboard: false,
+                viewer: None,
+            },
+            Some(store.clone()),
+        );
+        wait_until(&state, "error status", |s| matches!(s.status, Status::Error { .. })).await;
+        tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+
+        let records = store.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].peer_id, "222333444");
+        assert_eq!(records[0].status, "failed");
+        assert!(records[0].detail.contains("设备不在线"), "detail: {}", records[0].detail);
+        assert_eq!(store.devices().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

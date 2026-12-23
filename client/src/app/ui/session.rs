@@ -51,6 +51,8 @@ impl App {
 
         let mut disconnect_clicked = false;
         let mut toggle_fullscreen = false;
+        let audio_muted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted;
+        let mut toggle_mute = false;
 
         TopBottomPanel::top("session_top_bar")
             .frame(
@@ -98,6 +100,13 @@ impl App {
                             toggle_fullscreen = true;
                         }
 
+                        if connected && audio_active {
+                            let mute_label = if audio_muted { "恢复声音" } else { "静音" };
+                            if topbar_button(ui, mute_label).clicked() {
+                                toggle_mute = true;
+                            }
+                        }
+
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
@@ -107,7 +116,7 @@ impl App {
                             topbar_metric(ui, "FPS", &fps_text);
                             topbar_metric(ui, "RTT", &rtt_text);
                             if audio_active {
-                                topbar_metric(ui, "声音", "播放中");
+                                topbar_metric(ui, "声音", if audio_muted { "已静音" } else { "播放中" });
                             }
                             ui.add_space(4.0);
                             ui.separator();
@@ -153,6 +162,10 @@ impl App {
                 });
             });
 
+        if toggle_mute {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.audio_muted = !audio_muted;
+        }
         if disconnect_clicked {
             self.leave_session(ctx, true, true);
             return;

@@ -111,6 +111,11 @@ impl App {
                             }
 
                             ui.add_space(16.0);
+                            if let Some(id) = self.ui_recent_devices(ui) {
+                                self.prefill_device(ctx, &id, "已选择设备，请输入对方当前的连接密码");
+                            }
+
+                            ui.add_space(14.0);
                             ui_steps_card(ui);
 
                             ui.add_space(14.0);
@@ -196,10 +201,16 @@ impl App {
                     status_dot(ui, WARN);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("有设备请求控制本机").size(15.5).strong().color(TEXT));
+                        let who = pending
+                            .viewer
+                            .as_ref()
+                            .map(crate::host::describe_viewer)
+                            .map(|label| format!("{label} "))
+                            .unwrap_or_default();
                         ui.add(
                             Label::new(
                                 RichText::new(format!(
-                                    "对方已通过密码验证，正在等待你确认。请求将在 {remaining} 秒后自动失效。"
+                                    "{who}已通过密码验证，正在等待你确认。请求将在 {remaining} 秒后自动失效。"
                                 ))
                                 .size(12.0)
                                 .color(MUTED),
@@ -235,6 +246,11 @@ impl App {
         let audio_mode = if cfg.send_audio { "共享系统声音" } else { "不共享声音" };
         let clipboard_mode = if cfg.sync_clipboard { "同步剪贴板" } else { "不同步剪贴板" };
         let rt = self.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let viewer_label = connected
+            .viewer
+            .as_ref()
+            .map(crate::host::describe_viewer)
+            .unwrap_or_else(|| "对方设备".to_string());
         let mut disconnect = false;
         ribbon(
             ui,
@@ -248,7 +264,7 @@ impl App {
                         ui.add(
                             Label::new(
                                 RichText::new(format!(
-                                    "已连接 {} · {input_mode} · {audio_mode} · {clipboard_mode} · 已发送 {} 帧 / {}",
+                                    "{viewer_label} 已连接 {} · {input_mode} · {audio_mode} · {clipboard_mode} · 已发送 {} 帧 / {}",
                                     fmt_duration(elapsed),
                                     rt.frames_sent,
                                     fmt_bytes(rt.bytes_sent)
@@ -465,6 +481,7 @@ impl App {
                 });
                 let pw_resp = ui.add(
                     TextEdit::singleline(&mut self.password)
+                        .id(password_id())
                         .password(!self.show_password)
                         .hint_text("输入对方客户端上显示的连接密码")
                         .desired_width(f32::INFINITY)
@@ -497,6 +514,88 @@ impl App {
                 );
             });
         submit
+    }
+}
+
+impl App {
+    /// Compact "recent devices" strip under the two main cards. Returns a device
+    /// ID when the user clicks one of its "连接" buttons.
+    fn ui_recent_devices(&mut self, ui: &mut Ui) -> Option<String> {
+        let devices = self.host.history.recent_devices(4);
+        if devices.is_empty() {
+            return None;
+        }
+        let mut chosen = None;
+        Frame::NONE
+            .fill(Color32::from_rgb(10, 18, 32))
+            .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+            .corner_radius(16)
+            .inner_margin(Margin::symmetric(20, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("最近连接的设备").size(13.0).strong().color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("点击「连接」自动填入设备 ID").size(11.0).color(DIM));
+                    });
+                });
+                ui.add_space(8.0);
+                let gap = 12.0;
+                let count = devices.len().max(1) as f32;
+                let col = ((ui.available_width() - gap * (count - 1.0)) / count).max(140.0);
+                ui.horizontal(|ui| {
+                    for (index, device) in devices.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(gap);
+                        }
+                        Frame::NONE
+                            .fill(Color32::from_rgb(13, 24, 40))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                            .corner_radius(12)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(col - 26.0);
+                                // Frame contents inherit the outer horizontal layout,
+                                // so reset to a vertical stack for each card.
+                                ui.vertical(|ui| {
+                                    ui.set_width(col - 26.0);
+                                    ui.horizontal(|ui| {
+                                        let platform = protocol::platform_label(&device.platform);
+                                        let name = device.display_name().to_string();
+                                        ui.add(
+                                            Label::new(RichText::new(name).size(13.0).strong().color(TEXT))
+                                                .truncate(),
+                                        );
+                                        if !platform.is_empty() {
+                                            ui.label(RichText::new(platform).size(10.5).color(DIM));
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(protocol::format_device_id(&device.id))
+                                            .size(11.5)
+                                            .color(ACCENT),
+                                    );
+                                    ui.add_space(4.0);
+                                    let connected_at = if device.last_connected_at_ms > 0 {
+                                        crate::history::format_timestamp(device.last_connected_at_ms)
+                                    } else {
+                                        "手动添加".to_string()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(connected_at).size(10.5).color(DIM));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if small_primary(ui, "连接").clicked() {
+                                                chosen = Some(device.id.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                    }
+                });
+            });
+        chosen
     }
 }
 

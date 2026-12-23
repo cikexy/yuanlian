@@ -43,6 +43,10 @@ pub fn send_text_id() -> Id {
     Id::new("yuanlian_send_text")
 }
 
+pub fn password_id() -> Id {
+    Id::new("yuanlian_connect_password")
+}
+
 pub struct Options {
     pub id: String,
     pub password: String,
@@ -52,6 +56,8 @@ pub struct Options {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HomeTab {
     Remote,
+    Devices,
+    History,
     Settings,
 }
 
@@ -103,6 +109,19 @@ pub struct App {
     show_local_password: bool,
     form_error: Option<String>,
 
+    // Devices page (saved devices + manual add form)
+    device_add_id: String,
+    device_add_alias: String,
+    device_form_error: Option<String>,
+    device_search: String,
+
+    // History page: two-step "clear all" confirmation expires after a few seconds.
+    history_clear_armed: bool,
+    history_clear_armed_at: Option<Instant>,
+
+    // About window opened from the top-bar menu
+    show_about: bool,
+
     // Remote session
     texture: Option<TextureHandle>,
     frame_gen_seen: u64,
@@ -149,10 +168,11 @@ impl App {
         let cfg = host.config_snapshot();
         crate::autostart::refresh_if_enabled();
         let autostart_enabled = crate::autostart::is_enabled();
-        let initial_tab = if std::env::var("YUANLIAN_SCREENSHOT_TAB").is_ok_and(|v| v == "settings") {
-            HomeTab::Settings
-        } else {
-            HomeTab::Remote
+        let initial_tab = match std::env::var("YUANLIAN_SCREENSHOT_TAB").as_deref() {
+            Ok("settings") => HomeTab::Settings,
+            Ok("devices") => HomeTab::Devices,
+            Ok("history") => HomeTab::History,
+            _ => HomeTab::Remote,
         };
         let mut app = Self {
             rt,
@@ -181,6 +201,13 @@ impl App {
             show_password: false,
             show_local_password: true,
             form_error: None,
+            device_add_id: String::new(),
+            device_add_alias: String::new(),
+            device_form_error: None,
+            device_search: String::new(),
+            history_clear_armed: false,
+            history_clear_armed_at: None,
+            show_about: false,
             texture: None,
             frame_gen_seen: 0,
             stage_rect: None,
@@ -335,14 +362,20 @@ impl App {
         self.frame_gen_seen = 0;
         self.reset_metrics();
 
-        let handle = control::connect(
-            &self.rt,
-            self.shared.clone(),
+        let viewer = protocol::PeerInfo {
+            id: host_cfg.id.clone().unwrap_or_default(),
+            name: host_cfg.name.clone(),
+            platform: crate::host_config::platform_name().to_string(),
+        }
+        .sanitized();
+        let request = control::ConnectRequest {
             server,
             id,
-            self.password.clone(),
-            host_cfg.sync_clipboard,
-        );
+            password: self.password.clone(),
+            sync_clipboard: host_cfg.sync_clipboard,
+            viewer: Some(viewer),
+        };
+        let handle = control::connect(&self.rt, self.shared.clone(), request, Some(self.host.history.clone()));
         self.conn = Some(handle);
     }
 
@@ -376,6 +409,34 @@ impl App {
         }
         self.reset_metrics();
         ctx.memory_mut(|m| m.surrender_focus(send_text_id()));
+    }
+
+    /// Fills the remote device ID on the home tab and focuses the password box.
+    pub(super) fn prefill_device(&mut self, ctx: &Context, id: &str, note: &str) {
+        self.device_id = protocol::format_device_id(id);
+        self.password.clear();
+        self.form_error = None;
+        self.tab = HomeTab::Remote;
+        ctx.memory_mut(|m| m.request_focus(password_id()));
+        self.toast(note, false);
+    }
+
+    pub(super) fn open_config_dir(&mut self) {
+        let dir = match self.host.config_path.parent() {
+            Some(dir) => dir.to_path_buf(),
+            None => return,
+        };
+        let result = if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(&dir).spawn()
+        } else if cfg!(target_os = "windows") {
+            std::process::Command::new("explorer").arg(&dir).spawn()
+        } else {
+            std::process::Command::new("xdg-open").arg(&dir).spawn()
+        };
+        match result {
+            Ok(_) => self.toast(format!("已打开配置文件夹：{}", dir.display()), false),
+            Err(error) => self.toast(format!("无法打开配置文件夹：{error}"), true),
+        }
     }
 
     fn send_text(&mut self) {

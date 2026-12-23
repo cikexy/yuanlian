@@ -18,15 +18,20 @@
 - **统一客户端（原生桌面软件）**：Rust + egui/eframe 直接绘制窗口，不依赖浏览器或 WebView；Windows / macOS / Linux 编译为单个可执行文件。
 - **免注册免登录**：首次启动自动向中继注册并分配固定 9 位设备 ID；凭据（`id` + `secret`）保存在本机配置文件，服务端只保存 `secret` 的 SHA-256 哈希。
 - **随机临时密码 / 自定义密码**：默认启动时随机生成 8 位易读密码，仅存在内存，每次会话结束自动更换，也可在首页手动更换；在「设置与日志」中填写 4–64 个字符即可改用固定的自定义密码（会话结束、连续 5 次错误都不再自动更换），清空后恢复随机临时密码。
-- **像 UU 远程一样的首页**：
-  - 左侧「本机设备」：设备 ID（自动 `XXX XXX XXX` 分组）、连接密码、复制 ID / 复制设备信息 / 复制密码 / 更换或修改密码、在线状态；
-  - 右侧「连接远程电脑」：输入对方 9 位设备 ID 和连接密码，回车或点击「开始连接」；
-  - 会话中显示远程桌面，顶栏包含对方名称/平台、RTT、FPS、分辨率、声音播放状态、发送文字、全屏、断开。
+- **像 UU 远程一样的首页与导航**：
+  - 顶栏四个页面：「远程协助」「设备列表」「连接记录」「设置与日志」，外加「菜单 ▾」（打开配置文件夹 / 关于远联 / 退出远联）；
+  - 左侧「本机设备」：设备 ID（自动 `XXX XXX XXX` 分组）、连接密码、复制 ID / 复制设备信息 / 复制密码 / 更换或修改密码、在线状态；人工确认状态会显示请求者名称、ID 和平台；
+  - 右侧「连接远程电脑」：输入对方 9 位设备 ID 和连接密码，回车或点击「开始连接」；下方显示最近连接的 4 台设备，点「连接」自动填入 ID；
+  - 会话中显示远程桌面，顶栏包含对方名称/ID/平台、RTT、FPS、分辨率、声音播放状态、「静音 / 恢复声音」、发送文字、全屏、断开。
+- **设备列表**：成功连接过的电脑自动保存（名称、平台、上次连接时间、成功连接次数）；支持手动添加 9 位设备 ID、设置/覆盖备注名（别名）、收藏置顶、搜索与移除；备注名只保存在本机。
+- **连接记录**：自动记录每一次本机发起（→ 我控制对方）和本机被控制（← 对方控制我）的会话，包括开始时间、对方设备、持续时长、结果（成功 / 失败 / 已取消 / 连接中）、失败原因（如密码错误、设备离线、连接意外中断）；可一键「再次连接」（重新填入 ID，仍需输入当前密码）、统计筛选，最多保留最近 200 条，可二次确认清空。记录保存在本机 `history.json`（Unix 权限 `0600`），不保存密码、画面、输入或剪贴板内容。
 - **被控能力内嵌**：同一个客户端后台运行本机服务，接收连接请求、校验连接密码、采集屏幕、编码 JPEG、采集系统声音、同步文本剪贴板、注入键鼠与文本、统计流量。
 - **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。
 - **双向文本剪贴板同步**：会话期间任意一方复制文本，另一方直接粘贴即可；仅同步纯文本、最多 32768 个字符，本地轮询并去重防止回环。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
-- **macOS 开机自动启动（登录服务）**：设置页一键注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户的 GUI 域），下次登录由 launchd 自动在后台启动。
+- **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.3.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.3.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.3.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **更完整的设置页**：按「常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动」分组，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址与设备名称，保存后生效）。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
 - **安全机制**：同一设备同一时间只允许一个控制会话；连续 5 次密码错误断开（随机临时密码会更换，自定义密码保持不变）；随机临时密码和自定义密码都不打印日志。
@@ -67,10 +72,13 @@ yuanlian/
 │   │   ├── main.rs                 # CLI、配置初始化、启动本机服务与 eframe
 │   │   ├── app.rs                  # 应用状态：被控服务 + 控制连接 + 远程输入
 │   │   ├── app/ui.rs               # 样式、顶栏、事件循环、输入采集、几何换算
-│   │   ├── app/ui/dashboard.rs     # 远程协助首页：本机设备 + 连接远程电脑
-│   │   ├── app/ui/settings.rs      # 设置与日志
-│   │   ├── app/ui/session.rs       # 远程桌面会话、覆盖层、全屏
-│   │   ├── host.rs                 # 本机服务：注册/认证/审批/会话/采集调度
+│   │   ├── app/ui/dashboard.rs     # 远程协助首页：本机设备 + 连接远程电脑 + 最近设备
+│   │   ├── app/ui/devices.rs       # 设备列表：收藏、备注名、手动添加、搜索、移除
+│   │   ├── app/ui/history.rs       # 连接记录：统计、结果/时长、再次连接、清空
+│   │   ├── app/ui/settings.rs      # 设置（分区）与运行日志
+│   │   ├── app/ui/session.rs       # 远程桌面会话、覆盖层、全屏、静音
+│   │   ├── history.rs              # history.json：连接记录与设备列表持久化
+│   │   ├── host.rs                 # 本机服务：注册/认证/审批/会话/采集调度/入向历史
 │   │   ├── host_state.rs           # 运行状态、密码轮换、日志
 │   │   ├── host_config.rs          # config.json 读写与校验、自定义密码规则
 │   │   ├── host_capture.rs         # xcap 采屏 + JPEG 编码（长驻采集线程，最高 120 fps）
@@ -79,15 +87,15 @@ yuanlian/
 │   │   ├── host_protocol.rs        # YLF1 帧编码、输入事件定义
 │   │   ├── audio.rs                # YLA1 系统声音：cpal 回环采集 + 重采样 + 低延迟播放
 │   │   ├── clipboard.rs            # arboard 纯文本剪贴板轮询同步与去重
-│   │   ├── autostart.rs            # macOS LaunchAgent 登录服务注册/注销/刷新
-│   │   ├── control.rs              # 远程协助：WebSocket、认证、独立帧解码任务、音频播放
-│   │   ├── build.rs                # macOS 弱链接 CoreAudio（兼容低于 14.2 的系统）
+│   │   ├── autostart.rs            # 开机自动启动：macOS LaunchAgent / Windows Run / Linux XDG
+│   │   ├── control.rs              # 远程协助：WebSocket、hello、认证、出向历史、帧解码、音频播放
+│   │   ├── build.rs                # macOS 弱链接 CoreAudio；Windows 嵌入图标与版本资源
 │   │   ├── input.rs                # 控制端键鼠状态与输入 JSON
 │   │   ├── keys.rs                 # egui Key -> W3C code 映射
 │   │   ├── protocol.rs             # 地址规范化、设备 ID、帧头、错误文案
 │   │   ├── fonts.rs                # 系统 CJK 字体探测与加载
 │   │   └── testdata/sample.jpg     # 网络层测试样本帧
-│   ├── assets/AppIcon.icns         # macOS 图标（可选）
+│   ├── assets/{AppIcon.icns,AppIcon.ico,icon-1024.png}  # 应用图标（scripts/make-icons.sh 生成）
 │   └── Cargo.toml
 ├── server/                         # Node.js 中继服务端（Docker）
 │   ├── src/{index.js,config.js,registry.js,hub.js}
@@ -95,8 +103,14 @@ yuanlian/
 │   ├── Dockerfile
 │   └── package.json
 ├── deploy/                         # Caddy HTTPS 反向代理 Compose 示例
+├── scripts/make-icon.swift         # 用 AppKit 绘制 1024px 应用图标
+├── scripts/make-icons.sh           # 生成 AppIcon.icns / AppIcon.ico / icon-1024.png
 ├── scripts/make-macos-app.sh       # 生成 YuanLian.app（Universal）
-├── packaging/README.txt            # 安装包内使用说明
+├── scripts/make-macos-dmg.sh       # 生成拖拽安装 DMG（内含 Applications 快捷方式）
+├── scripts/make-macos-pkg.sh       # 生成安装器 PKG（安装到 /Applications）
+├── scripts/windows-installer.nsi   # Windows NSIS 安装向导（每用户、无管理员权限）
+├── scripts/build-dist.sh           # 一键构建全部 macOS / Windows 发布产物
+├── packaging/README.txt            # 安装包内使用说明（随安装包与 dist 分发）
 ├── .github/workflows/build.yml     # CI：测试、Docker 构建、Windows/macOS 打包
 ├── docker-compose.yml
 ├── .env.example
@@ -177,14 +191,16 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 
 ### 界面说明
 
-- **顶部导航**：「远程协助」首页 / 「设置与日志」；右侧显示本机服务在线状态与当前中继地址。
+- **顶部导航**：「远程协助」/「设备列表」/「连接记录」/「设置与日志」，以及「菜单 ▾」（打开配置文件夹、查看「关于远联」窗口、退出远联）；右侧显示本机服务在线状态与当前中继地址。
 - **本机设备卡片**：设备 ID、连接密码（随机临时密码或自定义密码，可显示/隐藏）、复制 ID、复制设备信息（ID + 密码）、复制密码、更换密码（使用自定义密码时改为「修改密码」，点击跳到设置页）；中继离线时显示错误原因。
 - **连接远程电脑卡片**：对方设备 ID（只保留数字、最多 9 位、自动分组，不许连本机 ID）、连接密码（显示/隐藏，回车可提交）、表单错误提示、开始连接。
 - **请求与状态提示**：
   - 黄色审批条：有设备请求控制本机，显示剩余秒数和「拒绝 / 允许」；
   - 绿色状态条：本机正在被对方控制，显示连接时长、模式、已发送帧数/流量与「断开远程控制」；
   - 底部临时提示条：复制成功、设置保存、密码更换等反馈。
-- **远程会话页**：顶栏显示对方名称、平台、RTT、FPS、分辨率、声音是否正在播放、「发送文字到远程…」「发送」「全屏」「断开」，画面按比例居中适配窗口。
+- **设备列表页**：已保存设备卡片（首字头像、名称、收藏标记、平台、设备 ID、上次连接时间与成功次数）；每行有「连接 / 收藏·取消收藏 / 移除」。右侧可填写 9 位设备 ID 和可选备注名（最多 32 字符，重复 ID 会覆盖备注），并给出说明与数据目录。
+- **连接记录页**：顶部四个统计（全部记录 / 我控制对方 / 对方控制我 / 成功连接）；每条记录显示方向图标、对方名称/ID/平台、开始时间、持续时长（或失败耗时）、结果标签与原因，成功或已结束的记录可「再次连接」；右上角「清空记录」需在 4 秒内二次点击确认。
+- **远程会话页**：顶栏显示对方名称、平台、RTT、FPS、分辨率、声音是否正在播放、「静音 / 恢复声音」（仅共享声音时出现，静音后立即停止播放且不再取音频帧，恢复后继续）、「发送文字到远程…」「发送」「全屏」「断开」，画面按比例居中适配窗口。
 - **连接中 / 错误覆盖层**：连接中可取消；密码错误、设备不在线、设备正忙、超时、对方断开、中继重启等都有中文说明，可「重新连接」或「返回」。
 - **被控中也能收到新请求**：如果你正在控制别的电脑时有人连接本机，会话画面上方会弹出审批条；处理前暂停向远程发送键鼠，避免误操作。
 
@@ -202,9 +218,15 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 
 ### 设置与日志
 
-- 设备名称、中继服务器（`ws://` 明文时显示黄色提醒）、连接密码（可选，4–64 个字符；留空 = 随机临时密码，填写后为固定自定义密码，可点「显示/隐藏」切换明文）、共享显示器（下拉选择 + 刷新列表）、画质 30–95、帧率上限 5–120 fps、画面最大宽度 640–3840 px。
+- 表单分为「常规」「安全与连接密码」「画面与显示」「权限与确认」「声音与剪贴板」「系统与启动」六组：
+  - 常规：设备名称、中继服务器（`ws://` 明文时显示黄色提醒）；
+  - 安全与连接密码：连接密码（可选，4–64 个字符；留空 = 随机临时密码，填写后为固定自定义密码，可点「显示/隐藏」切换明文）；
+  - 画面与显示：共享显示器（下拉选择 + 刷新列表）、画质 30–95、帧率上限 5–120 fps、画面最大宽度 640–3840 px；
+  - 权限与确认：允许对方控制鼠标和键盘（关闭为仅观看）、新连接需要人工确认；
+  - 声音与剪贴板：共享本机系统声音给控制端、双向同步文本剪贴板；
+  - 系统与启动：开机自动启动及当前注册状态（macOS LaunchAgent / Windows 注册表 Run / Linux XDG 自启动项）。
 - 画质预设：「1080p · 60 fps」（1920/60/画质 70）、「4K · 120 fps」（3840/120/画质 82）、「省流」（1280/24/画质 55）。
-- 开关：新连接需要人工确认、允许对方控制鼠标和键盘、共享本机系统声音给控制端、双向同步文本剪贴板；macOS 上还有「开机自动启动（注册为 macOS 登录服务）」及当前注册状态。
+- 底部「填入默认选项」可把画质/帧率/权限/声音/剪贴板/自定义密码恢复为默认值（保留服务器地址与设备名称），点击「保存并应用」后生效。
 - 保存时校验所有字段；自定义密码少于 4 个或多于 64 个字符、包含控制字符会明确提示错误且不修改已保存配置；中继地址、设备名称或密码变更也会提示；清空自定义密码立即恢复为新的随机临时密码。
 - 页面底部有固定的操作栏（设置表单滚动时始终可见）：「保存并应用」写回配置文件；修改服务器地址或名称后本机服务自动重连中继；「重新连接中继」可手动触发；「还原当前配置」恢复表单。
 - 右侧运行日志最多保留 40 条（含输入注入未就绪、连接、验证、会话、系统声音采集、剪贴板异常、密码轮换、开机启动等事件，不记录密码与剪贴板内容），底部显示当前生效设置（地址、名称、密码类型、声音/剪贴板/人工确认/远程输入）、会话统计与配置文件路径。
@@ -219,7 +241,9 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 | Windows | `%APPDATA%\yuanlian\remote\config\config.json` |
 | Linux | `~/.config/remote/config.json`（遵循 `XDG_CONFIG_HOME`） |
 
-Unix 下文件权限为 `0600`，原子写入。字段：
+Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json`（权限 `0600`）保存「设备列表」与「连接记录」：最多 100 台设备和 200 条记录；文件损坏时会保留为 `history.json.bak` 并重新创建；上次异常退出遗留的「连接中」记录会在下次启动时标记为失败（意外中断）。`history.json` 不含任何密码。
+
+`config.json` 字段：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -327,13 +351,14 @@ docker compose -f docker-compose.caddy.yml up -d --build
 ## 测试
 
 ```bash
-# 服务端集成测试（8 项）
+# 服务端集成测试（9 项，含 hello 设备信息脱敏与转发、connected 返回被控端设备 ID）
 cd server && npm test
 
-# 统一客户端单元测试（38 项：URL/ID/帧头、按键映射、输入跟踪/滚轮/坐标、几何适配、
-# 自定义密码/4K/120 校验、YLA1 音频帧编解码与重采样/播放插值、剪贴板文本校验与消息、
-# LaunchAgent plist 生成与路径识别、本机服务配置/密码/帧协议/输入注入表、
-# 控制端假中继握手/认证/帧解码/错误关闭码/断开）
+# 统一客户端单元测试（46 项通过 + 2 项需真实设备的 ignored：URL/ID/帧头、按键映射、
+# 输入跟踪/滚轮/坐标、几何适配、自定义密码/4K/120 校验、YLA1 音频帧编解码与重采样/播放插值、
+# 剪贴板文本校验与消息、history.json 记录/设备/收藏/损坏恢复/上限/异常中断、
+# LaunchAgent plist 与 Linux desktop 渲染/路径识别、本机服务配置/密码/帧协议/输入注入表、
+# 控制端假中继握手/hello 上报/connected 与出向历史写入/认证/帧解码/错误关闭码/断开）
 cd client && cargo test
 
 # 需要真实音频设备或桌面剪贴板的可选测试（已在本机实测通过）
@@ -345,16 +370,39 @@ cargo test real_clipboard_worker_applies_remote_and_reports_local -- --ignored -
 客户端与测试相关说明：
 
 - 网络层测试使用真实 TCP + 本地假 WebSocket 服务端，验证 `requesting -> auth -> connected -> ping/pong -> YLF1 帧解码 -> 输入转发 -> 断开回 Idle`、密码错误、错误码、关闭码。
-- 客户端内置调试截图：`YUANLIAN_SCREENSHOT=/tmp/shot.png YUANLIAN_SCREENSHOT_DELAY_MS=3000 YUANLIAN_SCREENSHOT_EXIT=1 ./client/target/release/yuanlian`（可加 `YUANLIAN_SCREENSHOT_TAB=settings` 截设置页）；保存 PNG 后退出。需要截“等待确认”可先把 `require_approval` 设为 `true`。
+- 客户端内置调试截图：`YUANLIAN_SCREENSHOT=/tmp/shot.png YUANLIAN_SCREENSHOT_DELAY_MS=3000 YUANLIAN_SCREENSHOT_EXIT=1 ./client/target/release/yuanlian`；`YUANLIAN_SCREENSHOT_TAB` 可选 `remote`（默认）/ `devices` / `history` / `settings`，保存 PNG 后退出。需要截“等待确认”可先把 `require_approval` 设为 `true`；可用临时 `HOME` 隔离真实配置并预置 `history.json` 检查设备列表/连接记录页面。
 - **本机权限限制**：自动化环境若未授予 macOS 辅助功能权限，无法注入真实系统键鼠事件；输入注入函数、按键/滚轮/文本协议与端到端连接（真实画面传输）由测试和手工/截图验证分别覆盖。
 
 ---
 
 ## 构建与发布
 
-### macOS（Universal：Intel + Apple Silicon）
+### 一键构建全部安装包（macOS 本机）
 
 ```bash
+# 依赖：Xcode 命令行工具、Rust 目标 aarch64-apple-darwin / x86_64-apple-darwin /
+# x86_64-pc-windows-gnu + mingw-w64（brew install mingw-w64）、
+# Windows 安装向导需要 NSIS（brew install makensis）
+rustup target add aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
+bash scripts/build-dist.sh
+```
+
+脚本先生成应用图标（`scripts/make-icons.sh`，输出 `client/assets/AppIcon.icns`、`AppIcon.ico`、`icon-1024.png`），再构建三个目标并产出：
+
+| 产物 | 说明 |
+| --- | --- |
+| `dist/YuanLian-Setup-0.3.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（`yuanlian.exe` + `README.txt`） |
+| `dist/YuanLian-0.3.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`YuanLian.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.3.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
+| `dist/YuanLian.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
+| `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
+
+也可分步执行：
+
+```bash
+# macOS（Universal：Intel + Apple Silicon）
 cd client
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo build --release --target aarch64-apple-darwin
@@ -363,43 +411,48 @@ cd ..
 mkdir -p dist
 lipo -create client/target/aarch64-apple-darwin/release/yuanlian \
   client/target/x86_64-apple-darwin/release/yuanlian -output dist/yuanlian-universal
-bash scripts/make-macos-app.sh dist/yuanlian-universal dist/YuanLian.app
+bash scripts/make-macos-app.sh dist/yuanlian-universal dist/YuanLian.app        # 含 ad-hoc 签名与图标
+bash scripts/make-macos-dmg.sh dist/YuanLian.app                                 # DMG（拖拽安装）
+bash scripts/make-macos-pkg.sh dist/YuanLian.app                                 # PKG（安装器）
 ditto -c -k --norsrc --keepParent dist/YuanLian.app dist/yuanlian-macos-universal.zip
 ```
 
-生成 `dist/yuanlian-macos-universal.zip`，解压后得到 `YuanLian.app`（显示名「远联」，ad-hoc 签名，不含 Apple Developer ID 公证）。
-
-### Windows x64
-
-在 Windows 上（或 GitHub Actions `windows-latest`）：
-
-```powershell
-cd client
-cargo build --release
-# 产物：client\target\release\yuanlian.exe（GUI 子系统，不弹出控制台窗口）
-```
-
-本机 macOS 交叉编译（可选，需要 `brew install mingw-w64` 与 `rustup target add x86_64-pc-windows-gnu`）：
+`YuanLian.app` 显示名「远联」，ad-hoc 签名，不含 Apple Developer ID 公证与 stapling，首次打开可能需要在「系统设置 → 隐私与安全性」中放行。
 
 ```bash
+# Windows：交叉编译 + NSIS 安装包（在 macOS 上）
 cd client && cargo build --release --target x86_64-pc-windows-gnu
-# 产物：client/target/x86_64-pc-windows-gnu/release/yuanlian.exe
+cd ..
+mkdir -p dist/yuanlian-windows-x64
+cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/
+cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
+(cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
+makensis -V2 -DVERSION=0.3.0 \
+  -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/yuanlian.exe" \
+  -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
+  -DREADME_PATH="$PWD/packaging/README.txt" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.3.0-x64.exe" \
+  scripts/windows-installer.nsi
 ```
+
+`scripts/windows-installer.nsi` 安装向导：Unicode 中文界面，`RequestExecutionLevel user`（每用户安装，不弹 UAC），默认安装目录 `$LOCALAPPDATA\Programs\YuanLian`，组件含主程序（必需）、桌面快捷方式（可选）、随 Windows 自动启动（默认勾选，写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`；升级时取消勾选会删除旧启动项）；写入 `HKCU\...\Uninstall\YuanLian` 卸载项、开始菜单文件夹与卸载快捷方式；卸载会结束 `yuanlian.exe`、删除程序/快捷方式/启动项，但保留 `%APPDATA%\yuanlian\remote\config` 下的设置、设备与连接记录。exe 本身由 `build.rs` 通过 `winresource` 嵌入图标和版本信息，Windows 发布构建为 GUI 子系统（无控制台窗口）。
+
+在 Windows 上本机构建可用 `cargo build --release`，若已安装 NSIS（`winget install NSIS.NSIS` 或 `choco install nsis`）也可直接 `makensis` 运行同一脚本；CI 的 Windows 作业在 `windows-latest` 上生成安装包。
 
 ### CI 自动构建与 Release
 
 `.github/workflows/build.yml` 在 push / PR / 手动触发时执行：
 
 - `test`：Node 服务端 `npm test`、客户端 `cargo test`、Docker 构建 `./server`；
-- `macos`：交叉构建 arm64 + x86_64 后 `lipo` 成通用二进制，脚本打包 `YuanLian.app` 并上传 `yuanlian-macos-universal.zip`；
-- `windows`：构建 `yuanlian.exe` 并上传 `yuanlian-windows-x64.zip`；
-- 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows / macOS 压缩包。
+- `macos`：交叉构建 arm64 + x86_64 后 `lipo` 成通用二进制，生成 `YuanLian.app`、zip、DMG 与 PKG 并上传；
+- `windows`：构建 `yuanlian.exe`（含图标资源）并生成 zip 与 NSIS 安装包，上传产物；
+- 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
-下载后的安装包均附带 `README.txt`（服务端 Docker 部署、连接步骤、macOS 权限与安全提示）。
+下载后的安装包内均附带 `使用说明.txt` / `README.txt`（服务端 Docker 部署、安装步骤、连接记录与设备列表、权限与安全提示）。
 
 ---
 
@@ -409,12 +462,13 @@ git tag v0.2.0 && git push origin v0.2.0
 - **单显示器、单控制者**：一次会话只共享一块显示器，不支持多屏拼接或会话中切换显示器（下次会话生效）；同一设备同一时刻只允许一个远程协助会话。
 - **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap），Windows 使用 WASAPI loopback；声卡/驱动不支持回环、设备被拔出或切换输出设备时采集可能失败，此时只在日志中提示并继续共享画面（重新开始会话即可恢复）。受 DRM 保护的音视频可能采集到静音；在同一台电脑上同时运行被控端和控制端测试会形成回环回声，属正常现象，请在两台电脑间验证。Linux 依赖 cpal 的 ALSA/PulseAudio 后端，未做实测。
 - **剪贴板限制**：仅纯文本、最多 32768 个字符，不支持图片/文件/富文本（Word、网页富格式粘贴为纯文本）；不监听系统剪贴板历史；会话建立前复制的文本不会自动补发（会话开始后复制一次才会同步）。
-- **开机自动启动限制**：仅在 macOS 客户端内提供，通过当前用户的 GUI LaunchAgent 在**登录后**自动启动远联（不是开机未登录前的系统级守护进程，也非 LaunchDaemon）；Windows / Linux 需自行将可执行文件加入系统启动项。移动 `.app` 后再次运行远联会自动更新 LaunchAgent 的路径；删除 `~/Library/LaunchAgents/io.yuanlian.desktop.plist` 或在设置页取消勾选即可移除。
+- **开机自动启动限制**：macOS 通过当前用户的 GUI LaunchAgent、Windows 通过 `HKCU\...\Run`、Linux 通过 XDG autostart 在**用户登录后**自动启动远联（不是未登录前的系统级服务，也非 LaunchDaemon/Windows 服务）；未登录、锁屏或服务尚未启动时无法连接。移动程序后重新运行会自动刷新启动项路径（Windows 的 Run 值在每次启动时刷新）。
+- **连接记录与设备列表**：只保存在本机 `history.json`，不跨设备云同步；只记录会话级信息（时间、对方设备、时长、结果、原因），不记录画面、输入、剪贴板或文件；最多保留 100 台设备与 200 条记录；「再次连接」只回填设备 ID，不保存密码。Linux 开机自启动条目与其他平台的渲染有单元测试，但 Linux 桌面环境未做端到端实测。
 - **无文件传输、无无人值守账号体系**：沿用免注册设计；UU 远程的账号设备列表、无人值守、固定验证码、远程开机、多端 App 等账号/增值能力不在本项目范围内。
 - **快捷键限制**：控制端直接采集窗口内键盘，比浏览器少一层拦截；但操作系统/桌面保留的快捷键仍可能被本机先处理（`Ctrl+Alt+Del`、`Cmd+Tab`、`Cmd+Space`、`Win+L` 等）。中文等字符请用「发送文字到远程…」。
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
 - **GPU / 画质**：CPU 采屏 + JPEG 编码（未使用硬件编码器），4K / 120 fps 时单帧约数 MB、每秒数据量很高，一般只在局域网/高带宽且 CPU 足够强时接近上限；适合办公协助与影音演示，不适合竞技游戏串流。
-- **分发**：目前是未公证的本地/CI 构建，macOS 首次打开可能需在系统设置中允许，Windows 未做代码签名或安装向导；客户端无系统托盘、自动更新；macOS 开机自启仅为登录后 LaunchAgent。
+- **分发**：Windows 已提供 NSIS 安装向导、macOS 已提供 DMG 拖拽安装与 PKG 安装器，但均为未做代码签名/公证的本地与 CI 构建：macOS 首次打开可能需在系统设置中允许，Windows SmartScreen 可能提示未知发布者；客户端仍无系统托盘、自更新和自动升级；Linux 目前仅提供源码构建，未提供 deb/rpm/AppImage 安装包。
 - **中文字体**：依赖系统字体；缺失时设置 `YUANLIAN_CJK_FONT`。
 - **设备 ID 持久性**：`agents.json` 丢失后原客户端重新注册会获得新 ID；请备份服务端数据卷或本机配置中的 `id`/`secret`。
 - **非端到端加密**：中继可见转发内容（不落盘）；公网必须使用 HTTPS/WSS，本地 `127.0.0.1` 的明文 `ws://` 仅用于内网/调试。
@@ -445,10 +499,11 @@ git tag v0.2.0 && git push origin v0.2.0
 | --- | --- | --- |
 | 客户端本机服务 → 中继 | `{type:"register", id?, secret?, name, platform, version}` | 注册/复用本机设备 ID |
 | 中继 → 本机服务 | `{type:"registered", id, secret}` | 返回设备 ID 与凭据 |
-| 中继 → 本机服务 | `{type:"incoming", requestId}` | 有协助方请求连接本机 |
-| 协助方 → 中继 → 对方 | `{type:"auth", requestId, password}` | 提交连接密码（随机临时密码或自定义密码） |
+| 协助方 → 中继 | `{type:"hello", id, name, platform}` | 可选：上报控制端显示身份（脱敏后随 `incoming`/`auth` 转发给被控端，仅用于审批提示与连接历史，不参与认证） |
+| 中继 → 本机服务 | `{type:"incoming", requestId, viewer:{id, name, platform}?}` | 有协助方请求连接本机（`viewer` 来自 `hello`，可能为 `null`） |
+| 协助方 → 中继 → 对方 | `{type:"auth", requestId, password, viewer?}` | 提交连接密码（随机临时密码或自定义密码），附带控制端 `viewer` 信息 |
 | 对方 → 中继 → 协助方 | `{type:"auth_result", requestId, ok, reason?}` | 校验结果（人工确认时批准后才 `ok:true`） |
-| 中继 → 协助方 | `{type:"connected", requestId, host:{name, platform}}` | 配对成功 |
+| 中继 → 协助方 | `{type:"connected", requestId, host:{id, name, platform}}` | 配对成功（含被控端设备 ID，用于出向历史与设备列表） |
 | 中继 → 本机服务 | `{type:"peer_connected", requestId}` | 协助方接入，开始采屏 |
 | 协助方 → 对方 | `{type:"input", kind, ...}`、`{type:"ping", t}` | 输入事件 / 心跳测速 |
 | 对方 → 协助方 | `{type:"pong", t}` | 测速响应 |

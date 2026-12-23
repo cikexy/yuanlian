@@ -1,7 +1,31 @@
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 pub const FRAME_MAGIC: &[u8; 4] = b"YLF1";
 pub const MAX_FRAME_DIMENSION: u32 = 16_384;
+
+/// Basic, non-sensitive identity exchanged when a session is established and
+/// stored alongside connection history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+}
+
+impl PeerInfo {
+    pub fn sanitized(self) -> Self {
+        fn clean(text: &str, max_chars: usize) -> String {
+            text.chars().filter(|ch| !ch.is_control()).take(max_chars).collect::<String>().trim().to_string()
+        }
+        Self {
+            id: clean(&self.id, 24),
+            name: clean(&self.name, 48),
+            platform: clean(&self.platform, 24),
+        }
+    }
+}
 
 /// Accepts ws://, wss://, http:// and https:// and returns a normalized ws(s):// base URL.
 pub fn normalize_server(input: &str) -> Result<String> {

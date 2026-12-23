@@ -332,7 +332,7 @@ export class Hub {
       sendJson(ctrl.ws, {
         type: 'connected',
         requestId: ctrl.id,
-        host: { name: host.name, platform: host.platform },
+        host: { id: host.id, name: host.name, platform: host.platform },
       });
       sendJson(host.ws, { type: 'peer_connected', requestId: ctrl.id });
       this.logger.info?.(`[hub] session start host=${host.id} controller=${ctrl.id}`);
@@ -409,6 +409,7 @@ export class Hub {
       authInFlight: false,
       authTimer: null,
       connectedAt: Date.now(),
+      viewer: null,
     };
     this.controls.set(ctrl.id, ctrl);
 
@@ -446,7 +447,7 @@ export class Hub {
     ctrl.authTimer.unref?.();
 
     sendJson(ctrl.ws, { type: 'requesting', requestId: ctrl.id });
-    sendJson(host.ws, { type: 'incoming', requestId: ctrl.id });
+    sendJson(host.ws, { type: 'incoming', requestId: ctrl.id, viewer: ctrl.viewer });
   }
 
   #fromControl(ctrl, data, isBinary) {
@@ -456,6 +457,17 @@ export class Hub {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'hello') {
+      // Optional display identity of the viewer, forwarded to the host for
+      // connection history and approval prompts. Never trusted for auth.
+      ctrl.viewer = {
+        id: textField(msg.id, 24),
+        name: textField(msg.name, 48),
+        platform: textField(msg.platform, 24),
+      };
+      return;
+    }
 
     if (ctrl.state === 'pending') {
       if (msg.type !== 'auth') return;
@@ -470,7 +482,7 @@ export class Hub {
         return;
       }
       ctrl.authInFlight = true;
-      sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password });
+      sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password, viewer: ctrl.viewer });
       return;
     }
 

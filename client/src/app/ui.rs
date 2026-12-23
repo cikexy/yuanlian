@@ -2,10 +2,12 @@ use super::*;
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Label,
-    Layout, Margin, Order, RichText, Sense, Stroke, TextStyle, TopBottomPanel, Ui,
+    Layout, Margin, Order, RichText, Sense, Stroke, StrokeKind, TextStyle, TopBottomPanel, Ui,
 };
 
 mod dashboard;
+mod devices;
+mod history;
 mod session;
 mod settings;
 
@@ -417,11 +419,14 @@ impl eframe::App for App {
                 self.ui_top_bar(ctx, &host_rt, &host_cfg);
                 match self.tab {
                     HomeTab::Remote => self.ui_dashboard(ctx, &host_rt, &host_cfg),
+                    HomeTab::Devices => self.ui_devices_tab(ctx, &host_rt, &host_cfg),
+                    HomeTab::History => self.ui_history_tab(ctx, &host_rt, &host_cfg),
                     HomeTab::Settings => self.ui_settings_tab(ctx, &host_rt, &host_cfg),
                 }
             }
             _ => self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg),
         }
+        self.ui_about_window(ctx);
         self.ui_toast_overlay(ctx);
 
         if matches!(status, ControlStatus::Idle) {
@@ -458,12 +463,33 @@ impl App {
                     ui.label(RichText::new("YUANLIAN").size(10.0).color(DIM));
                     ui.add_space(16.0);
 
-                    if nav_tab(ui, "远程协助", self.tab == HomeTab::Remote).clicked() {
-                        self.tab = HomeTab::Remote;
+                    for (tab, label) in [
+                        (HomeTab::Remote, "远程协助"),
+                        (HomeTab::Devices, "设备列表"),
+                        (HomeTab::History, "连接记录"),
+                        (HomeTab::Settings, "设置与日志"),
+                    ] {
+                        if nav_tab(ui, label, self.tab == tab).clicked() {
+                            self.tab = tab;
+                        }
                     }
-                    if nav_tab(ui, "设置与日志", self.tab == HomeTab::Settings).clicked() {
-                        self.tab = HomeTab::Settings;
-                    }
+                    ui.add_space(4.0);
+                    ui.menu_button(RichText::new("菜单 ▾").size(13.0).color(TEXT), |ui| {
+                        ui.set_min_width(190.0);
+                        if ui.button("打开配置文件夹").clicked() {
+                            self.open_config_dir();
+                            ui.close_menu();
+                        }
+                        if ui.button("关于远联").clicked() {
+                            self.show_about = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("退出远联").clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                            ui.close_menu();
+                        }
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::NONE
@@ -521,6 +547,60 @@ impl App {
                         );
                     });
             });
+    }
+}
+
+impl App {
+    fn ui_about_window(&mut self, ctx: &Context) {
+        if !self.show_about {
+            return;
+        }
+        let cfg = self.host.config_snapshot();
+        let mut open = true;
+        egui::Window::new("关于远联 YuanLian")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    brand_mark(ui, 38.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("远联 YuanLian").size(18.0).strong().color(TEXT));
+                        ui.label(
+                            RichText::new(format!("版本 v{} · {}", env!("CARGO_PKG_VERSION"), crate::host_config::platform_name()))
+                                .size(11.5)
+                                .color(DIM),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("跨平台原生远程桌面：同一个客户端既能接受别人的远程协助，也能远程控制另一台电脑。无需注册登录，通过你自己的中继服务器直连。")
+                            .size(12.5)
+                            .color(MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("本机设备：{}（{}）", cfg.id.as_deref().map(protocol::format_device_id).unwrap_or_else(|| "等待分配".to_string()), cfg.name)).size(12.0).color(TEXT));
+                ui.label(RichText::new(format!("中继服务器：{}", cfg.server)).size(12.0).color(MUTED));
+                ui.label(RichText::new(format!("配置目录：{}", self.host.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default())).size(11.5).color(DIM));
+                ui.label(RichText::new(format!("连接记录：{}", self.host.history.path().display())).size(11.5).color(DIM));
+                ui.add_space(8.0);
+                ui.label(RichText::new("功能：远程桌面控制 · 系统声音 · 双向文本剪贴板 · 自定义密码 · 4K/120 fps · 连接记录与设备列表 · 开机自启 · 人工确认 · 仅观看模式").size(11.5).color(MUTED));
+                ui.add_space(10.0);
+                if primary_button(ui, "关闭", 36.0).clicked() {
+                    self.show_about = false;
+                }
+            });
+        if !open {
+            self.show_about = false;
+        }
     }
 }
 

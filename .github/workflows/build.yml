@@ -42,15 +42,21 @@ jobs:
             client/target/aarch64-apple-darwin/release/yuanlian \
             client/target/x86_64-apple-darwin/release/yuanlian \
             -output dist/yuanlian-universal
-      - name: Package YuanLian.app
+      - name: Package YuanLian.app, DMG, PKG and zip
         run: |
           bash scripts/make-macos-app.sh dist/yuanlian-universal dist/YuanLian.app
+          bash scripts/make-macos-dmg.sh dist/YuanLian.app
+          bash scripts/make-macos-pkg.sh dist/YuanLian.app
           cp packaging/README.txt dist/README.txt
           ditto -c -k --norsrc --keepParent dist/YuanLian.app dist/yuanlian-macos-universal.zip
+          ls -lh dist
       - uses: actions/upload-artifact@v4
         with:
           name: yuanlian-macos-universal
-          path: dist/yuanlian-macos-universal.zip
+          path: |
+            dist/yuanlian-macos-universal.zip
+            dist/YuanLian-*-macos-universal.dmg
+            dist/YuanLian-*-macos-universal.pkg
           if-no-files-found: error
 
   windows:
@@ -61,17 +67,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows x64 client
         run: cargo build --release --manifest-path client/Cargo.toml
-      - name: Package Windows zip
+      - name: Package portable zip and NSIS installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path client/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist/yuanlian-windows-x64 | Out-Null
           Copy-Item client/target/release/yuanlian.exe dist/yuanlian-windows-x64/yuanlian.exe
           Copy-Item packaging/README.txt dist/yuanlian-windows-x64/README.txt
-          Compress-Archive -Path dist/yuanlian-windows-x64/* -DestinationPath dist/yuanlian-windows-x64.zip
+          compress-archive -Path dist/yuanlian-windows-x64/* -DestinationPath dist/yuanlian-windows-x64.zip
+          Copy-Item packaging/README.txt dist/README.txt
+
+          $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          }
+          $root = (Get-Location).Path
+          & $makensis -V3 `
+            "-DVERSION=$version" `
+            "-DSOURCE_EXE=$root\dist\yuanlian-windows-x64\yuanlian.exe" `
+            "-DICON_PATH=$root\client\assets\AppIcon.ico" `
+            "-DREADME_PATH=$root\packaging\README.txt" `
+            "-DOUT_FILE=$root\dist\YuanLian-Setup-$version-x64.exe" `
+            "$root\scripts\windows-installer.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: yuanlian-windows-x64
-          path: dist/yuanlian-windows-x64.zip
+          path: |
+            dist/yuanlian-windows-x64.zip
+            dist/YuanLian-Setup-*-x64.exe
           if-no-files-found: error
 
   release:
@@ -88,4 +115,4 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.zip --generate-notes --title "远联 YuanLian $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.pkg dist/*.zip dist/*.exe --generate-notes --title "远联 YuanLian $GITHUB_REF_NAME"

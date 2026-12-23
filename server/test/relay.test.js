@@ -418,3 +418,34 @@ test('health endpoint reports version and live counters', async () => {
     await env.cleanup();
   }
 });
+
+test('viewer hello is sanitized and forwarded with auth; connected includes host id', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env, { name: '办公室 Mac' });
+    const ctrl = await Client.connect(env.controlUrl(host.id));
+    ctrl.sendJson({
+      type: 'hello',
+      id: '952 897 884',
+      name: '  家里的 Windows\u0007 ',
+      platform: 'windows',
+    });
+    const requesting = await ctrl.nextJson('requesting');
+    const incoming = await host.client.nextJson('incoming');
+    assert.equal(incoming.requestId, requesting.requestId);
+
+    ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password: 'pw' });
+    const auth = await host.client.nextJson('auth');
+    assert.deepEqual(auth.viewer, {
+      id: '952 897 884',
+      name: '家里的 Windows',
+      platform: 'windows',
+    });
+    host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true });
+    const connected = await ctrl.nextJson('connected');
+    assert.deepEqual(connected.host, { id: host.id, name: '办公室 Mac', platform: 'macos' });
+    await host.client.nextJson('peer_connected');
+  } finally {
+    await env.cleanup();
+  }
+});

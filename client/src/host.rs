@@ -18,6 +18,7 @@ use crate::host_state::{
     APPROVAL_TIMEOUT_SECS, HostState, ConnectedInfo, HostCommand, PendingApprovalInfo, now_ms,
     password_matches,
 };
+use crate::protocol::PeerInfo;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -41,6 +42,10 @@ struct ConnEnd {
 
 struct ActiveSession {
     request_id: String,
+    started_at_ms: u64,
+    viewer: Option<PeerInfo>,
+    frames_at_start: u64,
+    bytes_at_start: u64,
     capture_task: Option<JoinHandle<()>>,
     /// Dropping the handle stops the system-audio capture thread.
     audio: Option<crate::audio::CaptureHandle>,
@@ -53,6 +58,8 @@ struct PendingAuth {
     failed_attempts: u32,
     approved_sent: bool,
     approval_deadline: Option<Instant>,
+    /// Display identity of the requesting viewer, when the relay forwarded it.
+    viewer: Option<PeerInfo>,
 }
 
 struct Connection {
@@ -407,17 +414,28 @@ impl Connection {
                 if self.session.is_some() {
                     return;
                 }
+                let viewer = parse_viewer(&value);
                 self.pending = Some(PendingAuth {
                     request_id,
                     failed_attempts: 0,
                     approved_sent: false,
                     approval_deadline: None,
+                    viewer: viewer.clone(),
                 });
-                self.state.log("info", "收到新的连接请求，等待对方验证连接密码");
+                if let Some(viewer) = &viewer {
+                    self.state.log("info", format!("收到来自 {} 的连接请求，等待对方验证连接密码", describe_viewer(viewer)));
+                } else {
+                    self.state.log("info", "收到新的连接请求，等待对方验证连接密码");
+                }
             }
             "auth" => {
                 let Some(request_id) = str_field(&value, "requestId") else { return; };
                 let Some(password) = str_field(&value, "password") else { return; };
+                if let Some(viewer) = parse_viewer(&value) {
+                    if let Some(pending) = self.pending.as_mut() {
+                        pending.viewer = Some(viewer);
+                    }
+                }
                 self.handle_auth(request_id, password);
             }
             "peer_connected" => {
@@ -426,9 +444,9 @@ impl Connection {
                     p.request_id == request_id && p.approved_sent
                 });
                 if ready && self.session.is_none() {
-                    self.pending = None;
+                    let viewer = self.pending.take().and_then(|pending| pending.viewer);
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id);
+                    self.start_session(&request_id, viewer);
                 }
             }
             "peer_disconnected" => {
@@ -540,14 +558,20 @@ impl Connection {
                 }
             }
             Decision::NeedsApproval => {
+                let viewer = self.pending.as_ref().and_then(|p| p.viewer.clone());
                 {
                     let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     rt.pending_approval = Some(PendingApprovalInfo {
                         request_id: request_id.to_string(),
                         since_ms: now_ms(),
+                        viewer: viewer.clone(),
                     });
                 }
-                self.state.log("info", "连接密码验证通过，等待本机确认是否允许连接");
+                if let Some(viewer) = &viewer {
+                    self.state.log("info", format!("{} 已通过密码验证，等待本机确认是否允许连接", describe_viewer(viewer)));
+                } else {
+                    self.state.log("info", "连接密码验证通过，等待本机确认是否允许连接");
+                }
             }
             Decision::Grant => {
                 self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true }));
@@ -617,20 +641,27 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str) {
+    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>) {
         if self.session.is_some() {
             return;
         }
-        {
+        let started_at_ms = now_ms();
+        let (frames_at_start, bytes_at_start) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.pending_approval = None;
             rt.connected = Some(ConnectedInfo {
                 request_id: request_id.to_string(),
-                connected_at_ms: now_ms(),
+                connected_at_ms: started_at_ms,
+                viewer: viewer.clone(),
             });
             rt.session_count = rt.session_count.saturating_add(1);
+            (rt.frames_sent, rt.bytes_sent)
+        };
+        if let Some(viewer) = &viewer {
+            self.state.log("info", format!("{} 已连接，开始传输屏幕画面", describe_viewer(viewer)));
+        } else {
+            self.state.log("info", "对方已连接，开始传输屏幕画面");
         }
-        self.state.log("info", "对方已连接，开始传输屏幕画面");
 
         let cfg = self.state.config_snapshot();
         let capture_state = self.state.clone();
@@ -659,6 +690,10 @@ impl Connection {
 
         self.session = Some(ActiveSession {
             request_id: request_id.to_string(),
+            started_at_ms,
+            viewer,
+            frames_at_start,
+            bytes_at_start,
             capture_task: Some(capture_task),
             audio,
             clipboard_tx,
@@ -687,16 +722,37 @@ impl Connection {
             audio.stop();
         }
         session.clipboard_tx = None;
-        let _ = session.request_id;
         let _ = self.input_tx.send(InputCmd::ReleaseAll);
-        {
+        let ended_at_ms = now_ms();
+        let (frames_sent, bytes_sent) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.connected = None;
             rt.pending_approval = None;
-        }
-        if let Some(message) = message {
-            self.state.log("info", message);
-        }
+            (
+                rt.frames_sent.saturating_sub(session.frames_at_start),
+                rt.bytes_sent.saturating_sub(session.bytes_at_start),
+            )
+        };
+        let detail = message.unwrap_or("会话已结束");
+        let viewer = session.viewer.clone().unwrap_or_default();
+        self.state.history.record_incoming(
+            &viewer.id,
+            &viewer.name,
+            &viewer.platform,
+            session.started_at_ms,
+            ended_at_ms,
+            detail,
+        );
+        self.state.log(
+            "info",
+            format!(
+                "会话已结束（{}，持续 {} 秒，发送 {} 帧 / {} KB）：{detail}",
+                describe_viewer(&viewer),
+                ended_at_ms.saturating_sub(session.started_at_ms) / 1000,
+                frames_sent,
+                bytes_sent / 1024
+            ),
+        );
         self.state.rotate_password("会话结束");
     }
 
@@ -710,6 +766,38 @@ impl Connection {
         let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.connected = None;
         rt.pending_approval = None;
+    }
+}
+
+fn parse_viewer(value: &Value) -> Option<PeerInfo> {
+    let viewer = value.get("viewer")?;
+    if viewer.is_null() {
+        return None;
+    }
+    let info: PeerInfo = serde_json::from_value(viewer.clone()).ok()?;
+    let info = info.sanitized();
+    if info.id.is_empty() && info.name.is_empty() {
+        None
+    } else {
+        Some(info)
+    }
+}
+
+/// "「办公室 Mac」（ID 123 456 789 · macOS）" style label for logs and prompts.
+pub fn describe_viewer(viewer: &PeerInfo) -> String {
+    let name = viewer.name.trim();
+    let title = if name.is_empty() { "未知设备" } else { name };
+    let mut details = Vec::new();
+    if !viewer.id.trim().is_empty() {
+        details.push(format!("ID {}", crate::protocol::format_device_id(&viewer.id)));
+    }
+    if !viewer.platform.trim().is_empty() {
+        details.push(crate::protocol::platform_label(&viewer.platform));
+    }
+    if details.is_empty() {
+        format!("「{title}」")
+    } else {
+        format!("「{title}」（{}）", details.join(" · "))
     }
 }
 

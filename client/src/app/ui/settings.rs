@@ -105,6 +105,7 @@ impl App {
                 );
                 ui.add_space(6.0);
 
+                section_header(ui, "常规");
                 ui.label(RichText::new("设备名称（对方连接后看到）").size(12.5).color(MUTED));
                 ui.add(
                     TextEdit::singleline(&mut self.name_input)
@@ -132,7 +133,8 @@ impl App {
                     );
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                section_header(ui, "安全与连接密码");
                 ui.label(RichText::new("连接密码（可选）").size(12.5).color(MUTED));
                 ui.horizontal(|ui| {
                     let field_width = (ui.available_width() - 64.0).max(180.0);
@@ -161,7 +163,8 @@ impl App {
                     .wrap(),
                 );
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                section_header(ui, "画面与显示");
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("共享显示器").size(12.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -268,7 +271,8 @@ impl App {
                     .wrap(),
                 );
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                section_header(ui, "权限与确认");
                 ui.checkbox(
                     &mut self.require_approval,
                     RichText::new("新连接需要人工确认").size(13.5).color(TEXT),
@@ -296,6 +300,7 @@ impl App {
                 );
 
                 ui.add_space(8.0);
+                section_header(ui, "声音与剪贴板");
                 ui.checkbox(
                     &mut self.send_audio,
                     RichText::new("共享本机系统声音给控制端").size(13.5).color(TEXT),
@@ -324,9 +329,10 @@ impl App {
 
                 if crate::autostart::supported() {
                     ui.add_space(8.0);
+                    section_header(ui, "系统与启动");
                     let auto_resp = ui.checkbox(
                         &mut self.autostart_enabled,
-                        RichText::new("开机自动启动（注册为 macOS 登录服务）").size(13.5).color(TEXT),
+                        RichText::new("开机自动启动（登录后自动运行远联）").size(13.5).color(TEXT),
                     );
                     if auto_resp.changed() {
                         let want = self.autostart_enabled;
@@ -334,9 +340,9 @@ impl App {
                             Ok(()) => {
                                 self.autostart_enabled = crate::autostart::is_enabled();
                                 if want {
-                                    self.toast("已注册开机自动启动，下次登录由 launchd 自动启动远联", false);
+                                    self.toast(format!("已开启开机自动启动：{}", crate::autostart::status_text()), false);
                                 } else {
-                                    self.toast("已取消开机自动启动并移除登录服务", false);
+                                    self.toast("已取消开机自动启动并移除启动项", false);
                                 }
                             }
                             Err(error) => {
@@ -347,20 +353,7 @@ impl App {
                     }
                     ui.add(
                         Label::new(
-                            RichText::new(format!(
-                                "{}。通过 LaunchAgent（~/Library/LaunchAgents/io.yuanlian.desktop.plist）注册，登录后由 launchd 在后台启动，无需手动打开；关闭即注销并删除服务。移动 .app 后再次打开远联会自动更新服务路径。",
-                                crate::autostart::status_text()
-                            ))
-                            .size(11.5)
-                            .color(DIM),
-                        )
-                        .wrap(),
-                    );
-                } else {
-                    ui.add_space(8.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new("开机自动启动（LaunchAgent）目前仅支持 macOS；Windows / Linux 请将客户端加入系统启动项。")
+                            RichText::new(format!("当前状态：{}。{}", crate::autostart::status_text(), autostart_hint()))
                                 .size(11.5)
                                 .color(DIM),
                         )
@@ -368,7 +361,37 @@ impl App {
                     );
                 }
 
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Button::new(RichText::new("填入默认选项").size(12.5).color(TEXT)).frame(false))
+                        .clicked()
+                    {
+                        self.fill_default_options();
+                        self.toast("已填入默认选项（尚未保存），点击「保存并应用」后生效", false);
+                    }
+                    ui.label(
+                        RichText::new("恢复默认的画质/帧率/权限/声音/剪贴板设置，保留服务器地址与设备名称")
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                });
             });
+    }
+
+    fn fill_default_options(&mut self) {
+        let defaults = Config::default();
+        self.quality = defaults.quality;
+        self.max_fps = defaults.max_fps;
+        self.max_width = defaults.max_width;
+        self.monitor_input = defaults.monitor;
+        self.allow_input = defaults.allow_input;
+        self.require_approval = defaults.require_approval;
+        self.custom_password_input = defaults.custom_password.unwrap_or_default();
+        self.send_audio = defaults.send_audio;
+        self.sync_clipboard = defaults.sync_clipboard;
     }
 
     fn ui_settings_actions(&mut self, ui: &mut Ui, cfg: &Config) {
@@ -495,4 +518,22 @@ fn ui_logs_card(ui: &mut Ui, rt: &Runtime, cfg: &Config, config_path: &std::path
                     .wrap(),
             );
         });
+}
+
+fn section_header(ui: &mut Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).size(13.0).strong().color(ACCENT));
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+fn autostart_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "通过 LaunchAgent（~/Library/LaunchAgents/io.yuanlian.desktop.plist）注册，登录后由 launchd 在后台启动，无需手动打开；关闭即注销并删除服务。移动 .app 后再次打开远联会自动更新服务路径。"
+    } else if cfg!(target_os = "windows") {
+        "写入当前用户的启动项（注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run，值名 YuanLian）；Windows 安装包勾选「随 Windows 启动」时也会写入同一项。程序更新或移动位置后再次打开远联会自动刷新路径。"
+    } else {
+        "写入当前用户的 XDG 自启动项（~/.config/autostart/io.yuanlian.desktop）；下次登录桌面时自动启动。关闭开关即删除该文件。"
+    }
 }

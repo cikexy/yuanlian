@@ -196,6 +196,7 @@ mod tests {
             host_tx,
             input_tx,
             reconnect_tx,
+            history: Arc::new(crate::history::HistoryStore::load(dir.join("history.json"))),
             save_lock: Mutex::new(()),
         })
     }

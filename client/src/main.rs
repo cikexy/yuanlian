@@ -7,6 +7,7 @@ mod autostart;
 mod clipboard;
 mod control;
 mod fonts;
+mod history;
 mod host;
 mod host_capture;
 mod host_config;
@@ -205,6 +206,11 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
         .custom_password
         .clone()
         .unwrap_or_else(generate_password);
+    let history_path = config_path
+        .parent()
+        .map(|dir| dir.join("history.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("history.json"));
+    let history = Arc::new(history::HistoryStore::load(history_path));
     let state = Arc::new(HostState {
         config_path: config_path.clone(),
         config: Mutex::new(cfg.clone()),
@@ -212,6 +218,7 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
         host_tx,
         input_tx,
         reconnect_tx,
+        history,
         save_lock: Mutex::new(()),
     });
 

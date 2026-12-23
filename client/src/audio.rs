@@ -600,6 +600,9 @@ mod tests {
             host_tx,
             input_tx,
             reconnect_tx,
+            history: Arc::new(crate::history::HistoryStore::load(std::path::PathBuf::from(
+                "/tmp/yuanlian-audio-test/history.json",
+            ))),
             save_lock: Mutex::new(()),
         });
 
