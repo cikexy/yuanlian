@@ -125,6 +125,7 @@ pub struct App {
     view_only: bool,
     remote_copy: Option<Instant>,
     show_control_center: bool,
+    audio_error_shown: Option<String>,
 
     // Remote session
     texture: Option<TextureHandle>,
@@ -216,6 +217,7 @@ impl App {
             view_only: false,
             remote_copy: None,
             show_control_center: false,
+            audio_error_shown: None,
             texture: None,
             frame_gen_seen: 0,
             stage_rect: None,
@@ -325,6 +327,12 @@ impl App {
         }
     }
 
+    fn send_binary(&self, bytes: Vec<u8>) {
+        if let Some(conn) = &self.conn {
+            let _ = conn.tx.send(Command::Binary(bytes));
+        }
+    }
+
     fn current_attempt(&self) -> u64 {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).attempt
     }
@@ -352,7 +360,7 @@ impl App {
         let host_cfg = self.host.config_snapshot();
         let server = host_cfg.server;
         if let Err(error) = protocol::normalize_server(&server) {
-            self.form_error = Some(format!("中继服务器地址无效：{error}，请到「设置与日志」中修改。"));
+            self.form_error = Some(format!("中继服务器地址无效：{error}，请到「设置」中修改。"));
             return;
         }
 
@@ -360,6 +368,7 @@ impl App {
         self.view_only = false;
         self.remote_copy = None;
         self.show_control_center = false;
+        self.audio_error_shown = None;
         self.conn = None;
         let mut stale = Vec::new();
         self.input.release_all(&mut stale);
@@ -411,6 +420,7 @@ impl App {
         self.text_input.clear();
         self.form_error = None;
         self.show_control_center = false;
+        self.audio_error_shown = None;
         self.tab = HomeTab::Remote;
         if clear_password {
             self.password.clear();

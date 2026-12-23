@@ -4,7 +4,7 @@ import { loadConfig } from './config.js';
 import { HostRegistry } from './registry.js';
 import { Hub } from './hub.js';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);

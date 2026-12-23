@@ -476,3 +476,35 @@ test('viewer hello is sanitized and forwarded with auth; connected includes host
     await env.cleanup();
   }
 });
+
+test('forwards binary clipboard images both ways and respects clipboard off', async () => {
+  for (const clipboard of [true, false]) {
+    const env = await makeServer();
+    try {
+      const host = await registerHost(env);
+      const ctrl = await Client.connect(env.controlUrl(host.id));
+      const { requestId } = await ctrl.nextJson('requesting');
+      await host.client.nextJson('incoming');
+      ctrl.sendJson({ type: 'hello', clipboard });
+      ctrl.sendJson({ type: 'auth', requestId, password: 'pw' });
+      await host.client.nextJson('auth');
+      host.client.sendJson({ type: 'auth_result', requestId, ok: true, clipboard });
+      assert.equal((await ctrl.nextJson('connected')).clipboard, clipboard);
+      await host.client.nextJson('peer_connected');
+      const image = Buffer.concat([Buffer.from('YLI1'), Buffer.from([0, 0, 0, 16, 0, 0, 0, 16]), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])]);
+      ctrl.sendBinary(image);
+      host.client.sendBinary(image);
+      if (clipboard) {
+        assert.deepEqual(await host.client.nextBinary(), image);
+        assert.deepEqual(await ctrl.nextBinary(), image);
+      } else {
+        ctrl.sendJson({ type: 'ping', t: 1 });
+        await host.client.nextJson('ping');
+        host.client.sendJson({ type: 'pong', t: 1 });
+        await ctrl.nextJson('pong');
+        assert.ok(!host.client.queue.some(({ isBinary }) => isBinary));
+        assert.ok(!ctrl.queue.some(({ isBinary }) => isBinary));
+      }
+    } finally { await env.cleanup(); }
+  }
+});

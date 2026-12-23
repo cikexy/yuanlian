@@ -44,6 +44,8 @@ pub struct Shared {
     pub audio_muted: bool,
     pub clipboard_enabled: bool,
     pub clipboard_error: bool,
+    /// Set when remote audio could not start playing on this computer.
+    pub audio_error: Option<String>,
 }
 
 pub fn new_state() -> State {
@@ -57,11 +59,13 @@ pub fn new_state() -> State {
         audio_muted: false,
         clipboard_enabled: false,
         clipboard_error: false,
+        audio_error: None,
     }))
 }
 
 pub enum Command {
     Json(String),
+    Binary(Vec<u8>),
     Disconnect,
 }
 
@@ -119,6 +123,7 @@ pub fn connect(
         guard.frame_gen = 0;
         guard.clipboard_enabled = false;
         guard.clipboard_error = false;
+        guard.audio_error = None;
         guard.rtt_ms = None;
         guard.audio_active = false;
         guard.attempt
@@ -350,6 +355,9 @@ async fn run_attempt(
                     Some(Command::Json(text)) => {
                         let _ = out_tx.send(Message::Text(text.into()));
                     }
+                    Some(Command::Binary(bytes)) => {
+                        let _ = out_tx.send(Message::Binary(bytes.into()));
+                    }
                     _ => {
                         // User cancelled or disconnected.
                         if connected {
@@ -367,6 +375,7 @@ async fn run_attempt(
                             s.frame = None;
                             s.rtt_ms = None;
                             s.audio_active = false;
+                            s.audio_error = None;
                         });
                         return;
                     }
@@ -409,6 +418,8 @@ async fn run_attempt(
                                     Err(error) => {
                                         audio_failed = true;
                                         eprintln!("[audio] 无法播放远程系统声音：{error}");
+                                        let message = error.clone();
+                                        update(&shared, attempt, |s| s.audio_error = Some(message));
                                     }
                                 }
                             }
@@ -416,6 +427,16 @@ async fn run_attempt(
                                 let muted = lock(&shared).audio_muted;
                                 if !muted {
                                     player.push_frame(&bytes);
+                                }
+                            }
+                        } else if bytes.starts_with(crate::clipboard::IMAGE_MAGIC) {
+                            // Clipboard image from the host: apply it locally.
+                            if let Some(tx) = &clipboard_tx {
+                                if let Some(image) = crate::clipboard::parse_image_frame(&bytes) {
+                                    let payload = crate::clipboard::ClipboardPayload::Image(image);
+                                    if !crate::clipboard::apply_payload_before_input(tx, payload).await {
+                                        update(&shared, attempt, |s| s.clipboard_error = true);
+                                    }
                                 }
                             }
                         } else {
@@ -470,6 +491,7 @@ async fn run_attempt(
                                     s.rtt_ms = None;
                                     s.audio_active = false;
                                     s.audio_muted = false;
+                                    s.audio_error = None;
                                     s.clipboard_enabled = clipboard_enabled;
                                 });
                                 if clipboard_enabled {
@@ -1185,6 +1207,144 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(!state.lock().unwrap().clipboard_error);
+        conn.tx.send(Command::Disconnect).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+        if let Some(saved) = saved {
+            let _ = clipboard.set_text(saved);
+        } else {
+            let _ = clipboard.clear();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a desktop clipboard"]
+    async fn real_clipboard_image_roundtrip_with_relay() {
+        use arboard::{Clipboard, ImageData};
+        use std::borrow::Cow;
+
+        let mut clipboard = Clipboard::new().expect("clipboard unavailable");
+        let saved = clipboard.get_text().ok();
+        let token = (std::process::id() as u8).wrapping_mul(37);
+        let mut remote_rgba = vec![0u8; 16 * 16 * 4];
+        for (i, px) in remote_rgba.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i as u8).wrapping_mul(3), token, 180, 255]);
+        }
+        let remote_image = crate::clipboard::ClipboardImage::new(16, 16, remote_rgba.clone()).unwrap();
+        let remote_frame = crate::clipboard::build_image_frame(&remote_image).expect("encode remote image");
+        let expected_digest = remote_image.digest();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type": "requesting", "requestId": "req-img"}).to_string().into()))
+                .await
+                .unwrap();
+            let (mut saw_auth, mut saw_hello) = (false, false);
+            while !(saw_auth && saw_hello) {
+                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                match value["type"].as_str() {
+                    Some("auth") => saw_auth = true,
+                    Some("hello") => saw_hello = true,
+                    _ => {}
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "type": "connected",
+                    "requestId": "req-img",
+                    "clipboard": true,
+                    "host": {"id": "123456789", "name": "图片测试", "platform": "macos"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Binary(remote_frame.into())).await.unwrap();
+
+            // The remote image must not be echoed back.
+            let echoed = tokio::time::timeout(Duration::from_millis(600), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Binary(bytes))) if bytes.starts_with(crate::clipboard::IMAGE_MAGIC) => {
+                            break true;
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break false,
+                    }
+                }
+            })
+            .await;
+            assert!(!matches!(echoed, Ok(true)), "remote image was echoed back");
+
+            // A local image copy is forwarded to the host as a YLI1 frame.
+            let outgoing = tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Binary(bytes))) if bytes.starts_with(crate::clipboard::IMAGE_MAGIC) => {
+                            break Some(bytes.to_vec());
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break None,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for outgoing image")
+            .expect("connection closed before outgoing image");
+            let parsed = crate::clipboard::parse_image_frame(&outgoing).expect("valid outgoing image");
+            assert_eq!((parsed.width, parsed.height), (16, 16));
+            assert_eq!(parsed.rgba.len(), 16 * 16 * 4);
+            drain_until_close(&mut ws).await;
+        });
+
+        let state = new_state();
+        let handle = tokio::runtime::Handle::current();
+        let conn = connect(
+            &handle,
+            state.clone(),
+            ConnectRequest {
+                server: format!("http://{addr}"),
+                id: "123456789".to_string(),
+                password: "pw".to_string(),
+                sync_clipboard: true,
+                viewer: Some(PeerInfo {
+                    id: "987654321".to_string(),
+                    name: "图片控端".to_string(),
+                    platform: "windows".to_string(),
+                }),
+            },
+            None,
+        );
+        wait_until(&state, "connected with clipboard", |s| s.status.is_connected() && s.clipboard_enabled).await;
+
+        // Remote frame is applied to the local clipboard and not surfaced as a video frame.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let applied = clipboard.get_image().ok().is_some_and(|img| {
+                img.width == 16
+                    && img.height == 16
+                    && crate::clipboard::ClipboardImage::new(img.width as u32, img.height as u32, img.bytes.into_owned())
+                        .is_some_and(|local| local.digest() == expected_digest)
+            });
+            if applied {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "remote image was not applied");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(state.lock().unwrap().frame.is_none(), "image frame must not be decoded as video");
+
+        let mut local_rgba = vec![0u8; 16 * 16 * 4];
+        for (i, px) in local_rgba.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[250, (i as u8).wrapping_mul(5), 20, 255]);
+        }
+        clipboard
+            .set_image(ImageData { width: 16, height: 16, bytes: Cow::Borrowed(&local_rgba) })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1400)).await;
         conn.tx.send(Command::Disconnect).unwrap();
         tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
         if let Some(saved) = saved {

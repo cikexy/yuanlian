@@ -281,6 +281,18 @@ impl App {
                         .and_then(code_for_key)
                         .or_else(|| code_for_key(*key));
                     if let Some(code) = code {
+                        // An image on the clipboard produces no egui Event::Paste
+                        // (only text does). Send the local screenshot right before
+                        // the paste keystroke so the remote paste uses fresh data.
+                        let primary = modifiers.command || modifiers.mac_cmd || modifiers.ctrl;
+                        if *pressed && !*repeat && code == "KeyV" && primary {
+                            let sync_image = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clipboard_enabled;
+                            if sync_image {
+                                if let Some(frame) = crate::clipboard::local_image_frame() {
+                                    self.send_binary(frame);
+                                }
+                            }
+                        }
                         if *pressed {
                             self.input.key_down(code, &mut out);
                         } else {
@@ -375,8 +387,17 @@ impl eframe::App for App {
             self.update_fps();
             if let ControlStatus::Connected { platform, .. } = &status {
                 self.handle_session_input(ctx, host_pending || self.view_only || self.show_control_center, platform);
-                let error = std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).clipboard_error);
-                if error { self.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
+                let (clipboard_error, audio_error) = {
+                    let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (std::mem::take(&mut guard.clipboard_error), guard.audio_error.clone())
+                };
+                if clipboard_error { self.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
+                if let Some(error) = audio_error {
+                    if self.audio_error_shown.as_deref() != Some(error.as_str()) {
+                        self.toast(format!("无法播放远程声音：{error}"), true);
+                        self.audio_error_shown = Some(error);
+                    }
+                }
             }
         }
 

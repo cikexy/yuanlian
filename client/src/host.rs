@@ -364,7 +364,9 @@ async fn run_connection(
                             conn.handle_message(value).await;
                         }
                     }
-                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Binary(bytes))) => {
+                        conn.handle_binary(&bytes).await;
+                    }
                     Some(Ok(Message::Close(frame))) => {
                         let (code, reason) = close_parts(frame.as_ref());
                         if code == Some(4001) || reason == "replaced" {
@@ -514,6 +516,37 @@ impl Connection {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Applies a binary clipboard image (YLI1) received from the controller.
+    async fn handle_binary(&mut self, bytes: &[u8]) {
+        if self.session.is_none() || !bytes.starts_with(crate::clipboard::IMAGE_MAGIC) {
+            return;
+        }
+        if !self.state.config_snapshot().sync_clipboard {
+            return;
+        }
+        let Some(image) = crate::clipboard::parse_image_frame(bytes) else {
+            return;
+        };
+        let payload = crate::clipboard::ClipboardPayload::Image(image);
+        let result = if let Some(session) = self.session.as_mut() {
+            if let Some(tx) = &session.clipboard_tx {
+                Some(crate::clipboard::apply_payload_before_input(tx, payload).await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ok) = result {
+            if let Some(session) = self.session.as_mut() {
+                session.clipboard_failed = !ok;
+            }
+            if !ok {
+                self.send_json(json!({"type":"clipboard_error"}));
+            }
         }
     }
 

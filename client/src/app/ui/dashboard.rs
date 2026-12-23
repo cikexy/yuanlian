@@ -39,46 +39,6 @@ impl App {
                     panel(ui, |ui| self.local_device(ui,ctx,rt,cfg));
                     ui.add_space(14.);
                     panel(ui, |ui| self.partner_device(ui,ctx));
-                    ui.add_space(16.);
-                    let recent = self.host.history.recent_devices(3);
-                    if !recent.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("最近连接").strong().size(16.));
-                            ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
-                                if ui.link("全部记录  ›").clicked() { self.tab = HomeTab::History; }
-                            });
-                        });
-                        ui.columns(recent.len(), |cols| {
-                            for (ui, d) in cols.iter_mut().zip(recent) {
-                                let inner = ui.available_width();
-                                let clicked = Frame::NONE
-                                    .fill(CARD)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
-                                    .corner_radius(8)
-                                    .inner_margin(Margin::symmetric(14, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(inner - 28.0);
-                                        ui.vertical(|ui| {
-                                            ui.add(
-                                                Label::new(RichText::new(d.display_name()).strong().size(14.0))
-                                                    .truncate(),
-                                            );
-                                            ui.label(
-                                                RichText::new(protocol::format_device_id(&d.id))
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .interact(Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if clicked.clicked() {
-                                    self.prefill_device(ctx, &d.id, "已选择设备，请输入当前验证码");
-                                }
-                            }
-                        });
-                    }
                 });
             });
         });
@@ -124,12 +84,14 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(width*0.46);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if fixed {"固定验证码"} else {"临时验证码"}).size(13.).color(DIM));
+                    ui.label(RichText::new("验证方式：").size(12.5).color(DIM));
                     ui.add_enabled_ui(!busy, |ui| {
-                        ui.menu_button("选项 ▾", |ui| {
+                        let method = if fixed { "固定验证码" } else { "仅使用临时验证码" };
+                        ui.menu_button(RichText::new(format!("{method} ▾")).size(12.5).color(MUTED), |ui| {
+                            ui.set_min_width(170.0);
                             if ui.button("复制验证码").clicked() { ctx.copy_text(rt.password.clone()); self.toast("验证码已复制",false); ui.close_menu(); }
-                            if !fixed && ui.button("立即刷新").clicked() { host_ops::regenerate_password(&self.host); ui.close_menu(); }
-                            if ui.button("设置固定验证码").clicked() { self.tab=HomeTab::Settings; ui.close_menu(); }
+                            if !fixed && ui.button("立即刷新验证码").clicked() { host_ops::regenerate_password(&self.host); ui.close_menu(); }
+                            if ui.button(if fixed { "修改或取消固定验证码" } else { "设置固定验证码" }).clicked() { self.tab=HomeTab::Settings; ui.close_menu(); }
                         });
                     });
                 });
@@ -150,7 +112,7 @@ impl App {
                         self.show_local_password = !show;
                     }
                 });
-                ui.label(RichText::new(if fixed {"手动修改后生效"} else {"每次协助结束后刷新"}).color(DIM).size(12.));
+                ui.label(RichText::new(if fixed {"自定义固定验证码，手动修改后生效"} else {"每次远控结束刷新"}).color(DIM).size(12.));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!busy,Button::new("复制并分享").min_size(Vec2::new(118.,40.)).corner_radius(6)).clicked() {

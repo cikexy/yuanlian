@@ -357,6 +357,7 @@ impl PlaybackState {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn fill_output<T>(state: &mut PlaybackState, out: &mut [T], channels: usize)
 where
     T: SizedSample + FromSample<f32>,
@@ -378,6 +379,7 @@ where
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_playback_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -407,6 +409,7 @@ where
         .map_err(|error| format!("无法打开声音播放输出：{error}"))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn run_playback_thread(
     queue: Arc<Mutex<VecDeque<f32>>>,
     stop: Arc<AtomicBool>,
@@ -452,6 +455,11 @@ impl AudioPlayer {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
         let queue_thread = queue.clone();
         let stop_thread = stop.clone();
+        #[cfg(target_os = "windows")]
+        let spawned = std::thread::Builder::new()
+            .name("yuanlian-audio-playback".to_string())
+            .spawn(move || winmm::run(queue_thread, stop_thread, ready_tx));
+        #[cfg(not(target_os = "windows"))]
         let spawned = std::thread::Builder::new()
             .name("yuanlian-audio-playback".to_string())
             .spawn(move || match run_playback_thread(queue_thread, stop_thread.clone()) {
@@ -502,6 +510,208 @@ impl AudioPlayer {
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Windows playback through WinMM `waveOut` instead of WASAPI. The PCM stream
+/// is always 48 kHz stereo 16-bit, which every Windows audio device accepts via
+/// the system format converter. This avoids silent WASAPI/COM failures on some
+/// Windows machines while still keeping cpal for capture and macOS/Linux playback.
+#[cfg(target_os = "windows")]
+mod winmm {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Handle = *mut c_void;
+    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const CALLBACK_NULL: usize = 0;
+    const BUFFER_COUNT: usize = 3;
+    /// 20 ms at 48 kHz: keeps latency low while giving WinMM enough slack.
+    const FRAMES_PER_BUFFER: usize = 960;
+
+    #[repr(C, packed(1))]
+    struct WaveFormatEx {
+        format_tag: u16,
+        channels: u16,
+        samples_per_sec: u32,
+        avg_bytes_per_sec: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveOutOpen(
+            phwo: *mut Handle,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(hwo: Handle, pwhdr: *mut WaveHdr, cbwhdr: u32) -> u32;
+        fn waveOutWrite(hwo: Handle, pwhdr: *mut WaveHdr, cbwhdr: u32) -> u32;
+        fn waveOutReset(hwo: Handle) -> u32;
+        fn waveOutUnprepareHeader(hwo: Handle, pwhdr: *mut WaveHdr, cbwhdr: u32) -> u32;
+        fn waveOutClose(hwo: Handle) -> u32;
+    }
+
+    fn error_text(code: u32) -> &'static str {
+        match code {
+            2 => "音频设备无效",
+            4 => "音频设备已被占用",
+            5 => "音频句柄无效",
+            6 => "音频设备不支持该格式",
+            7 => "内存不足",
+            8 => "没有可用的音频输出设备",
+            32 => "音频驱动未安装",
+            _ => "WinMM 播放失败",
+        }
+    }
+
+    struct Buffer {
+        samples: Vec<i16>,
+        hdr: Box<WaveHdr>,
+        in_flight: bool,
+    }
+
+    impl Buffer {
+        fn new() -> Self {
+            let samples = vec![0i16; FRAMES_PER_BUFFER * 2];
+            let hdr = Box::new(WaveHdr {
+                lp_data: samples.as_ptr() as *mut u8,
+                dw_buffer_length: (samples.len() * std::mem::size_of::<i16>()) as u32,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: ptr::null_mut(),
+                reserved: 0,
+            });
+            Self { samples, hdr, in_flight: false }
+        }
+    }
+
+    pub(super) fn run(
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        stop: Arc<AtomicBool>,
+        ready_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    ) {
+        let mut ready_sent = false;
+        let result = run_inner(queue, stop, &mut ready_sent, &ready_tx);
+        if let Err(error) = result {
+            if !ready_sent {
+                let _ = ready_tx.send(Err(error.clone()));
+            }
+            eprintln!("[audio] Windows 声音播放中断：{error}");
+        }
+    }
+
+    fn run_inner(
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        stop: Arc<AtomicBool>,
+        ready_sent: &mut bool,
+        ready_tx: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    ) -> std::result::Result<(), String> {
+        let format = WaveFormatEx {
+            format_tag: WAVE_FORMAT_PCM,
+            channels: 2,
+            samples_per_sec: AUDIO_SAMPLE_RATE,
+            avg_bytes_per_sec: AUDIO_SAMPLE_RATE * 4,
+            block_align: 4,
+            bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let mut handle: Handle = ptr::null_mut();
+        let opened = unsafe {
+            waveOutOpen(
+                &mut handle,
+                WAVE_MAPPER,
+                &format,
+                CALLBACK_NULL,
+                0,
+                0,
+            )
+        };
+        if opened != 0 {
+            return Err(format!("无法打开 Windows 声音输出：{}（{opened}）", error_text(opened)));
+        }
+
+        let mut buffers: Vec<Buffer> = (0..BUFFER_COUNT).map(|_| Buffer::new()).collect();
+        let header_size = std::mem::size_of::<WaveHdr>() as u32;
+        for buffer in buffers.iter_mut() {
+            let prepared = unsafe { waveOutPrepareHeader(handle, buffer.hdr.as_mut(), header_size) };
+            if prepared != 0 {
+                cleanup(handle, &mut buffers[..]);
+                return Err(format!("准备 Windows 声音缓冲区失败：{}（{prepared}）", error_text(prepared)));
+            }
+        }
+        *ready_sent = true;
+        let _ = ready_tx.send(Ok(()));
+
+        let mut state = PlaybackState::new(queue, AUDIO_SAMPLE_RATE);
+        let mut result = Ok(());
+        while !stop.load(Ordering::Relaxed) {
+            let mut wrote_any = false;
+            for buffer in buffers.iter_mut() {
+                if buffer.in_flight {
+                    if buffer.hdr.dw_flags & WHDR_DONE == 0 {
+                        continue;
+                    }
+                    buffer.in_flight = false;
+                }
+                for frame in 0..FRAMES_PER_BUFFER {
+                    let (l, r) = state.next_frame().unwrap_or((0.0, 0.0));
+                    buffer.samples[frame * 2] = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    buffer.samples[frame * 2 + 1] = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                }
+                let written = unsafe { waveOutWrite(handle, buffer.hdr.as_mut(), header_size) };
+                if written != 0 {
+                    result = Err(format!("向 Windows 声音设备写入失败：{}（{written}）", error_text(written)));
+                    break;
+                }
+                buffer.in_flight = true;
+                wrote_any = true;
+            }
+            if result.is_err() {
+                break;
+            }
+            if !wrote_any {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        cleanup(handle, &mut buffers);
+        result
+    }
+
+    fn cleanup(handle: Handle, buffers: &mut [Buffer]) {
+        unsafe {
+            waveOutReset(handle);
+            let header_size = std::mem::size_of::<WaveHdr>() as u32;
+            for buffer in buffers.iter_mut() {
+                if buffer.hdr.dw_flags != 0 {
+                    waveOutUnprepareHeader(handle, buffer.hdr.as_mut(), header_size);
+                }
+            }
+            waveOutClose(handle);
+        }
     }
 }
 

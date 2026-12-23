@@ -11,6 +11,9 @@ const MAX_CONTROL_TEXT = 256 * 1024;
 const MAX_INPUT_TEXT = 4096;
 // 32768 Unicode characters can be up to 65536 UTF-16 code units in JS.
 const MAX_CLIPBOARD_CHARS = 64 * 1024;
+// YLI1 = clipboard image (PNG). Kept below the 32 MB WebSocket payload limit.
+const CLIPBOARD_IMAGE_MAGIC = Buffer.from('YLI1');
+const MAX_CLIPBOARD_IMAGE_BYTES = 24 * 1024 * 1024;
 const MAX_AUTH_ATTEMPTS = 5;
 const MAX_PASSWORD_LENGTH = 128;
 const INPUT_KINDS = new Set(['mouse_move', 'mouse_button', 'wheel', 'key', 'text']);
@@ -308,7 +311,9 @@ export class Hub {
     // sound never cuts out just because the video link is congested.
     const isAudio = data.length >= 4
       && data[0] === 0x59 && data[1] === 0x4c && data[2] === 0x41 && data[3] === 0x31;
-    if (!isAudio && ctrl.ws.bufferedAmount > MAX_BUFFERED_FRAMES) return;
+    const isClipboardImage = data.length >= 4 && data.subarray(0, 4).equals(CLIPBOARD_IMAGE_MAGIC);
+    if (isClipboardImage && (!ctrl.clipboard || data.length > MAX_CLIPBOARD_IMAGE_BYTES)) return;
+    if (!isAudio && !isClipboardImage && ctrl.ws.bufferedAmount > MAX_BUFFERED_FRAMES) return;
     try {
       ctrl.ws.send(data, { binary: true });
     } catch {
@@ -455,7 +460,16 @@ export class Hub {
   }
 
   #fromControl(ctrl, data, isBinary) {
-    if (isBinary) return;
+    if (isBinary) {
+      // Binary clipboard image (screenshot) from viewer to host.
+      if (ctrl.state !== 'paired' || !ctrl.clipboard) return;
+      if (data.length <= 12 || data.length > MAX_CLIPBOARD_IMAGE_BYTES) return;
+      if (!data.subarray(0, 4).equals(CLIPBOARD_IMAGE_MAGIC)) return;
+      const host = ctrl.host;
+      if (!host || host.controller !== ctrl || host.ws.readyState !== WebSocket.OPEN) return;
+      try { host.ws.send(data, { binary: true }); } catch { /* close handler cleans up */ }
+      return;
+    }
     const raw = data.toString('utf8');
     if (raw.length > MAX_CONTROL_TEXT) return;
     let msg;

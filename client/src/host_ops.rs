@@ -140,7 +140,7 @@ pub fn set_assistance(app: &Arc<HostState>, enabled: bool) -> Result<(), String>
 
 pub fn regenerate_password(app: &Arc<HostState>) -> String {
     if app.config_snapshot().custom_password.is_some() {
-        app.log("info", "当前使用自定义密码，如需更换请在「设置与日志」中修改");
+        app.log("info", "当前使用自定义密码，如需更换请在「设置」中修改");
         let rt = app.runtime.lock().unwrap_or_else(|e| e.into_inner());
         return rt.password.clone();
     }

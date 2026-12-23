@@ -1,11 +1,11 @@
-; 远联 YuanLian — Windows 安装包（NSIS 3 / Unicode）
+﻿; 远联 YuanLian — Windows 安装包（NSIS 3 / Unicode）
 ;
 ; 每用户安装（不需要管理员权限）：默认安装到 %LOCALAPPDATA%\Programs\YuanLian，
 ; 创建开始菜单与可选的桌面快捷方式，注册“应用和功能”里的卸载项，并可选写入
 ; 当前用户的 Windows 启动项（HKCU\...\Run\YuanLian，与客户端设置页同一位置）。
 ;
 ; 由 scripts/build-dist.sh 调用：
-;   makensis /DVERSION=0.3.0 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
+;   makensis /DVERSION=0.5.0 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
 ;            /DOUT_FILE=... scripts/windows-installer.nsi
 
 !include "MUI2.nsh"
@@ -34,7 +34,7 @@ ManifestSupportedOS win10
 !define APP_EXE "yuanlian.exe"
 !define APP_ID "YuanLian"
 !define APP_PUBLISHER "YuanLian"
-!define APP_URL "https://github.com/yuanlian"
+!define APP_URL "https://github.com/cikexy/yuanlian"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\YuanLian"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define START_MENU_DIR "$SMPROGRAMS\远联 YuanLian"
@@ -66,8 +66,8 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 远联 YuanLian"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\使用说明.txt"
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "查看使用说明"
-!define MUI_FINISHPAGE_LINK "连接记录与设置保存在当前用户 AppData 目录，卸载时不会删除"
-!define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/yuanlian"
+!define MUI_FINISHPAGE_LINK "访问 GitHub 仓库（cikexy/yuanlian）"
+!define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/cikexy/yuanlian"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
 !insertmacro MUI_PAGE_WELCOME

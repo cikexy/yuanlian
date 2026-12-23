@@ -41,7 +41,7 @@ impl App {
                                                 .color(MUTED),
                                         );
                                     } else {
-                                        ui.label(RichText::new("设备列表").size(20.0).strong().color(TEXT));
+                                        ui.label(RichText::new("我的设备").size(20.0).strong().color(TEXT));
                                         ui.label(
                                             RichText::new("成功连接过的电脑会自动保存在这里，方便下次一键填入设备 ID；也可以手动添加常用设备。")
                                                 .size(12.0)
@@ -357,7 +357,7 @@ fn ui_device_notes_card(ui: &mut Ui, config_path: &std::path::Path) {
                 "• 备注名（别名）只保存在本机，会覆盖对方上报的设备名称显示。",
                 "• 收藏的设备会排在列表最前面，并可从「最近连接」快速再次连接（显示最近 3 台）。",
                 "• 移除设备只会把它从列表里删除，不会删除「连接记录」和对方的任何数据。",
-                "• 设备列表保存在本机 history.json 中，与 config.json 位于同一目录。",
+                "• 设备列表（我的设备）保存在本机 history.json 中，与 config.json 位于同一目录。",
             ] {
                 ui.add(Label::new(RichText::new(line).size(11.5).color(MUTED)).wrap());
                 ui.add_space(2.0);

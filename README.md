@@ -18,19 +18,19 @@
 - **统一客户端（原生桌面软件）**：Rust + egui/eframe 直接绘制窗口，不依赖浏览器或 WebView；Windows / macOS / Linux 编译为单个可执行文件。
 - **免注册免登录**：首次启动自动向中继注册并分配固定 9 位设备 ID；凭据（`id` + `secret`）保存在本机配置文件，服务端只保存 `secret` 的 SHA-256 哈希。
 - **随机临时密码 / 自定义密码**：默认启动时随机生成 8 位易读密码，仅存在内存，每次会话结束自动更换，也可在首页手动更换；在「设置与日志」中填写 4–64 个字符即可改用固定的自定义密码（会话结束、连续 5 次错误都不再自动更换），清空后恢复随机临时密码。
-- **UU 远程风格的浅色界面与导航**：
-  - 浅色主题 + 左侧导航栏：我的设备 / 开始协助 / 收藏设备 / 连接记录 / 设置与日志；顶栏显示本机名称、在线状态与「菜单 ▾」（重新连接中继 / 打开配置文件夹 / 关于远联 / 退出）；
-  - 「本设备」面板：大号设备 ID（可点击复制）、「复制并分享」、随机临时验证码或固定验证码（可显示 / 隐藏、复制、刷新、设置固定验证码），以及「允许他人远程协助」开关（关闭后暂停被控并断开当前被控会话，仍可协助别人）；
-  - 「远控伙伴设备」面板：伙伴设备 ID 与验证码并排输入、最近连接下拉、粘贴分享信息后自动识别 ID 和验证码、「连接」按钮禁用态；
-  - 首页下方「最近连接」卡片与全部记录入口；会话顶栏包含对方名称/平台、RTT、FPS、分辨率、声音状态、静音、发送文字、全屏、断开与「控制中心」（全屏、静音、剪贴板状态、发送文字、断开）。
+- **高度还原 UU 远程的浅色界面与布局**：
+  - 浅色主题 + 整高左侧导航栏：顶部品牌、我的设备、远程协助（开始协助 / 收藏设备 / 连接记录）、底部设置；右侧上方显示本机名称、在线状态与「☰ 菜单」（重新连接中继 / 打开配置文件夹 / 关于远联 / 退出）；
+  - 「本设备」面板：大号设备 ID（可点击复制）、验证方式下拉（仅使用临时验证码 / 固定验证码）、验证码（可显示/隐藏、复制、刷新、设置固定验证码）、「复制并分享」按钮，以及右上角「允许他人远程协助」开关（关闭后暂停被控并断开当前被控会话，仍可协助别人）；
+  - 「远控伙伴设备」面板：伙伴的设备 ID 与验证码并排输入、最近连接下拉、粘贴分享信息后自动识别 ID 和验证码、「连接」按钮禁用态；
+  - 会话顶栏包含对方名称/平台、RTT、FPS、分辨率、声音状态、静音、发送文字、全屏、断开与「控制中心」（全屏、静音、剪贴板状态、发送文字、断开）。
 - **设备列表**：成功连接过的电脑自动保存（名称、平台、上次连接时间、成功连接次数）；支持手动添加 9 位设备 ID、设置/覆盖备注名（别名）、收藏置顶、搜索与移除；备注名只保存在本机。
 - **连接记录**：自动记录每一次本机发起（→ 我控制对方）和本机被控制（← 对方控制我）的会话，包括开始时间、对方设备、持续时长、结果（成功 / 失败 / 已取消 / 连接中）、失败原因（如密码错误、设备离线、连接意外中断）；可一键「再次连接」（重新填入 ID，仍需输入当前密码）、统计筛选，最多保留最近 200 条，可二次确认清空。记录保存在本机 `history.json`（Unix 权限 `0600`），不保存密码、画面、输入或剪贴板内容。
 - **被控能力内嵌**：同一个客户端后台运行本机服务，接收连接请求、校验连接密码、采集屏幕、编码 JPEG、采集系统声音、同步文本剪贴板、注入键鼠与文本、统计流量。
-- **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。
-- **双向文本剪贴板同步**：会话期间任意一方复制文本，另一方直接粘贴即可；仅同步纯文本、最多 32768 个字符。80 ms 轮询与去重避免回环；跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；控制端本地粘贴时先发送剪贴板文本再发送粘贴快捷键，被控端等文本写入成功后才注入按键；写入失败重试并提示，避免粘贴旧内容。
+- **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。macOS/Linux 控制端通过 cpal 播放；**Windows 控制端改用 WinMM `waveOut`（48 kHz 立体声 16-bit PCM）**，绕开部分机器上 WASAPI 初始化后无声的问题；播放失败会在会话中弹出原因提示（不再只写不可见的控制台）。
+- **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1600 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.4.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.4.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.4.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.5.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.5.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.5.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：按「常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动」分组，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址与设备名称，保存后生效）。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -192,11 +192,11 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 
 ### 界面说明
 
-- **左侧导航与顶栏**：浅色主题，左侧为「我的设备 / 开始协助 / 收藏设备 / 连接记录 / 设置与日志」，底部固定「设置与日志」；顶栏显示「远联 YuanLian」、本机名称、在线状态与「菜单 ▾」（重新连接中继、打开配置文件夹、关于远联、退出远联）。
+- **左侧导航与顶栏**：浅色主题，左侧整高导航栏依次为品牌「远联 YUANLIAN」、我的设备、远程协助（开始协助 / 收藏设备 / 连接记录）、底部设置；右侧顶部显示本机名称、在线状态与「☰ 菜单」（重新连接中继 / 打开配置文件夹 / 关于远联 / 退出）。
 - **远程协助页（开始协助）**：
-  - 「本设备」面板：允许他人远程协助开关（立即保存并断开/恢复被控连接）、本设备 ID（点击即复制）、临时/固定验证码及显示切换、「选项 ▾」菜单（复制验证码 / 立即刷新 / 设置固定验证码）、「复制并分享」按钮（复制 `远联设备 ID：…` + `验证码：…` 文本）；
-  - 「远控伙伴设备」面板：伙伴设备 ID（自动格式化为 `XXX XXX XXX`）、最近连接下拉（最多 10 条）、「粘贴分享信息」从本机剪贴板识别分享文本或 9 位 ID、验证码（显示/隐藏）、连接按钮（ID 与验证码都有效时启用，回车也可提交）；
-  - 「最近连接」卡片（最多 3 台，点击自动填入 ID，不看密码）与「全部记录」入口；中继离线、被控中、待确认等状态提示显示在页面顶部。
+  - 「本设备」面板：右上角「允许他人远程协助」开关（立即保存并断开/恢复被控连接）；本设备 ID（点击即复制或点「复制 ID」）；验证方式下拉（仅使用临时验证码 / 固定验证码，内含复制验证码 / 立即刷新验证码 / 设置或修改固定验证码）；验证码显示/隐藏；「每次远控结束刷新」提示；右侧「复制并分享」按钮（复制 `远联设备 ID：…` + `验证码：…` 文本）；
+  - 「远控伙伴设备」面板：伙伴的设备 ID（自动格式化为 `XXX XXX XXX`）、最近连接下拉（最多 10 条）、「粘贴分享信息」从本机剪贴板识别分享文本或 9 位 ID、设备验证码（显示/隐藏）、连接按钮（ID 与验证码都有效时启用，回车也可提交）；
+  - 中继离线、被控中、待确认、正在被控制等状态提示显示在页面顶部；被控时可在提示条上点「断开远程控制」。
 - **请求与状态提示**：
   - 黄色审批条：有设备请求控制本机，显示剩余秒数和「拒绝 / 允许」；
   - 绿色状态条：本机正在被对方控制，显示连接时长、模式、已发送帧数/流量与「断开远程控制」；
@@ -213,8 +213,9 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 - 键盘按物理键位（W3C `event.code`）上报并自动合成 Shift / Ctrl / Alt / Cmd 修饰键；`Ctrl/Cmd+C/X/V` 会转发到远程。
 - 失焦、点击工具栏、断开、按 Esc 或离开会话时自动释放所有按住的键、修饰键和鼠标按钮，防止按键卡住。
 - 「发送文字到远程…」支持中文等任意 Unicode 文本，回车发送，焦点在输入框时不会把正在输入的字转发成远程按键；Esc 退出输入框，点击画面恢复远程键鼠控制。
-- 剪贴板：开启「双向同步文本剪贴板」（默认开启）后，会话期间在一方复制文本（`Cmd/Ctrl+C` 或右键复制），另一方的本机剪贴板会自动更新，直接在远程会话里按 `Cmd/Ctrl+V` 即可粘贴；`Cmd/Ctrl+V` 本身仍作为快捷键发给对方。
-  - 仅同步**纯文本**（最多 32768 个字符），不同步图片、文件或剪贴板历史；非文本剪贴板内容会被忽略；文本中的空字符会被拒绝，Windows 换行会统一为 `\n`。
+- 剪贴板：开启「双向同步文本剪贴板」（默认开启）后，会话期间在一方复制文本（`Cmd/Ctrl+C` 或右键复制）或复制截图/图片，另一方的本机剪贴板会自动更新，直接在远程会话里按 `Cmd/Ctrl+V` 即可粘贴。
+  - 同步**纯文本**（最多 32768 个字符）与**截图/图片**（PNG 经 `YLI1` 二进制帧传输，最长边 ≤ 8192、总像素 ≤ 1600 万、单帧 ≤ 24 MB）；不同步文件、文件夹或剪贴板历史；文本中的空字符会被拒绝，Windows 换行会统一为 `\n`。
+  - 复制截图后无需先在本地保存：图片在 700 ms 内同步到另一端；在控制端窗口按 `Cmd/Ctrl+V` 时会先补发当前剪贴板图片再发送 `V` 键（补丁版 `egui-winit` 在剪贴板只有图片、没有文本时不再吞掉粘贴快捷键），被控端写入图片剪贴板成功后才粘贴到远端应用。
   - 跨系统自动转换修饰键：Mac 上按 `Cmd` 发送到 Windows/Linux 时转换为 `Ctrl`，Windows/Linux 上按 `Ctrl` 发送到 Mac 时转换为 `Cmd`（普通快捷键与剪贴板快捷键都生效）；自定义快捷方式（如 Cmd+C）会补发按键抬起，不会卡键。
   - 粘贴顺序保证：控制端粘贴本地剪贴板文本时，先发送剪贴板消息再发送 `V` 键；被控端等待文本写入本机剪贴板成功后才处理紧随其后的 `V` 键，写入失败会重试并在界面提示，同时跳过该次粘贴键，避免把旧内容粘到远端。
   - 同一段文本不会在两个方向来回回环；剪贴板内容不会写入日志。
@@ -356,13 +357,14 @@ docker compose -f docker-compose.caddy.yml up -d --build
 ## 测试
 
 ```bash
-# 服务端集成测试（10 项，含 hello 设备信息脱敏与转发、connected 返回被控端设备 ID、
-# 任一端关闭剪贴板同步时双向禁止转发）
+# 服务端集成测试（11 项，含 hello 设备信息脱敏与转发、connected 返回被控端设备 ID、
+# 任一端关闭剪贴板同步时文本与 YLI1 图片二进制双向禁止转发）
 cd server && npm test
 
-# 统一客户端单元测试（50 项通过 + 3 项需真实设备的 ignored：URL/ID/帧头、按键映射、
+# 统一客户端单元测试（51 项通过 + 4 项需真实设备的 ignored：URL/ID/帧头、按键映射、
 # 输入跟踪/滚轮/坐标、几何适配、自定义密码/4K/120 校验、YLA1 音频帧编解码与重采样/播放插值、
-# 剪贴板文本校验与消息、跨系统 Cmd/Ctrl 剪贴板快捷键、粘贴前等待写入与失败传播、
+# 剪贴板文本校验与消息、YLI1 图片帧编码/解码/去回环摘要与限制、
+# 跨系统 Cmd/Ctrl 剪贴板快捷键、粘贴前等待写入与失败传播、
 # history.json 记录/设备/收藏/损坏恢复/上限/异常中断、分享信息识别、
 # LaunchAgent plist 与 Linux desktop 渲染/路径识别、本机服务配置/密码/被协助开关/帧协议/输入注入表、
 # 控制端假中继握手/hello 上报/connected 与出向历史写入/认证/帧解码/错误关闭码/断开）
@@ -370,9 +372,10 @@ cd client && cargo test
 
 # 需要真实音频设备或桌面剪贴板的可选测试（已在本机实测通过；勿并发运行，避免互相占用系统剪贴板）
 cd client
-cargo test real_loopback_capture_hears_played_tone -- --ignored --exact --nocapture   # 播放 440 Hz 音并回环采集
+cargo test audio::tests::real_loopback_capture_hears_played_tone -- --ignored --exact --nocapture   # 播放 440 Hz 音并回环采集
 cargo test clipboard::tests::real_clipboard_worker_applies_remote_and_reports_local -- --ignored --exact --nocapture
-cargo test control::tests::real_clipboard_roundtrip_with_relay -- --ignored --exact --nocapture  # 控制端假中继真实剪贴板同步与去回环
+cargo test control::tests::real_clipboard_roundtrip_with_relay -- --ignored --exact --nocapture  # 控制端假中继真实文本剪贴板同步与去回环
+cargo test control::tests::real_clipboard_image_roundtrip_with_relay -- --ignored --exact --nocapture  # 截图/图片 YLI1 经假中继同步与去回环
 ```
 
 客户端与测试相关说明：
@@ -399,10 +402,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.4.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.5.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（`yuanlian.exe` + `README.txt`） |
-| `dist/YuanLian-0.4.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`YuanLian.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.4.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.5.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`YuanLian.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.5.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/YuanLian.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -435,11 +438,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.4.0 \
+makensis -V2 -DVERSION=0.5.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/yuanlian.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.4.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.5.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -457,7 +460,7 @@ makensis -V2 -DVERSION=0.4.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.5.0 && git push origin v0.5.0
 ```
 
 下载后的安装包内均附带 `使用说明.txt` / `README.txt`（服务端 Docker 部署、安装步骤、连接记录与设备列表、权限与安全提示）。
@@ -468,8 +471,8 @@ git tag v0.4.0 && git push origin v0.4.0
 
 - **中继模型**：V1 不穿透 NAT 做 P2P，所有屏幕帧、系统声音、剪贴板和输入经服务端转发；默认 60 fps / 画质 62 / 最大宽度 1920，但实际帧率与带宽取决于本机 CPU（CPU 采屏 + JPEG 编码）、网络带宽和显示分辨率，4K / 120 fps 只是可配置的上限而非保证值。
 - **单显示器、单控制者**：一次会话只共享一块显示器，不支持多屏拼接或会话中切换显示器（下次会话生效）；同一设备同一时刻只允许一个远程协助会话。
-- **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap），Windows 使用 WASAPI loopback；声卡/驱动不支持回环、设备被拔出或切换输出设备时采集可能失败，此时只在日志中提示并继续共享画面（重新开始会话即可恢复）。受 DRM 保护的音视频可能采集到静音；在同一台电脑上同时运行被控端和控制端测试会形成回环回声，属正常现象，请在两台电脑间验证。Linux 依赖 cpal 的 ALSA/PulseAudio 后端，未做实测。
-- **剪贴板限制**：仅纯文本、最多 32768 个字符，不支持图片/文件/富文本（Word、网页富格式粘贴为纯文本）；不监听系统剪贴板历史；会话建立前复制的文本不会自动补发（会话开始后复制一次才会同步）。
+- **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap），Windows 被控端使用 WASAPI loopback；声卡/驱动不支持回环、设备被拔出或切换输出设备时采集可能失败，此时只在日志中提示并继续共享画面（重新开始会话即可恢复）。Windows 控制端播放使用 WinMM `waveOut`，不依赖 WASAPI 播放；macOS/Linux 控制端使用 cpal。受 DRM 保护的音视频可能采集到静音；在同一台电脑上同时运行被控端和控制端测试会形成回环回声，属正常现象，请在两台电脑间验证。Linux 依赖 cpal 的 ALSA/PulseAudio 后端，未做实测。
+- **剪贴板限制**：支持纯文本（最多 32768 个字符）与截图/图片（PNG 经 `YLI1` 二进制帧，最长边 ≤ 8192、总像素 ≤ 1600 万、单帧 ≤ 24 MB）；不支持文件/文件夹、富文本格式（Word、网页富格式粘贴为纯文本）或剪贴板历史；图片最多约 700 ms 检测一次，因此复制截图后立刻粘贴时依赖粘贴前补发；会话建立前已复制的内容不会自动补发（会话开始后复制一次才会同步）。
 - **开机自动启动限制**：macOS 通过当前用户的 GUI LaunchAgent、Windows 通过 `HKCU\...\Run`、Linux 通过 XDG autostart 在**用户登录后**自动启动远联（不是未登录前的系统级服务，也非 LaunchDaemon/Windows 服务）；未登录、锁屏或服务尚未启动时无法连接。移动程序后重新运行会自动刷新启动项路径（Windows 的 Run 值在每次启动时刷新）。
 - **连接记录与设备列表**：只保存在本机 `history.json`，不跨设备云同步；只记录会话级信息（时间、对方设备、时长、结果、原因），不记录画面、输入、剪贴板或文件；最多保留 100 台设备与 200 条记录；「再次连接」只回填设备 ID，不保存密码。Linux 开机自启动条目与其他平台的渲染有单元测试，但 Linux 桌面环境未做端到端实测。
 - **无文件传输、无无人值守账号体系**：沿用免注册设计；UU 远程的账号设备列表、无人值守、固定验证码、远程开机、多端 App 等账号/增值能力不在本项目范围内。
@@ -517,6 +520,15 @@ git tag v0.4.0 && git push origin v0.4.0
 | 对方 → 协助方 | `{type:"pong", t}` | 测速响应 |
 | 双向 | `{type:"clipboard", text}` | 会话期间纯文本剪贴板同步（仅已配对会话，最多 32768 字符） |
 | 对方向中继 | `{type:"kick"}` → 协助方收 `{type:"error", code:"disconnected_by_host"}` | 本机主动断开当前会话 |
+
+**剪贴板图片帧（二进制，已配对会话且双方都允许剪贴板同步时双向转发）**
+
+```text
+[4B "YLI1"][u32 BE width][u32 BE height][PNG bytes...]
+```
+
+- 文本仍用 `{type:"clipboard", text}`（最多 32768 字符）；图片用 `YLI1`，单帧 ≤ 24 MB（受 WebSocket 32 MB 上限保护），服务端对未开启剪贴板的会话双向丢弃。
+- 控制端按 `Cmd/Ctrl+V` 时若本机剪贴板只有图片，会先发送 `YLI1` 再发送 `{type:"input", kind:"key", code:"KeyV", action:"down"}`；被控端等待图片写入本机剪贴板后才注入 `V` 键。
 
 **关闭码**
 
