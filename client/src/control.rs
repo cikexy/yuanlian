@@ -37,6 +37,8 @@ pub struct Shared {
     /// Incremented for every decoded frame; the UI uses it to detect new frames.
     pub frame_gen: u64,
     pub rtt_ms: Option<u32>,
+    /// True while remote system audio is being played locally.
+    pub audio_active: bool,
 }
 
 pub fn new_state() -> State {
@@ -46,6 +48,7 @@ pub fn new_state() -> State {
         frame: None,
         frame_gen: 0,
         rtt_ms: None,
+        audio_active: false,
     }))
 }
 
@@ -75,15 +78,18 @@ pub fn set_idle_if_current(shared: &State, attempt: u64) {
         s.status = Status::Idle;
         s.frame = None;
         s.rtt_ms = None;
+        s.audio_active = false;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn connect(
     rt: &tokio::runtime::Handle,
     shared: State,
     server: String,
     id: String,
     password: String,
+    sync_clipboard: bool,
 ) -> ConnHandle {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     let attempt = {
@@ -96,11 +102,12 @@ pub fn connect(
         guard.frame = None;
         guard.frame_gen = 0;
         guard.rtt_ms = None;
+        guard.audio_active = false;
         guard.attempt
     };
     let shared_clone = shared.clone();
     rt.spawn(async move {
-        run_attempt(shared_clone, attempt, server, id, password, &mut rx).await;
+        run_attempt(shared_clone, attempt, server, id, password, sync_clipboard, &mut rx).await;
     });
     ConnHandle { tx }
 }
@@ -121,7 +128,16 @@ fn fail(shared: &State, attempt: u64, title: &str, detail: String) {
             };
         }
         s.frame = None;
+        s.audio_active = false;
     });
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn run_attempt(
@@ -130,6 +146,7 @@ async fn run_attempt(
     server: String,
     id: String,
     password: String,
+    sync_clipboard: bool,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
 ) {
     let url = match protocol::control_ws_url(&server, &id) {
@@ -192,8 +209,52 @@ async fn run_attempt(
         let _ = sink.close().await;
     });
 
+    // Video decoding runs on its own task and always picks up the newest
+    // frame, so JPEG decoding at 4K / high frame rates never blocks incoming
+    // audio packets or clipboard messages on the WebSocket reader.
+    let (frame_tx, mut frame_rx) = tokio::sync::watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let decoder_shared = shared.clone();
+    let _decoder = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            if frame_rx.changed().await.is_err() {
+                break;
+            }
+            let bytes = frame_rx.borrow_and_update().clone();
+            let Some(bytes) = bytes else { continue; };
+            let decoded = tokio::task::spawn_blocking(move || {
+                let (_w, _h, _seq, jpeg) = protocol::parse_frame(&bytes)?;
+                let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+                Some(image.to_rgba8())
+            })
+            .await;
+            let Ok(Some(rgba)) = decoded else { continue; };
+            // Skip stale decodes when a newer frame is already waiting.
+            if frame_rx.has_changed().unwrap_or(false) {
+                continue;
+            }
+            let (width, height) = (rgba.width(), rgba.height());
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let frame = Arc::new(FrameImage {
+                width,
+                height,
+                rgba: rgba.into_raw(),
+            });
+            update(&decoder_shared, attempt, |s| {
+                if s.status.is_connected() {
+                    s.frame = Some(frame);
+                    s.frame_gen = s.frame_gen.wrapping_add(1);
+                }
+            });
+        }
+    }));
+
     let mut auth_sent = false;
     let mut connected = false;
+    let mut audio: Option<crate::audio::AudioPlayer> = None;
+    let mut audio_failed = false;
+    let mut clipboard_tx: Option<std::sync::mpsc::Sender<String>> = None;
     let mut ping_timer = tokio::time::interval(Duration::from_millis(2500));
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping_timer.tick().await;
@@ -216,6 +277,7 @@ async fn run_attempt(
                             }
                             s.frame = None;
                             s.rtt_ms = None;
+                            s.audio_active = false;
                         });
                         return;
                     }
@@ -237,8 +299,32 @@ async fn run_attempt(
                         return;
                     }
                     Ok(Message::Binary(bytes)) => {
-                        if connected {
-                            handle_binary(&shared, attempt, &bytes).await;
+                        if !connected {
+                            continue;
+                        }
+                        if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
+                            if audio.is_none() && !audio_failed {
+                                match crate::audio::AudioPlayer::start() {
+                                    Ok(player) => {
+                                        audio = Some(player);
+                                        update(&shared, attempt, |s| {
+                                            if s.status.is_connected() {
+                                                s.audio_active = true;
+                                            }
+                                        });
+                                    }
+                                    Err(error) => {
+                                        audio_failed = true;
+                                        eprintln!("[audio] 无法播放远程系统声音：{error}");
+                                    }
+                                }
+                            }
+                            if let Some(player) = &audio {
+                                player.push_frame(&bytes);
+                            }
+                        } else {
+                            // Keep only the newest pending frame for the decoder.
+                            let _ = frame_tx.send(Some(Arc::new(bytes.to_vec())));
                         }
                     }
                     Ok(Message::Text(text)) => {
@@ -254,7 +340,7 @@ async fn run_attempt(
                                         update(&shared, attempt, |s| {
                                             if matches!(s.status, Status::Connecting { .. }) {
                                                 s.status = Status::Connecting {
-                                                    title: "正在验证临时密码…".to_string(),
+                                                    title: "正在验证连接密码…".to_string(),
                                                     detail: "如果对方开启了连接确认，请让对方在客户端上点击「允许」".to_string(),
                                                 };
                                             }
@@ -279,7 +365,13 @@ async fn run_attempt(
                                 update(&shared, attempt, |s| {
                                     s.status = Status::Connected { peer_name, platform };
                                     s.rtt_ms = None;
+                                    s.audio_active = false;
                                 });
+                                if sync_clipboard {
+                                    let (clip_tx, clip_rx) = std::sync::mpsc::channel::<String>();
+                                    let _ = crate::clipboard::spawn_control_worker(out_tx.clone(), clip_rx);
+                                    clipboard_tx = Some(clip_tx);
+                                }
                                 let _ = out_tx.send(Message::Text(
                                     json!({"type": "ping", "t": now_ms()}).to_string().into(),
                                 ));
@@ -290,6 +382,17 @@ async fn run_attempt(
                                     update(&shared, attempt, |s| s.rtt_ms = Some(rtt));
                                 }
                             }
+                            "clipboard" => {
+                                if let Some(text) = value
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .and_then(crate::clipboard::sanitize_clipboard_text)
+                                {
+                                    if let Some(tx) = &clipboard_tx {
+                                        let _ = tx.send(text.to_string());
+                                    }
+                                }
+                            }
                             "auth_result" => {
                                 let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
                                 if !ok {
@@ -297,7 +400,7 @@ async fn run_attempt(
                                         .get("reason")
                                         .and_then(Value::as_str)
                                         .filter(|reason| !reason.trim().is_empty())
-                                        .unwrap_or("临时密码错误，请向对方确认后重试。")
+                                        .unwrap_or("连接密码错误，请向对方确认后重试。")
                                         .to_string();
                                     fail(&shared, attempt, "密码不正确", detail);
                                     let _ = out_tx.send(Message::Close(None));
@@ -341,43 +444,12 @@ async fn run_attempt(
     }
 }
 
-async fn handle_binary(shared: &State, attempt: u64, bytes: &[u8]) {
-    let Some((_width, _height, _seq, jpeg)) = protocol::parse_frame(bytes) else {
-        return;
-    };
-    let jpeg = jpeg.to_vec();
-    let decoded = tokio::task::spawn_blocking(move || {
-        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-            .ok()
-            .map(|img| img.to_rgba8())
-    })
-    .await;
-    let Ok(Some(rgba)) = decoded else {
-        return;
-    };
-    let (width, height) = (rgba.width(), rgba.height());
-    if width == 0 || height == 0 {
-        return;
-    }
-    let frame = Arc::new(FrameImage {
-        width,
-        height,
-        rgba: rgba.into_raw(),
-    });
-    update(shared, attempt, |s| {
-        if s.status.is_connected() {
-            s.frame = Some(frame);
-            s.frame_gen = s.frame_gen.wrapping_add(1);
-        }
-    });
-}
-
 fn default_detail_for_code(code: &str) -> &'static str {
     match code {
         "invalid_id" => "设备 ID 格式不正确或不存在，请核对后重试。",
         "host_offline" => "对方设备当前不在线，请确认对方已打开远联客户端。",
         "host_busy" => "该设备正在被其他人控制，请稍后再试。",
-        "auth_failed" => "临时密码错误次数过多，请稍后重新连接。",
+        "auth_failed" => "连接密码错误次数过多，请稍后重新连接。",
         "auth_timeout" => "等待验证或确认超时，请重新连接。",
         "disconnected_by_host" => "对方已结束本次会话。",
         "host_reconnected" => "对方设备重新连接了中继，请重新建立会话。",
@@ -403,6 +475,7 @@ fn finish_closed(shared: &State, attempt: u64, close: Option<(u16, String)>, tra
         detail,
     };
     guard.frame = None;
+    guard.audio_active = false;
 }
 
 fn close_description(close: Option<&(u16, String)>, was_connected: bool, transport_error: bool) -> String {
@@ -517,6 +590,7 @@ mod tests {
             format!("http://{addr}"),
             "123456789".to_string(),
             password.to_string(),
+            false,
         );
         (state, conn)
     }
@@ -639,7 +713,7 @@ mod tests {
             let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
             assert_eq!(auth["type"], "auth");
             ws.send(Message::Text(
-                json!({"type": "auth_result", "ok": false, "reason": "临时密码不正确，请核对对方客户端上显示的密码"})
+                json!({"type": "auth_result", "ok": false, "reason": "连接密码不正确，请核对对方客户端上显示的密码"})
                     .to_string()
                     .into(),
             ))
@@ -653,7 +727,7 @@ mod tests {
             matches!(
                 &s.status,
                 Status::Error { title, detail }
-                    if title == "密码不正确" && detail == "临时密码不正确，请核对对方客户端上显示的密码"
+                    if title == "密码不正确" && detail == "连接密码不正确，请核对对方客户端上显示的密码"
             )
         })
         .await;

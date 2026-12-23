@@ -354,6 +354,54 @@ test('invalid IDs, cross-origin browsers and abusive connection rates are reject
   }
 });
 
+test('forwards audio frames and clipboard text both ways with size limits', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const { ctrl } = await startSession(env, host);
+
+    // Audio packets (YLA1) share the binary channel with YLF1 video frames.
+    const audio = Buffer.concat([
+      Buffer.from('YLA1'),
+      Buffer.from([0, 0, 0, 1]),
+      Buffer.from([0, 0, 0xbb, 0x80]),
+      Buffer.from([0, 2, 0, 0]),
+      Buffer.alloc(16 * 2, 0x11),
+    ]);
+    host.client.sendBinary(audio);
+    assert.deepEqual(await ctrl.nextBinary(), audio);
+
+    // Viewer -> host clipboard text.
+    const toHost = '复制自控制端：'.repeat(200);
+    ctrl.sendJson({ type: 'clipboard', text: toHost });
+    const hostClip = await host.client.nextJson('clipboard');
+    assert.deepEqual(hostClip, { type: 'clipboard', text: toHost });
+
+    // Host -> viewer clipboard text larger than the old 16 KB control limit.
+    const toViewer = '被控端原文🙂'.repeat(3300);
+    assert.ok(toViewer.length > 16384 && toViewer.length <= 32768);
+    host.client.sendJson({ type: 'clipboard', text: toViewer });
+    const viewerClip = await ctrl.nextJson('clipboard');
+    assert.equal(viewerClip.text, toViewer);
+
+    // 32768 emoji are 65536 UTF-16 code units and must still pass the relay.
+    const emoji = '🙂'.repeat(32768);
+    ctrl.sendJson({ type: 'clipboard', text: emoji });
+    assert.equal((await host.client.nextJson('clipboard')).text, emoji);
+
+    // Over-limit/empty clipboard payloads and input text over 4096 chars are dropped.
+    ctrl.sendJson({ type: 'clipboard', text: 'x'.repeat(65537) });
+    ctrl.sendJson({ type: 'clipboard', text: '' });
+    ctrl.sendJson({ type: 'input', kind: 'text', text: 'y'.repeat(4097) });
+    ctrl.sendJson({ type: 'clipboard', text: 'marker-after-invalid' });
+    assert.equal((await host.client.nextJson('clipboard')).text, 'marker-after-invalid');
+
+    host.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('health endpoint reports version and live counters', async () => {
   const env = await makeServer();
   try {

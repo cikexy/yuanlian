@@ -79,12 +79,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn new() -> Self {
+    pub fn new(password: String) -> Self {
         Self {
             online: false,
             status: "starting".to_string(),
             last_error: None,
-            password: generate_password(),
+            password,
             connected: None,
             pending_approval: None,
             logs: VecDeque::new(),
@@ -139,7 +139,18 @@ impl HostState {
         }
     }
 
+    /// Updates the active connection password after a session ends or after
+    /// repeated failures. A user-defined fixed password never rotates; the
+    /// random temporary password is regenerated every time.
     pub fn rotate_password(&self, reason: &str) -> String {
+        if let Some(custom) = self.config_snapshot().custom_password {
+            {
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.password = custom.clone();
+            }
+            self.log("info", format!("当前使用自定义密码，{reason}后保持不变"));
+            return custom;
+        }
         let password = generate_password();
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());

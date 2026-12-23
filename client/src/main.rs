@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod autostart;
+mod clipboard;
 mod control;
 mod fonts;
 mod host;
@@ -22,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::host_config as config;
-use crate::host_state::{HostCommand, HostState, Runtime};
+use crate::host_state::{HostCommand, HostState, Runtime, generate_password};
 use crate::host_input::InputCmd;
 
 struct Cli {
@@ -48,7 +52,7 @@ fn help() -> String {
     format!(
         "{}\n\
 远联 YuanLian 原生客户端 — 同一个程序：既能接受别人远程协助本机，也能连接并控制另一台电脑。\n\
-无需注册或登录；两台电脑安装同一客户端，输入对方显示的 9 位设备 ID 和临时密码即可连接。\n\
+无需注册或登录；两台电脑安装同一客户端，输入对方显示的 9 位设备 ID 和连接密码即可连接。\n\
 \n\
 用法:\n\
   yuanlian [选项]\n\
@@ -58,7 +62,7 @@ fn help() -> String {
                      （也支持 http:// / https://，会自动转换为 ws:// / wss://）\n\
   --name <名称>      设置并保存本机在对方客户端显示的名称（最多 48 个字符）\n\
   --id <设备ID>      预填要连接的对方设备 ID（可带空格）\n\
-  --password <密码>  预填对方的临时密码；与 --id 同时提供时启动后自动连接\n\
+  --password <密码>  预填对方的连接密码；与 --id 同时提供时启动后自动连接\n\
   --fullscreen       以全屏启动\n\
   --reset-id         清除本机设备 ID 与凭据，重新注册后分配新设备 ID\n\
   -h, --help         显示此帮助\n\
@@ -197,10 +201,14 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let initial_password = cfg
+        .custom_password
+        .clone()
+        .unwrap_or_else(generate_password);
     let state = Arc::new(HostState {
         config_path: config_path.clone(),
         config: Mutex::new(cfg.clone()),
-        runtime: Mutex::new(Runtime::new()),
+        runtime: Mutex::new(Runtime::new(initial_password)),
         host_tx,
         input_tx,
         reconnect_tx,

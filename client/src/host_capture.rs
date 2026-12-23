@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -105,43 +106,61 @@ pub fn capture_frame(monitor: &Monitor, max_width: u32, quality: u8) -> Result<C
 }
 
 /// Continuously captures the selected display, encodes JPEG frames and pushes
-/// them into the WebSocket writer queue. Runs until aborted at session end.
+/// them into the WebSocket writer queue. Runs until the session task is
+/// aborted; a stop flag then lets the long-lived capture thread exit.
 pub async fn run_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) {
-    let selected = state.config_snapshot().monitor;
-    // Validate the selected monitor up front. Only plain data (MonitorRect) is
-    // returned from the blocking thread: xcap::Monitor is not Send on Windows
-    // because it wraps HMONITOR, so monitor resolution happens on the same
-    // blocking thread as every capture call.
-    match tokio::task::spawn_blocking(move || resolve_geometry(selected)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            state.log("warn", format!("无法开始屏幕捕获：{error}"));
-            return;
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
         }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let _guard = StopOnDrop(stop.clone());
+    // A single long-lived blocking thread owns xcap::Monitor (not Send on
+    // Windows) and avoids per-frame spawn_blocking overhead at 60–120 fps.
+    let _ = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop)).await;
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline - now;
+        // Short slices keep session end responsive even at low frame rates.
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+fn capture_loop(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Arc<AtomicBool>) {
+    let selected = state.config_snapshot().monitor;
+    let monitor = match resolve_monitor(selected) {
+        Ok((monitor, _)) => monitor,
         Err(error) => {
             state.log("warn", format!("无法开始屏幕捕获：{error}"));
             return;
         }
-    }
+    };
 
     let mut seq: u32 = 0;
     let mut consecutive_failures: u32 = 0;
 
-    loop {
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         let config = state.config_snapshot();
-        let fps = u32::from(config.max_fps.clamp(5, 30));
+        let fps = u32::from(config.max_fps.clamp(5, 120));
         let max_width = config.max_width.clamp(640, 3840);
         let quality = config.quality.clamp(30, 95);
         let frame_started = Instant::now();
 
-        let result = tokio::task::spawn_blocking(move || -> Result<CapturedFrame> {
-            let (monitor, _) = resolve_monitor(selected)?;
-            capture_frame(&monitor, max_width, quality)
-        })
-        .await;
-
-        match result {
-            Ok(Ok(frame)) => {
+        match capture_frame(&monitor, max_width, quality) {
+            Ok(frame) => {
                 if consecutive_failures > 0 {
                     state.log("info", "屏幕捕获已恢复");
                 }
@@ -152,10 +171,15 @@ pub async fn run_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) {
                 match tx.try_send(Message::Binary(bytes.into())) {
                     Ok(()) => state.record_frame(len),
                     Err(TrySendError::Full(_)) => { /* drop frame under backpressure */ }
-                    Err(TrySendError::Closed(_)) => return,
+                    Err(TrySendError::Closed(_)) => break,
+                }
+                let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+                let elapsed = frame_started.elapsed();
+                if elapsed < interval {
+                    sleep_interruptible(interval - elapsed, &stop);
                 }
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 if consecutive_failures == 1 || consecutive_failures % 100 == 0 {
                     state.log(
@@ -163,21 +187,8 @@ pub async fn run_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) {
                         format!("屏幕捕获失败（第 {consecutive_failures} 次）：{error}。请检查屏幕录制权限。"),
                     );
                 }
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                sleep_interruptible(Duration::from_millis(800), &stop);
             }
-            Err(error) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if consecutive_failures == 1 {
-                    state.log("warn", format!("屏幕捕获任务异常：{error}"));
-                }
-                tokio::time::sleep(Duration::from_millis(800)).await;
-            }
-        }
-
-        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let elapsed = frame_started.elapsed();
-        if elapsed < interval {
-            tokio::time::sleep(interval - elapsed).await;
         }
     }
 }

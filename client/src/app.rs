@@ -82,6 +82,11 @@ pub struct App {
     max_width: u32,
     allow_input: bool,
     require_approval: bool,
+    custom_password_input: String,
+    show_custom_password: bool,
+    send_audio: bool,
+    sync_clipboard: bool,
+    autostart_enabled: bool,
     monitors: Vec<MonitorInfo>,
     monitors_status: MonitorStatus,
     monitors_rx: Option<Receiver<Result<Vec<MonitorInfo>, String>>>,
@@ -142,6 +147,8 @@ impl App {
         }
 
         let cfg = host.config_snapshot();
+        crate::autostart::refresh_if_enabled();
+        let autostart_enabled = crate::autostart::is_enabled();
         let initial_tab = if std::env::var("YUANLIAN_SCREENSHOT_TAB").is_ok_and(|v| v == "settings") {
             HomeTab::Settings
         } else {
@@ -158,6 +165,11 @@ impl App {
             max_width: cfg.max_width,
             allow_input: cfg.allow_input,
             require_approval: cfg.require_approval,
+            custom_password_input: cfg.custom_password.clone().unwrap_or_default(),
+            show_custom_password: false,
+            send_audio: cfg.send_audio,
+            sync_clipboard: cfg.sync_clipboard,
+            autostart_enabled,
             monitors: Vec::new(),
             monitors_status: MonitorStatus::Loading,
             monitors_rx: None,
@@ -234,6 +246,9 @@ impl App {
         self.max_width = cfg.max_width;
         self.allow_input = cfg.allow_input;
         self.require_approval = cfg.require_approval;
+        self.custom_password_input = cfg.custom_password.clone().unwrap_or_default();
+        self.send_audio = cfg.send_audio;
+        self.sync_clipboard = cfg.sync_clipboard;
     }
 
     fn save_settings(&mut self) {
@@ -246,6 +261,9 @@ impl App {
             max_width: self.max_width,
             allow_input: self.allow_input,
             require_approval: self.require_approval,
+            custom_password: self.custom_password_input.clone(),
+            send_audio: self.send_audio,
+            sync_clipboard: self.sync_clipboard,
         };
         match host_ops::apply_settings(&self.host, &payload) {
             Ok(reconnected) => {
@@ -293,10 +311,11 @@ impl App {
             return;
         }
         if self.password.is_empty() {
-            self.form_error = Some("请输入对方客户端上显示的临时密码。".to_string());
+            self.form_error = Some("请输入对方客户端上显示的连接密码。".to_string());
             return;
         }
-        let server = self.host.config_snapshot().server;
+        let host_cfg = self.host.config_snapshot();
+        let server = host_cfg.server;
         if let Err(error) = protocol::normalize_server(&server) {
             self.form_error = Some(format!("中继服务器地址无效：{error}，请到「设置与日志」中修改。"));
             return;
@@ -322,6 +341,7 @@ impl App {
             server,
             id,
             self.password.clone(),
+            host_cfg.sync_clipboard,
         );
         self.conn = Some(handle);
     }

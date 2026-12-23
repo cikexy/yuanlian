@@ -59,6 +59,10 @@ pub fn configure_style(ctx: &Context) {
 
     widgets.open = widgets.hovered;
 
+    // The whole UI is designed dark. Pin the theme so eframe's "follow system
+    // theme" does not replace these widget colours on machines set to light
+    // mode (which made inputs white and the monitor dropdown text invisible).
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = Vec2::new(10.0, 8.0);
@@ -352,9 +356,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let (status, frame_gen, rtt) = {
+        let (status, frame_gen, rtt, audio_active) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.status.clone(), guard.frame_gen, guard.rtt_ms)
+            (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active)
         };
         let connected = status.is_connected();
 
@@ -416,7 +420,7 @@ impl eframe::App for App {
                     HomeTab::Settings => self.ui_settings_tab(ctx, &host_rt, &host_cfg),
                 }
             }
-            _ => self.ui_session(ctx, &status, rtt, &host_rt, &host_cfg),
+            _ => self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg),
         }
         self.ui_toast_overlay(ctx);
 

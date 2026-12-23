@@ -2,8 +2,15 @@ import crypto from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { isValidHostId } from './registry.js';
 
-const MAX_BUFFERED_FRAMES = 2 * 1024 * 1024;
-const MAX_CONTROL_TEXT = 16 * 1024;
+// 4K JPEG frames can be a few MB each; keep enough socket headroom for them
+// while still dropping video under sustained backpressure (never buffering unbounded).
+const MAX_BUFFERED_FRAMES = 8 * 1024 * 1024;
+// Generous ceiling for host -> viewer JSON (clipboard, pong, status). Input
+// text is still capped separately at 4096 characters.
+const MAX_CONTROL_TEXT = 256 * 1024;
+const MAX_INPUT_TEXT = 4096;
+// 32768 Unicode characters can be up to 65536 UTF-16 code units in JS.
+const MAX_CLIPBOARD_CHARS = 64 * 1024;
 const MAX_AUTH_ATTEMPTS = 5;
 const MAX_PASSWORD_LENGTH = 128;
 const INPUT_KINDS = new Set(['mouse_move', 'mouse_button', 'wheel', 'key', 'text']);
@@ -294,8 +301,12 @@ export class Hub {
   #fromHostBinary(host, data) {
     const ctrl = host.controller;
     if (!ctrl || ctrl.ws.readyState !== WebSocket.OPEN) return;
-    // Drop frames instead of building an unbounded low-latency-hostile queue.
-    if (ctrl.ws.bufferedAmount > MAX_BUFFERED_FRAMES) return;
+    // YLF1 = JPEG video frame, YLA1 = PCM system-audio packet. Only video is
+    // dropped under backpressure; audio packets are tiny and keep flowing so
+    // sound never cuts out just because the video link is congested.
+    const isAudio = data.length >= 4
+      && data[0] === 0x59 && data[1] === 0x4c && data[2] === 0x41 && data[3] === 0x31;
+    if (!isAudio && ctrl.ws.bufferedAmount > MAX_BUFFERED_FRAMES) return;
     try {
       ctrl.ws.send(data, { binary: true });
     } catch {
@@ -469,8 +480,12 @@ export class Hub {
 
     if (msg.type === 'input') {
       if (!INPUT_KINDS.has(msg.kind)) return;
-      if (msg.kind === 'text' && (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > 4096)) return;
+      if (msg.kind === 'text' && (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_INPUT_TEXT)) return;
       sendJson(host.ws, msg);
+    } else if (msg.type === 'clipboard') {
+      // Plain-text clipboard sync from viewer to host.
+      if (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_CLIPBOARD_CHARS) return;
+      sendJson(host.ws, { type: 'clipboard', text: msg.text });
     } else if (msg.type === 'ping') {
       sendJson(host.ws, { type: 'ping', t: msg.t });
     }

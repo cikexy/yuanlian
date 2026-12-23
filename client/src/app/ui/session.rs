@@ -15,6 +15,7 @@ impl App {
         ctx: &Context,
         status: &Status,
         rtt: Option<u32>,
+        audio_active: bool,
         host_rt: &Runtime,
         _host_cfg: &Config,
     ) {
@@ -105,6 +106,9 @@ impl App {
                             topbar_metric(ui, "分辨率", &resolution);
                             topbar_metric(ui, "FPS", &fps_text);
                             topbar_metric(ui, "RTT", &rtt_text);
+                            if audio_active {
+                                topbar_metric(ui, "声音", "播放中");
+                            }
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);

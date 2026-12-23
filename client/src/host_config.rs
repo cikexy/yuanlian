@@ -13,12 +13,20 @@ pub struct Config {
     pub secret: Option<String>,
     pub name: String,
     pub quality: u8,
+    /// Frame rate cap; hardware/CPU still limits the real capture rate.
     pub max_fps: u8,
     pub max_width: u32,
     /// Index in xcap's monitor list; None means the primary display.
     pub monitor: Option<usize>,
     pub allow_input: bool,
     pub require_approval: bool,
+    /// Fixed connection password. When None a random password is generated and
+    /// rotated automatically after every session.
+    pub custom_password: Option<String>,
+    /// Share the host's system audio with the controller.
+    pub send_audio: bool,
+    /// Synchronize plain-text clipboard contents both ways during a session.
+    pub sync_clipboard: bool,
 }
 
 impl Default for Config {
@@ -29,11 +37,14 @@ impl Default for Config {
             secret: None,
             name: default_device_name(),
             quality: 62,
-            max_fps: 15,
-            max_width: 1600,
+            max_fps: 60,
+            max_width: 1920,
             monitor: None,
             allow_input: true,
             require_approval: false,
+            custom_password: None,
+            send_audio: true,
+            sync_clipboard: true,
         }
     }
 }
@@ -45,9 +56,37 @@ impl Config {
         let name = self.name.trim();
         self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };
         self.quality = self.quality.clamp(30, 95);
-        self.max_fps = self.max_fps.clamp(5, 30);
+        self.max_fps = self.max_fps.clamp(5, 120);
         self.max_width = self.max_width.clamp(640, 3840);
+        self.custom_password = self
+            .custom_password
+            .as_deref()
+            .and_then(|raw| normalize_custom_password(raw).ok());
     }
+}
+
+pub const MIN_CUSTOM_PASSWORD_CHARS: usize = 4;
+pub const MAX_CUSTOM_PASSWORD_CHARS: usize = 64;
+
+/// Validates a user-supplied fixed password. Passwords are compared exactly
+/// (the server never sees them); surrounding whitespace is trimmed so pasted
+/// values with stray spaces still work.
+pub fn normalize_custom_password(input: &str) -> std::result::Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("自定义密码不能为空".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("自定义密码不能包含控制字符".to_string());
+    }
+    let count = trimmed.chars().count();
+    if count < MIN_CUSTOM_PASSWORD_CHARS {
+        return Err(format!("自定义密码至少需要 {MIN_CUSTOM_PASSWORD_CHARS} 个字符"));
+    }
+    if count > MAX_CUSTOM_PASSWORD_CHARS {
+        return Err(format!("自定义密码不能超过 {MAX_CUSTOM_PASSWORD_CHARS} 个字符"));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn config_dir() -> PathBuf {
@@ -172,7 +211,7 @@ mod tests {
     #[test]
     fn normalizes_server_urls() {
         assert_eq!(normalize_server("https://remote.example.com/").unwrap(), "wss://remote.example.com");
-        assert_eq!(normalize_server("http://127.0.0.1:8080").unwrap(), "ws://127.0.0.1:18080");
+        assert_eq!(normalize_server("http://127.0.0.1:18080").unwrap(), "ws://127.0.0.1:18080");
         assert_eq!(normalize_server(" wss://a.example.com/base/ ").unwrap(), "wss://a.example.com/base");
         assert!(normalize_server("remote.example.com").is_err());
         assert!(normalize_server("wss://").is_err());
@@ -187,6 +226,7 @@ mod tests {
             quality: 250,
             max_fps: 1,
             max_width: 100,
+            custom_password: Some("  12  ".into()),
             ..Config::default()
         };
         config.sanitize();
@@ -195,5 +235,26 @@ mod tests {
         assert_eq!(config.max_fps, 5);
         assert_eq!(config.max_width, 640);
         assert!(!config.name.is_empty());
+        // Too short after trimming: falls back to rotating random passwords.
+        assert_eq!(config.custom_password, None);
+    }
+
+    #[test]
+    fn allows_high_frame_rates_and_validates_custom_passwords() {
+        let mut config = Config { max_fps: 200, max_width: 7680, custom_password: Some("  my pass  ".into()), ..Config::default() };
+        config.sanitize();
+        assert_eq!(config.max_fps, 120);
+        assert_eq!(config.max_width, 3840);
+        assert_eq!(config.custom_password.as_deref(), Some("my pass"));
+
+        assert_eq!(normalize_custom_password("  abcd  ").unwrap(), "abcd");
+        assert_eq!(normalize_custom_password("中文密码123").unwrap(), "中文密码123");
+        assert!(normalize_custom_password("   ").is_err());
+        assert!(normalize_custom_password("abc").is_err());
+        assert!(normalize_custom_password("a\nb").is_err());
+        assert!(normalize_custom_password(&"x".repeat(65)).is_err());
+        assert!(normalize_custom_password(&"x".repeat(64)).is_ok());
+        assert!(Config::default().send_audio);
+        assert!(Config::default().sync_clipboard);
     }
 }

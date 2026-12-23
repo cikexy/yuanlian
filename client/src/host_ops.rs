@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use crate::host_config as config;
-use crate::host_state::{HostCommand, HostState};
-
+use crate::host_state::{HostCommand, HostState, generate_password};
 
 #[derive(Debug)]
 pub enum OpError {
@@ -35,6 +34,10 @@ pub struct HostSettings {
     pub max_width: u32,
     pub allow_input: bool,
     pub require_approval: bool,
+    /// Empty string = use a random temporary password that rotates.
+    pub custom_password: String,
+    pub send_audio: bool,
+    pub sync_clipboard: bool,
 }
 
 /// Validates, persists and applies settings. Returns `true` when the relay connection must reconnect.
@@ -56,16 +59,32 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     if !(30..=95).contains(&payload.quality) {
         return Err(OpError::BadRequest("画质需在 30 到 95 之间".to_string()));
     }
-    if !(5..=30).contains(&payload.max_fps) {
-        return Err(OpError::BadRequest("帧率需在 5 到 30 之间".to_string()));
+    if !(5..=120).contains(&payload.max_fps) {
+        return Err(OpError::BadRequest("帧率需在 5 到 120 之间".to_string()));
     }
     if !(640..=3840).contains(&payload.max_width) {
         return Err(OpError::BadRequest("最大宽度需在 640 到 3840 之间".to_string()));
     }
+    let custom_password = if payload.custom_password.trim().is_empty() {
+        None
+    } else {
+        Some(
+            config::normalize_custom_password(&payload.custom_password)
+                .map_err(OpError::BadRequest)?,
+        )
+    };
 
     let previous = app.config_snapshot();
     let server_changed = previous.server != server;
     let name_changed = previous.name != name;
+    // Decide the active password before mutating anything so a failure can roll back cleanly.
+    let password_update: Option<String> = match (&custom_password, &previous.custom_password) {
+        (Some(new), Some(old)) if new == old => None,
+        (Some(new), _) => Some(new.clone()),
+        (None, Some(_)) => Some(generate_password()),
+        (None, None) => None,
+    };
+
     {
         let mut cfg = app.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.server = server;
@@ -76,10 +95,25 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         cfg.max_width = payload.max_width;
         cfg.allow_input = payload.allow_input;
         cfg.require_approval = payload.require_approval;
+        cfg.custom_password = custom_password.clone();
+        cfg.send_audio = payload.send_audio;
+        cfg.sync_clipboard = payload.sync_clipboard;
     }
     if let Err(error) = app.save_config() {
         *app.config.lock().unwrap_or_else(|e| e.into_inner()) = previous;
         return Err(OpError::Internal(format!("保存设置失败：{error}")));
+    }
+
+    if let Some(password) = password_update {
+        {
+            let mut rt = app.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.password = password;
+        }
+        if custom_password.is_some() {
+            app.log("info", "已启用自定义连接密码（会话结束后保持不变）");
+        } else {
+            app.log("info", "已恢复随机临时密码（会话结束后自动更换）");
+        }
     }
 
     let reconnect = server_changed || name_changed;
@@ -93,6 +127,11 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
 }
 
 pub fn regenerate_password(app: &Arc<HostState>) -> String {
+    if app.config_snapshot().custom_password.is_some() {
+        app.log("info", "当前使用自定义密码，如需更换请在「设置与日志」中修改");
+        let rt = app.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        return rt.password.clone();
+    }
     app.rotate_password("手动更换")
 }
 
@@ -128,3 +167,111 @@ pub fn reconnect(app: &Arc<HostState>) {
     app.notify_reconnect();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_state::Runtime;
+    use std::sync::Mutex;
+    use tokio::sync::{mpsc, watch};
+
+    fn test_host(initial: config::Config) -> Arc<HostState> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yuanlian-ops-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let password = initial
+            .custom_password
+            .clone()
+            .unwrap_or_else(generate_password);
+        let (host_tx, _host_rx) = mpsc::channel(4);
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let (reconnect_tx, _reconnect_rx) = watch::channel(0u64);
+        Arc::new(HostState {
+            config_path: dir.join("config.json"),
+            config: Mutex::new(initial),
+            runtime: Mutex::new(Runtime::new(password)),
+            host_tx,
+            input_tx,
+            reconnect_tx,
+            save_lock: Mutex::new(()),
+        })
+    }
+
+    fn payload(cfg: &config::Config) -> HostSettings {
+        HostSettings {
+            server: cfg.server.clone(),
+            name: cfg.name.clone(),
+            monitor: cfg.monitor,
+            quality: u32::from(cfg.quality),
+            max_fps: u32::from(cfg.max_fps),
+            max_width: cfg.max_width,
+            allow_input: cfg.allow_input,
+            require_approval: cfg.require_approval,
+            custom_password: cfg.custom_password.clone().unwrap_or_default(),
+            send_audio: cfg.send_audio,
+            sync_clipboard: cfg.sync_clipboard,
+        }
+    }
+
+    #[test]
+    fn apply_settings_accepts_4k_120_and_audio_clipboard_flags() {
+        let host = test_host(config::Config::default());
+        let mut p = payload(&host.config_snapshot());
+        p.max_fps = 120;
+        p.max_width = 3840;
+        p.quality = 90;
+        p.send_audio = false;
+        p.sync_clipboard = false;
+        assert_eq!(apply_settings(&host, &p).unwrap(), false);
+        let cfg = host.config_snapshot();
+        assert_eq!(cfg.max_fps, 120);
+        assert_eq!(cfg.max_width, 3840);
+        assert_eq!(cfg.quality, 90);
+        assert!(!cfg.send_audio);
+        assert!(!cfg.sync_clipboard);
+
+        p.max_fps = 121;
+        assert!(apply_settings(&host, &p).is_err());
+        p.max_fps = 120;
+        p.max_width = 4096;
+        assert!(apply_settings(&host, &p).is_err());
+        let _ = std::fs::remove_dir_all(host.config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn custom_password_persists_and_stops_rotation_until_cleared() {
+        let host = test_host(config::Config::default());
+        let original = host.runtime.lock().unwrap().password.clone();
+
+        let mut p = payload(&host.config_snapshot());
+        p.custom_password = "  my-secret-密码  ".to_string();
+        apply_settings(&host, &p).unwrap();
+        assert_eq!(host.config_snapshot().custom_password.as_deref(), Some("my-secret-密码"));
+        assert_eq!(host.runtime.lock().unwrap().password, "my-secret-密码");
+
+        // Session end / password rotation leaves the custom password untouched.
+        assert_eq!(host.rotate_password("会话结束"), "my-secret-密码");
+        assert_eq!(regenerate_password(&host), "my-secret-密码");
+        assert_eq!(host.runtime.lock().unwrap().password, "my-secret-密码");
+
+        // Too-short custom passwords are rejected without changing state.
+        let mut bad = p.clone();
+        bad.custom_password = "abc".to_string();
+        assert!(apply_settings(&host, &bad).is_err());
+        assert_eq!(host.config_snapshot().custom_password.as_deref(), Some("my-secret-密码"));
+
+        // Clearing the field switches back to a freshly generated temporary password.
+        p.custom_password = String::new();
+        apply_settings(&host, &p).unwrap();
+        assert_eq!(host.config_snapshot().custom_password, None);
+        let fresh = host.runtime.lock().unwrap().password.clone();
+        assert_ne!(fresh, "my-secret-密码");
+        assert_ne!(fresh, original);
+        // And rotation works again.
+        assert_ne!(host.rotate_password("会话结束"), fresh);
+        let _ = std::fs::remove_dir_all(host.config_path.parent().unwrap());
+    }
+}

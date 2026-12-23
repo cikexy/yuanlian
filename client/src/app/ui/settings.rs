@@ -3,7 +3,7 @@ use super::*;
 
 use eframe::egui::{
     Align, CentralPanel, ComboBox, Frame, Grid, Label, Layout, Margin, RichText,
-    ScrollArea, Slider, Stroke, TextEdit, Ui,
+    ScrollArea, Slider, Stroke, TextEdit, TopBottomPanel, Ui,
 };
 
 use crate::host_capture::MonitorInfo;
@@ -30,6 +30,23 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
+                // Sticky action bar: "保存并应用" and friends stay visible while
+                // the long settings form scrolls above.
+                TopBottomPanel::bottom("settings_actions")
+                    .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(0, 10)))
+                    .show_inside(ui, |ui| {
+                        centered(ui, |ui| {
+                            Frame::NONE
+                                .fill(CARD)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(14)
+                                .inner_margin(Margin::symmetric(16, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    self.ui_settings_actions(ui, cfg);
+                                });
+                        });
+                    });
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -69,7 +86,7 @@ impl App {
             });
     }
 
-    fn ui_settings_card(&mut self, ui: &mut Ui, cfg: &Config) {
+    fn ui_settings_card(&mut self, ui: &mut Ui, _cfg: &Config) {
         Frame::NONE
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -114,6 +131,35 @@ impl App {
                         .wrap(),
                     );
                 }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("连接密码（可选）").size(12.5).color(MUTED));
+                ui.horizontal(|ui| {
+                    let field_width = (ui.available_width() - 64.0).max(180.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.custom_password_input)
+                            .password(!self.show_custom_password)
+                            .hint_text("留空 = 随机临时密码，会话结束自动更换")
+                            .desired_width(field_width)
+                            .char_limit(64)
+                            .margin(Margin::symmetric(10, 8)),
+                    );
+                    let toggle = if self.show_custom_password { "隐藏" } else { "显示" };
+                    if ui
+                        .add(Button::new(RichText::new(toggle).size(12.0).color(ACCENT)).frame(false))
+                        .clicked()
+                    {
+                        self.show_custom_password = !self.show_custom_password;
+                    }
+                });
+                ui.add(
+                    Label::new(
+                        RichText::new("填写 4–64 个字符即可使用固定自定义密码：会话结束（含未接通的连接）和连续 5 次密码错误都不会自动更换。清空后恢复随机临时密码。")
+                            .size(11.5)
+                            .color(DIM),
+                    )
+                    .wrap(),
+                );
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -165,6 +211,33 @@ impl App {
                 }
 
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("画质预设").size(12.0).color(MUTED));
+                    if ui
+                        .add(Button::new(RichText::new("1080p · 60 fps").size(11.5).color(TEXT)).frame(false))
+                        .clicked()
+                    {
+                        self.max_width = 1920;
+                        self.max_fps = 60;
+                        self.quality = 70;
+                    }
+                    if ui
+                        .add(Button::new(RichText::new("4K · 120 fps").size(11.5).color(ACCENT)).frame(false))
+                        .clicked()
+                    {
+                        self.max_width = 3840;
+                        self.max_fps = 120;
+                        self.quality = 82;
+                    }
+                    if ui
+                        .add(Button::new(RichText::new("省流").size(11.5).color(TEXT)).frame(false))
+                        .clicked()
+                    {
+                        self.max_width = 1280;
+                        self.max_fps = 24;
+                        self.quality = 55;
+                    }
+                });
                 ui.spacing_mut().slider_width = (ui.available_width() * 0.52).max(160.0);
                 Grid::new("agent_settings_grid")
                     .num_columns(2)
@@ -175,7 +248,7 @@ impl App {
                         ui.end_row();
 
                         ui.label(RichText::new("帧率上限").size(12.5).color(MUTED));
-                        ui.add(Slider::new(&mut self.max_fps, 5..=30).suffix(" fps"));
+                        ui.add(Slider::new(&mut self.max_fps, 5..=120).suffix(" fps"));
                         ui.end_row();
 
                         ui.label(RichText::new("画面最大宽度").size(12.5).color(MUTED));
@@ -186,6 +259,14 @@ impl App {
                         );
                         ui.end_row();
                     });
+                ui.add(
+                    Label::new(
+                        RichText::new("帧率上限最高 120 fps、最大宽度 3840 px（4K）；实际帧率还取决于本机 CPU/编码速度、网络带宽和显示器刷新率。")
+                            .size(11.5)
+                            .color(DIM),
+                    )
+                    .wrap(),
+                );
 
                 ui.add_space(10.0);
                 ui.checkbox(
@@ -194,7 +275,7 @@ impl App {
                 );
                 ui.add(
                     Label::new(
-                        RichText::new("开启后，对方通过临时密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。")
+                        RichText::new("开启后，对方通过密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。")
                             .size(11.5)
                             .color(DIM),
                     )
@@ -214,39 +295,119 @@ impl App {
                     .wrap(),
                 );
 
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            Button::new(RichText::new("保存并应用").size(14.0).strong().color(ON_ACCENT))
-                                .fill(ACCENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(10)
-                                .min_size(Vec2::new(124.0, 40.0)),
-                        )
-                        .clicked()
-                    {
-                        self.save_settings();
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .add(Button::new(RichText::new("还原当前配置").size(12.5).color(MUTED)).frame(false))
-                        .clicked()
-                    {
-                        self.load_settings_form(cfg);
-                        self.toast("已还原为当前生效的配置", false);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(Button::new(RichText::new("重新连接中继").size(12.0).color(ACCENT)).frame(false))
-                            .clicked()
-                        {
-                            crate::host_ops::reconnect(&self.host);
-                            self.toast("已触发本机重新连接中继服务器", false);
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.send_audio,
+                    RichText::new("共享本机系统声音给控制端").size(13.5).color(TEXT),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new("把本机正在播放的声音实时转发给对方（非麦克风）。声音走独立的高优先级通道，不受画面卡顿影响；设备不支持系统回环采集时会记录日志并继续共享画面。")
+                            .size(11.5)
+                            .color(DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.sync_clipboard,
+                    RichText::new("双向同步文本剪贴板").size(13.5).color(TEXT),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new("会话期间任意一方复制文本（Ctrl/Cmd+C），另一方可直接粘贴（Ctrl/Cmd+V）；仅同步纯文本，不同步图片或文件，最多 32768 个字符。")
+                            .size(11.5)
+                            .color(DIM),
+                    )
+                    .wrap(),
+                );
+
+                if crate::autostart::supported() {
+                    ui.add_space(8.0);
+                    let auto_resp = ui.checkbox(
+                        &mut self.autostart_enabled,
+                        RichText::new("开机自动启动（注册为 macOS 登录服务）").size(13.5).color(TEXT),
+                    );
+                    if auto_resp.changed() {
+                        let want = self.autostart_enabled;
+                        match crate::autostart::set_enabled(want) {
+                            Ok(()) => {
+                                self.autostart_enabled = crate::autostart::is_enabled();
+                                if want {
+                                    self.toast("已注册开机自动启动，下次登录由 launchd 自动启动远联", false);
+                                } else {
+                                    self.toast("已取消开机自动启动并移除登录服务", false);
+                                }
+                            }
+                            Err(error) => {
+                                self.autostart_enabled = crate::autostart::is_enabled();
+                                self.toast(format!("设置开机自动启动失败：{error}"), true);
+                            }
                         }
-                    });
-                });
+                    }
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{}。通过 LaunchAgent（~/Library/LaunchAgents/io.yuanlian.desktop.plist）注册，登录后由 launchd 在后台启动，无需手动打开；关闭即注销并删除服务。移动 .app 后再次打开远联会自动更新服务路径。",
+                                crate::autostart::status_text()
+                            ))
+                            .size(11.5)
+                            .color(DIM),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("开机自动启动（LaunchAgent）目前仅支持 macOS；Windows / Linux 请将客户端加入系统启动项。")
+                                .size(11.5)
+                                .color(DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+
             });
+    }
+
+    fn ui_settings_actions(&mut self, ui: &mut Ui, cfg: &Config) {
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    Button::new(RichText::new("保存并应用").size(14.0).strong().color(ON_ACCENT))
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(10)
+                        .min_size(Vec2::new(124.0, 38.0)),
+                )
+                .clicked()
+            {
+                self.save_settings();
+            }
+            ui.add_space(4.0);
+            if ui
+                .add(Button::new(RichText::new("还原当前配置").size(12.5).color(MUTED)).frame(false))
+                .clicked()
+            {
+                self.load_settings_form(cfg);
+                self.toast("已还原为当前生效的配置", false);
+            }
+            ui.label(
+                RichText::new("修改后记得保存；自定义密码留空即使用随机临时密码")
+                    .size(11.0)
+                    .color(DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(Button::new(RichText::new("重新连接中继").size(12.0).color(ACCENT)).frame(false))
+                    .clicked()
+                {
+                    crate::host_ops::reconnect(&self.host);
+                    self.toast("已触发本机重新连接中继服务器", false);
+                }
+            });
+        });
     }
 }
 
@@ -300,9 +461,12 @@ fn ui_logs_card(ui: &mut Ui, rt: &Runtime, cfg: &Config, config_path: &std::path
             ui.add(
                 Label::new(
                     RichText::new(format!(
-                        "当前生效：{} · 名称「{}」· 人工确认{} · 远程输入{}",
+                        "当前生效：{} · 名称「{}」· 密码{} · 声音{} · 剪贴板{} · 人工确认{} · 远程输入{}",
                         cfg.server,
                         cfg.name,
+                        if cfg.custom_password.is_some() { "自定义（固定）" } else { "随机临时（会话后更换）" },
+                        if cfg.send_audio { "共享" } else { "关闭" },
+                        if cfg.sync_clipboard { "同步" } else { "关闭" },
                         if cfg.require_approval { "开启" } else { "关闭" },
                         if cfg.allow_input { "允许" } else { "禁止" }
                     ))

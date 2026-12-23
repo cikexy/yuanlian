@@ -140,7 +140,7 @@ impl App {
 fn ui_steps_card(ui: &mut Ui) {
     let steps = [
         ("1", "两台电脑都安装并打开同一个远联客户端", "无需注册或登录，启动后自动获得本机设备 ID。"),
-        ("2", "被协助方分享设备 ID 和临时密码", "在左侧「本机设备」复制后发给协助方；会话结束后密码自动更换。"),
+        ("2", "被协助方分享设备 ID 和连接密码", "在左侧「本机设备」复制后发给协助方；随机临时密码在会话结束后自动更换，自定义密码保持不变。"),
         ("3", "协助方在右侧输入并发起连接", "验证通过后立即进入远程桌面；可按需开启人工确认。"),
     ];
     Frame::NONE
@@ -199,7 +199,7 @@ impl App {
                         ui.add(
                             Label::new(
                                 RichText::new(format!(
-                                    "对方已通过临时密码验证，正在等待你确认。请求将在 {remaining} 秒后自动失效。"
+                                    "对方已通过密码验证，正在等待你确认。请求将在 {remaining} 秒后自动失效。"
                                 ))
                                 .size(12.0)
                                 .color(MUTED),
@@ -232,6 +232,8 @@ impl App {
     fn ui_controlled_card(&mut self, ui: &mut Ui, connected: &ConnectedInfo, cfg: &Config) {
         let elapsed = now_ms().saturating_sub(connected.connected_at_ms) / 1000;
         let input_mode = if cfg.allow_input { "允许远程键鼠" } else { "仅观看模式" };
+        let audio_mode = if cfg.send_audio { "共享系统声音" } else { "不共享声音" };
+        let clipboard_mode = if cfg.sync_clipboard { "同步剪贴板" } else { "不同步剪贴板" };
         let rt = self.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut disconnect = false;
         ribbon(
@@ -246,7 +248,7 @@ impl App {
                         ui.add(
                             Label::new(
                                 RichText::new(format!(
-                                    "已连接 {} · {input_mode} · 已发送 {} 帧 / {}",
+                                    "已连接 {} · {input_mode} · {audio_mode} · {clipboard_mode} · 已发送 {} 帧 / {}",
                                     fmt_duration(elapsed),
                                     rt.frames_sent,
                                     fmt_bytes(rt.bytes_sent)
@@ -301,11 +303,15 @@ impl App {
                         ui.label(RichText::new("让别人控制这台电脑").size(11.5).color(DIM));
                     });
                 });
+                let custom_password = cfg.custom_password.is_some();
+                let password_label = if custom_password { "自定义密码" } else { "临时密码" };
                 ui.add(
                     Label::new(
-                        RichText::new("把下面的设备 ID 和临时密码告诉协助方，对方在其客户端输入后即可连接并控制这台电脑。")
-                            .size(12.0)
-                            .color(MUTED),
+                        RichText::new(format!(
+                            "把下面的设备 ID 和{password_label}告诉协助方，对方在其客户端输入后即可连接并控制这台电脑。"
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
                     )
                     .wrap(),
                 );
@@ -321,10 +327,10 @@ impl App {
                             ctx.copy_text(id_text.clone());
                             self.toast("设备 ID 已复制到剪贴板", false);
                         }
-                        let invite = format!("远联设备 ID：{id_text}\n临时密码：{}", rt.password);
+                        let invite = format!("远联设备 ID：{id_text}\n{password_label}：{}", rt.password);
                         if copy_button(ui, "复制设备信息").clicked() {
                             ctx.copy_text(invite);
-                            self.toast("设备 ID 和临时密码已复制", false);
+                            self.toast(format!("设备 ID 和{password_label}已复制"), false);
                         }
                     });
                 } else {
@@ -355,7 +361,7 @@ impl App {
                 ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("临时密码").size(12.5).color(MUTED));
+                    ui.label(RichText::new(password_label).size(12.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if self.show_local_password { "隐藏" } else { "显示" };
                         if ui
@@ -376,23 +382,26 @@ impl App {
                 ui.horizontal(|ui| {
                     if copy_button(ui, "复制密码").clicked() {
                         ctx.copy_text(rt.password.clone());
-                        self.toast("临时密码已复制到剪贴板", false);
+                        self.toast(format!("{password_label}已复制到剪贴板"), false);
                     }
-                    if copy_button(ui, "更换密码").clicked() {
+                    if custom_password {
+                        if copy_button(ui, "修改密码").clicked() {
+                            self.tab = HomeTab::Settings;
+                            self.toast("可在「设置与日志」中修改自定义密码，或清空后恢复随机临时密码", false);
+                        }
+                    } else if copy_button(ui, "更换密码").clicked() {
                         let password = host_ops::regenerate_password(&self.host);
                         self.toast(format!("临时密码已更换为 {password}"), false);
                     }
                 });
 
                 ui.add_space(10.0);
-                ui.add(
-                    Label::new(
-                        RichText::new("每次会话结束或手动更换后，临时密码都会自动更新。对方输入错误的密码连续 5 次时，本次连接会被中断并更换密码。")
-                            .size(11.5)
-                            .color(DIM),
-                    )
-                    .wrap(),
-                );
+                let hint = if custom_password {
+                    "当前使用自定义密码，会话结束或连续 5 次密码错误都不会自动更换。可在「设置与日志」中修改；清空自定义密码即恢复随机临时密码。"
+                } else {
+                    "每次会话结束或手动更换后，临时密码都会自动更新。对方输入错误的密码连续 5 次时，本次连接会被中断并更换密码。"
+                };
+                ui.add(Label::new(RichText::new(hint).size(11.5).color(DIM)).wrap());
             });
     }
 }
@@ -415,7 +424,7 @@ impl App {
                 });
                 ui.add(
                     Label::new(
-                        RichText::new("输入对方客户端「本机设备」中显示的 9 位设备 ID 和临时密码，点击开始连接。")
+                        RichText::new("输入对方客户端「本机设备」中显示的 9 位设备 ID 和连接密码（随机临时密码或自定义密码），点击开始连接。")
                             .size(12.0)
                             .color(MUTED),
                     )
@@ -443,7 +452,7 @@ impl App {
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("临时密码").size(12.5).color(MUTED));
+                    ui.label(RichText::new("连接密码").size(12.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let toggle = if self.show_password { "隐藏" } else { "显示" };
                         if ui
@@ -457,7 +466,7 @@ impl App {
                 let pw_resp = ui.add(
                     TextEdit::singleline(&mut self.password)
                         .password(!self.show_password)
-                        .hint_text("输入对方客户端上显示的临时密码")
+                        .hint_text("输入对方客户端上显示的连接密码")
                         .desired_width(f32::INFINITY)
                         .char_limit(128)
                         .margin(Margin::symmetric(12, 10)),

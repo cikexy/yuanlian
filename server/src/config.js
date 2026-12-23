@@ -35,7 +35,7 @@ export function loadConfig(overrides = {}) {
       ?? intEnv('CONTROL_CONNECTIONS_PER_MINUTE', 60, { min: 1 }),
     agentConnectionsPerMinute: overrides.agentConnectionsPerMinute
       ?? intEnv('AGENT_CONNECTIONS_PER_MINUTE', 120, { min: 1 }),
-    maxPayloadBytes: overrides.maxPayloadBytes ?? intEnv('MAX_PAYLOAD_BYTES', 8 * 1024 * 1024, { min: 1024 }),
+    maxPayloadBytes: overrides.maxPayloadBytes ?? intEnv('MAX_PAYLOAD_BYTES', 32 * 1024 * 1024, { min: 1024 }),
     pendingTimeoutMs: overrides.pendingTimeoutMs ?? 90_000,
     heartbeatMs: overrides.heartbeatMs ?? 25_000,
     logRequests: overrides.logRequests ?? process.env.LOG_REQUESTS !== '0',

@@ -25,6 +25,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_QUEUE: usize = 8;
+const AUDIO_QUEUE: usize = 64;
 const CTRL_QUEUE: usize = 128;
 const REPLACED_BACKOFF_SECS: u64 = 60;
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -41,6 +42,10 @@ struct ConnEnd {
 struct ActiveSession {
     request_id: String,
     capture_task: Option<JoinHandle<()>>,
+    /// Dropping the handle stops the system-audio capture thread.
+    audio: Option<crate::audio::CaptureHandle>,
+    /// Dropping the sender ends the clipboard sync worker for this session.
+    clipboard_tx: Option<std::sync::mpsc::Sender<String>>,
 }
 
 struct PendingAuth {
@@ -55,6 +60,7 @@ struct Connection {
     input_tx: mpsc::UnboundedSender<InputCmd>,
     ctrl_tx: mpsc::Sender<Message>,
     frame_tx: mpsc::Sender<Message>,
+    audio_tx: mpsc::Sender<Message>,
     session: Option<ActiveSession>,
     pending: Option<PendingAuth>,
 }
@@ -260,17 +266,25 @@ async fn run_connection(
     let (mut sink, mut stream) = ws.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(FRAME_QUEUE);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(AUDIO_QUEUE);
     let (dead_tx, mut dead_rx) = watch::channel::<Option<String>>(None);
 
     let writer = tokio::spawn(async move {
         let mut ctrl_open = true;
+        let mut audio_open = true;
         let mut frame_open = true;
         let error: Option<String> = loop {
+            // Priority: control JSON > audio > video frames. Video is dropped
+            // eagerly when the socket is slow so sound stays continuous.
             let msg = tokio::select! {
                 biased;
                 msg = ctrl_rx.recv(), if ctrl_open => match msg {
                     Some(msg) => msg,
                     None => { ctrl_open = false; continue; }
+                },
+                msg = audio_rx.recv(), if audio_open => match msg {
+                    Some(msg) => msg,
+                    None => { audio_open = false; continue; }
                 },
                 msg = frame_rx.recv(), if frame_open => match msg {
                     Some(msg) => msg,
@@ -291,6 +305,7 @@ async fn run_connection(
         input_tx: state.input_tx.clone(),
         ctrl_tx,
         frame_tx,
+        audio_tx,
         session: None,
         pending: None,
     };
@@ -398,7 +413,7 @@ impl Connection {
                     approved_sent: false,
                     approval_deadline: None,
                 });
-                self.state.log("info", "收到新的连接请求，等待对方验证临时密码");
+                self.state.log("info", "收到新的连接请求，等待对方验证连接密码");
             }
             "auth" => {
                 let Some(request_id) = str_field(&value, "requestId") else { return; };
@@ -451,6 +466,22 @@ impl Connection {
                     let _ = self.input_tx.send(InputCmd::Event(event));
                 }
             }
+            "clipboard" => {
+                let Some(text) = str_field(&value, "text")
+                    .and_then(crate::clipboard::sanitize_clipboard_text)
+                    .map(str::to_string)
+                else {
+                    return;
+                };
+                if !self.state.config_snapshot().sync_clipboard {
+                    return;
+                }
+                if let Some(session) = self.session.as_ref() {
+                    if let Some(tx) = &session.clipboard_tx {
+                        let _ = tx.send(text);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -499,9 +530,9 @@ impl Connection {
                     "type": "auth_result",
                     "requestId": request_id,
                     "ok": false,
-                    "reason": "临时密码不正确，请核对被控端显示的密码",
+                    "reason": "连接密码不正确，请核对被控端显示的密码",
                 }));
-                self.state.log("warn", format!("对方提交的临时密码不正确（该请求第 {attempts} 次）"));
+                self.state.log("warn", format!("对方提交的连接密码不正确（该请求第 {attempts} 次）"));
                 if attempts >= MAX_PASSWORD_FAILURES {
                     self.pending = None;
                     self.clear_pending_runtime();
@@ -516,11 +547,11 @@ impl Connection {
                         since_ms: now_ms(),
                     });
                 }
-                self.state.log("info", "临时密码验证通过，等待本机确认是否允许连接");
+                self.state.log("info", "连接密码验证通过，等待本机确认是否允许连接");
             }
             Decision::Grant => {
                 self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true }));
-                self.state.log("info", "临时密码验证通过，已允许对方连接");
+                self.state.log("info", "连接密码验证通过，已允许对方连接");
             }
         }
     }
@@ -601,19 +632,41 @@ impl Connection {
         }
         self.state.log("info", "对方已连接，开始传输屏幕画面");
 
+        let cfg = self.state.config_snapshot();
         let capture_state = self.state.clone();
         let frame_tx = self.frame_tx.clone();
         let capture_task = tokio::spawn(async move {
             crate::host_capture::run_capture(capture_state, frame_tx).await;
         });
+
+        // System audio (loopback) is sent on its own queue so backpressure on
+        // video never stalls sound. Failures are logged and never block video.
+        let audio = if cfg.send_audio {
+            Some(crate::audio::spawn_capture(self.state.clone(), self.audio_tx.clone()))
+        } else {
+            None
+        };
+
+        // Plain-text clipboard sync: local changes are sent as JSON through
+        // the same writer queue; remote text is applied to the local clipboard.
+        let clipboard_tx = if cfg.sync_clipboard {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let _ = crate::clipboard::spawn_host_worker(self.state.clone(), self.ctrl_tx.clone(), rx);
+            Some(tx)
+        } else {
+            None
+        };
+
         self.session = Some(ActiveSession {
             request_id: request_id.to_string(),
             capture_task: Some(capture_task),
+            audio,
+            clipboard_tx,
         });
 
         // Tell the input worker where the selected monitor lives so normalized
         // coordinates can be translated to absolute screen coordinates.
-        let selected = self.state.config_snapshot().monitor;
+        let selected = cfg.monitor;
         let input_tx = self.input_tx.clone();
         tokio::spawn(async move {
             let rect = tokio::task::spawn_blocking(move || crate::host_capture::resolve_geometry(selected)).await;
@@ -630,6 +683,10 @@ impl Connection {
         if let Some(task) = session.capture_task.take() {
             task.abort();
         }
+        if let Some(audio) = session.audio.take() {
+            audio.stop();
+        }
+        session.clipboard_tx = None;
         let _ = session.request_id;
         let _ = self.input_tx.send(InputCmd::ReleaseAll);
         {
