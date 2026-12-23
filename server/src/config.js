@@ -21,7 +21,7 @@ function listEnv(name) {
 }
 
 export function loadConfig(overrides = {}) {
-  const port = overrides.port ?? intEnv('PORT', 8080, { min: 1, max: 65535 });
+  const port = overrides.port ?? intEnv('PORT', 18080, { min: 1, max: 65535 });
   const dataDir = overrides.dataDir ?? process.env.DATA_DIR ?? path.join(__dirname, '..', 'data');
   return {
     port,

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Base WebSocket URL of the relay, e.g. ws://127.0.0.1:8080 or wss://remote.example.com
+    /// Base WebSocket URL of the relay, e.g. ws://127.0.0.1:18080 or wss://remote.example.com
     pub server: String,
     pub id: Option<String>,
     pub secret: Option<String>,
@@ -24,7 +24,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            server: "ws://127.0.0.1:8080".to_string(),
+            server: "ws://127.0.0.1:18080".to_string(),
             id: None,
             secret: None,
             name: default_device_name(),
@@ -41,7 +41,7 @@ impl Default for Config {
 impl Config {
     /// Clamp settings coming from an old or hand-edited config file.
     pub fn sanitize(&mut self) {
-        self.server = normalize_server(&self.server).unwrap_or_else(|_| "ws://127.0.0.1:8080".to_string());
+        self.server = normalize_server(&self.server).unwrap_or_else(|_| "ws://127.0.0.1:18080".to_string());
         let name = self.name.trim();
         self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };
         self.quality = self.quality.clamp(30, 95);
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn normalizes_server_urls() {
         assert_eq!(normalize_server("https://remote.example.com/").unwrap(), "wss://remote.example.com");
-        assert_eq!(normalize_server("http://127.0.0.1:8080").unwrap(), "ws://127.0.0.1:8080");
+        assert_eq!(normalize_server("http://127.0.0.1:8080").unwrap(), "ws://127.0.0.1:18080");
         assert_eq!(normalize_server(" wss://a.example.com/base/ ").unwrap(), "wss://a.example.com/base");
         assert!(normalize_server("remote.example.com").is_err());
         assert!(normalize_server("wss://").is_err());

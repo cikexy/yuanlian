@@ -54,7 +54,7 @@ fn help() -> String {
   yuanlian [选项]\n\
 \n\
 选项:\n\
-  --server <地址>    设置并保存中继服务器地址，例如 ws://127.0.0.1:8080 或 wss://remote.example.com\n\
+  --server <地址>    设置并保存中继服务器地址，例如 ws://127.0.0.1:18080 或 wss://remote.example.com\n\
                      （也支持 http:// / https://，会自动转换为 ws:// / wss://）\n\
   --name <名称>      设置并保存本机在对方客户端显示的名称（最多 48 个字符）\n\
   --id <设备ID>      预填要连接的对方设备 ID（可带空格）\n\
@@ -70,7 +70,7 @@ fn help() -> String {
 \n\
 示例:\n\
   yuanlian --server wss://remote.example.com\n\
-  yuanlian --server ws://127.0.0.1:8080 --id 312973047 --password abcd2345\n",
+  yuanlian --server ws://127.0.0.1:18080 --id 312973047 --password abcd2345\n",
         version().trim_end()
     )
 }

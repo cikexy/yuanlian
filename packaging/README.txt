@@ -7,11 +7,11 @@
 一、准备服务端
   在你自己的服务器上使用 Docker 部署 server：
     docker compose up -d --build
-  默认监听 8080；公网使用请在 Caddy/Nginx 后启用 HTTPS/WSS。
-  然后确认 http://你的服务器:8080/api/health 返回 ok:true。
+  默认宿主机映射 18080 到容器 8080（本机 nginx 占用了 8080）；访问 http://127.0.0.1:18080/ 。公网使用请在 Caddy/Nginx 后启用 HTTPS/WSS。
+  然后确认 http://你的服务器:18080/api/health 返回 ok:true。
 
 二、两台电脑都运行客户端
-  本机首次启动会自动连接中继并注册 9 位设备 ID；默认服务器是 ws://127.0.0.1:8080。
+  本机首次启动会自动连接中继并注册 9 位设备 ID；默认服务器是 ws://127.0.0.1:18080。
   把中继地址改成你的服务器可以用命令行：
     yuanlian --server wss://remote.example.com
   或在客户端「设置与日志」里修改并保存。

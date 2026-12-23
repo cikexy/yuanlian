@@ -104,7 +104,7 @@ yuanlian/
 需要：Node.js ≥ 20、Rust 工具链（stable，edition 2024）、图形桌面会话。
 
 ```bash
-# 1) 启动中继服务端（默认 http://127.0.0.1:8080）
+# 1) 启动中继服务端（默认 http://127.0.0.1:18080）
 cd server
 npm install
 npm start
@@ -118,7 +118,7 @@ cargo build --release
 在**两台**电脑上运行同一个客户端，都指向你的中继服务器：
 
 ```bash
-./yuanlian --server ws://127.0.0.1:8080     # 本机测试；跨电脑时换为服务器局域网 IP 或域名
+./yuanlian --server ws://127.0.0.1:18080     # 本机测试；跨电脑时换为服务器局域网 IP 或域名
 ```
 
 1. 两台电脑的客户端都会在左侧「本机设备」显示自己的 9 位设备 ID 和临时密码；
@@ -129,14 +129,14 @@ cargo build --release
 同一台电脑上体验两个角色时，可用不同的 `HOME`（macOS/Linux）隔离两份配置：
 
 ```bash
-HOME=/tmp/yl-a ./target/release/yuanlian --server ws://127.0.0.1:8080 --name "电脑 A"
-HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:8080 --name "电脑 B"
+HOME=/tmp/yl-a ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "电脑 A"
+HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "电脑 B"
 ```
 
 也可以脚本化直接发起连接（预填对方设备 ID 和密码，启动后自动连接）：
 
 ```bash
-./yuanlian --server ws://127.0.0.1:8080 --id 312973047 --password abcd2345
+./yuanlian --server ws://127.0.0.1:18080 --id 312973047 --password abcd2345
 ```
 
 > 注意：`--id` 是**要连接的对方设备**的 ID，不是本机 ID；本机 ID 由服务端自动分配并保存在配置文件中。
@@ -150,7 +150,7 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:8080 --name "�
 ```text
 用法：yuanlian [选项]
 
-  --server <地址>    设置并保存中继服务器地址，如 ws://127.0.0.1:8080 或 wss://remote.example.com
+  --server <地址>    设置并保存中继服务器地址，如 ws://127.0.0.1:18080 或 wss://remote.example.com
                      （也支持 http:// / https://，会自动转换为 ws:// / wss://）
   --name <名称>      设置并保存本机在对方客户端显示的名称（最多 48 个字符）
   --id <设备ID>      预填要连接的对方设备 ID（可带空格）
@@ -165,7 +165,7 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:8080 --name "�
   YUANLIAN_CJK_FONT  指定中文字体文件路径（默认自动探测系统字体）
 ```
 
-`--server`、`--name`、`--id`、`--password` 支持 `--flag=value` 写法；命令行设置的服务器/名称会写回配置文件。首次启动默认服务器为 `ws://127.0.0.1:8080`，可在「设置与日志」里修改。
+`--server`、`--name`、`--id`、`--password` 支持 `--flag=value` 写法；命令行设置的服务器/名称会写回配置文件。首次启动默认服务器为 `ws://127.0.0.1:18080`，可在「设置与日志」里修改。
 
 ### 界面说明
 
@@ -208,7 +208,7 @@ Unix 下文件权限为 `0600`，原子写入。字段：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `server` | `ws://127.0.0.1:8080` | 中继地址，支持 `ws://`、`wss://`、`http://`、`https://` |
+| `server` | `ws://127.0.0.1:18080` | 中继地址，支持 `ws://`、`wss://`、`http://`、`https://` |
 | `id` / `secret` | 自动生成 | 服务端分配的本机 9 位设备 ID 与长期凭据，请勿泄露 |
 | `name` | 主机名 | 对方连接时看到的本机名称 |
 | `quality` | `62` | JPEG 质量，30–95 |
@@ -239,12 +239,12 @@ Unix 下文件权限为 `0600`，原子写入。字段：
 cd yuanlian
 docker compose up -d --build
 docker compose logs -f
-curl http://127.0.0.1:8080/api/health
+curl http://127.0.0.1:18080/api/health
 ```
 
 - 镜像基于 `node:22-alpine`，以非 root 用户 `node` 运行，内置 `HEALTHCHECK`（`/api/health`）。
 - 数据持久化在命名卷 `yuanlian-data`（容器内 `/data`，仅含 `agents.json`）。**请备份该卷**，否则重建后会丢失已有设备 ID 的注册记录。
-- 默认映射 `8080:8080`。直接暴露公网时请配合 HTTPS 反向代理。
+- 默认映射宿主机 `18080` 到容器 `8080`（避免与本机 Homebrew nginx 默认占用的 8080 冲突）；访问 `http://127.0.0.1:18080/` 或 `http://<本机局域网IP>:18080/`。直接暴露公网时请配合 HTTPS 反向代理。
 
 ### 方式二：直接运行 Node
 
@@ -252,7 +252,7 @@ curl http://127.0.0.1:8080/api/health
 cd server
 npm ci --omit=dev
 cp ../.env.example .env   # 可选
-PORT=8080 DATA_DIR=./data npm start
+PORT=18080 DATA_DIR=./data npm start
 ```
 
 ### 方式三：HTTPS/WSS 反向代理（Caddy 自动证书）
@@ -272,7 +272,7 @@ docker compose -f docker-compose.caddy.yml up -d --build
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | `8080` | HTTP/WebSocket 监听端口 |
+| `PORT` | `18080`（Docker 内为 `8080`） | HTTP/WebSocket 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址；仅本机反代可改为 `127.0.0.1` |
 | `DATA_DIR` | `server/data`（Docker 为 `/data`） | `agents.json` 所在目录 |
 | `TRUST_PROXY` | `0` | 置 `1` 时按 `X-Forwarded-For` 取客户端 IP |
