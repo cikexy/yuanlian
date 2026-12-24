@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange};
-use egui::{Context, Id, Pos2, Rect, TextureHandle, TextureOptions, Vec2, ViewportCommand};
+use egui::{Context, Id, Rect, TextureHandle, TextureOptions, Vec2, ViewportCommand};
 
 use crate::control::{self, Command, ConnHandle, FrameImage, State, Status};
 use crate::host_capture::MonitorInfo;
@@ -20,20 +20,25 @@ mod ui;
 // Palette
 // ---------------------------------------------------------------------------
 
-pub const BG: egui::Color32 = egui::Color32::from_rgb(247, 249, 252);
+/// Window, sidebar and outer gutter background (soft blue-grey like UU Remote).
+pub const BG: egui::Color32 = egui::Color32::from_rgb(238, 242, 248);
+/// Main content panel: a near-white rounded sheet floating on `BG`.
+pub const MAIN_BG: egui::Color32 = egui::Color32::from_rgb(250, 251, 254);
 pub const STAGE_BG: egui::Color32 = egui::Color32::from_rgb(13, 17, 25);
-pub const TOPBAR_BG: egui::Color32 = egui::Color32::from_rgb(239, 244, 250);
+/// Light blue-grey used for chips, avatars and subtle fills.
+pub const TOPBAR_BG: egui::Color32 = egui::Color32::from_rgb(234, 240, 249);
 pub const CARD: egui::Color32 = egui::Color32::WHITE;
 pub const INPUT_BG: egui::Color32 = egui::Color32::WHITE;
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(214, 222, 233);
-pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(229, 234, 241);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(25, 34, 51);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(74, 87, 109);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(100, 114, 137);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(46, 108, 246);
-pub const DANGER: egui::Color32 = egui::Color32::from_rgb(191, 46, 55);
-pub const WARN: egui::Color32 = egui::Color32::from_rgb(170, 97, 0);
-pub const OK: egui::Color32 = egui::Color32::from_rgb(6, 137, 92);
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(226, 231, 240);
+pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(236, 240, 246);
+pub const TEXT: egui::Color32 = egui::Color32::from_rgb(29, 33, 41);
+pub const MUTED: egui::Color32 = egui::Color32::from_rgb(78, 89, 105);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(134, 144, 156);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(51, 112, 255);
+pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(232, 240, 255);
+pub const DANGER: egui::Color32 = egui::Color32::from_rgb(208, 58, 68);
+pub const WARN: egui::Color32 = egui::Color32::from_rgb(196, 112, 8);
+pub const OK: egui::Color32 = egui::Color32::from_rgb(18, 158, 92);
 pub const ON_ACCENT: egui::Color32 = egui::Color32::WHITE;
 pub const RED_LIGHT: egui::Color32 = DANGER;
 
@@ -57,7 +62,6 @@ pub struct Options {
 pub enum HomeTab {
     Remote,
     Devices,
-    History,
     Settings,
 }
 
@@ -114,10 +118,6 @@ pub struct App {
     device_add_alias: String,
     device_form_error: Option<String>,
     device_search: String,
-
-    // History page: two-step "clear all" confirmation expires after a few seconds.
-    history_clear_armed: bool,
-    history_clear_armed_at: Option<Instant>,
 
     // About window opened from the top-bar menu
     show_about: bool,
@@ -176,7 +176,6 @@ impl App {
         let initial_tab = match std::env::var("YUANLIAN_SCREENSHOT_TAB").as_deref() {
             Ok("settings") => HomeTab::Settings,
             Ok("devices") => HomeTab::Devices,
-            Ok("history") => HomeTab::History,
             _ => HomeTab::Remote,
         };
         let mut app = Self {
@@ -210,8 +209,6 @@ impl App {
             device_add_alias: String::new(),
             device_form_error: None,
             device_search: String::new(),
-            history_clear_armed: false,
-            history_clear_armed_at: None,
             show_about: false,
             favorites_only: false,
             view_only: false,
@@ -234,7 +231,16 @@ impl App {
         };
         app.refresh_monitors();
 
-        // Scripted convenience: `--id` + `--password` connects right away.
+        // `--id` without `--password`: reuse the password remembered from an
+        // earlier successful connection to that device.
+        if app.password.is_empty() {
+            if let Some(id) = protocol::valid_device_id(&app.device_id) {
+                if let Some(saved) = app.host.history.password_for(&id) {
+                    app.password = saved;
+                }
+            }
+        }
+        // Scripted convenience: `--id` with a password (given or remembered) connects right away.
         if protocol::valid_device_id(&app.device_id).is_some() && !app.password.is_empty() {
             app.begin_connect(ctx);
         }
@@ -349,6 +355,11 @@ impl App {
             self.form_error = Some("请输入 9 位数字设备 ID（首位不能为 0）。".to_string());
             return;
         };
+        if self.password.is_empty() {
+            if let Some(saved) = self.host.history.password_for(&id) {
+                self.password = saved;
+            }
+        }
         if self.host.config_snapshot().id.as_deref() == Some(id.as_str()) {
             self.form_error = Some("这是本机的设备 ID，请输入另一台电脑上显示的设备 ID。".to_string());
             return;
@@ -400,7 +411,8 @@ impl App {
     }
 
     /// Leaves the remote session: releases remote inputs, closes the socket and returns home.
-    fn leave_session(&mut self, ctx: &Context, notify_disconnect: bool, clear_password: bool) {
+    /// The device ID and password stay filled in so reconnecting needs one click.
+    fn leave_session(&mut self, ctx: &Context, notify_disconnect: bool, _clear_password: bool) {
         let mut out = Vec::new();
         self.input.release_all(&mut out);
         self.send_msgs(&out);
@@ -422,9 +434,6 @@ impl App {
         self.show_control_center = false;
         self.audio_error_shown = None;
         self.tab = HomeTab::Remote;
-        if clear_password {
-            self.password.clear();
-        }
         if self.fullscreen {
             self.fullscreen = false;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -433,14 +442,23 @@ impl App {
         ctx.memory_mut(|m| m.surrender_focus(send_text_id()));
     }
 
-    /// Fills the remote device ID on the home tab and focuses the password box.
-    pub(super) fn prefill_device(&mut self, ctx: &Context, id: &str, note: &str) {
+    /// Fills the remote device ID on the home tab and, when this computer has
+    /// connected to it before, the remembered password as well.
+    pub(super) fn prefill_device(&mut self, ctx: &Context, id: &str) {
         self.device_id = protocol::format_device_id(id);
-        self.password.clear();
+        let saved = protocol::valid_device_id(&self.device_id)
+            .and_then(|device_id| self.host.history.password_for(&device_id));
+        let remembered = saved.is_some();
+        self.password = saved.unwrap_or_default();
         self.form_error = None;
         self.tab = HomeTab::Remote;
-        ctx.memory_mut(|m| m.request_focus(password_id()));
-        self.toast(note, false);
+        if remembered {
+            ctx.memory_mut(|m| m.surrender_focus(password_id()));
+            self.toast("已填入设备 ID 和记住的验证码", false);
+        } else {
+            ctx.memory_mut(|m| m.request_focus(password_id()));
+            self.toast("已填入设备 ID，请输入连接验证码", false);
+        }
     }
 
     pub(super) fn open_config_dir(&mut self) {

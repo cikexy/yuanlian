@@ -31,7 +31,7 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 /// One packet = 20 ms = 960 stereo frames = 1920 interleaved i16 samples.
 pub const AUDIO_CHUNK_I16: usize = 1920;
-/// Cap the playback queue at 0.5 s of 48 kHz stereo audio.
+/// Cap the playback queue at one second of 48 kHz stereo audio.
 const MAX_QUEUED_F32: usize = 96_000;
 
 pub fn build_audio_frame(seq: u32, pcm: &[i16]) -> Vec<u8> {
@@ -144,10 +144,9 @@ where
 fn build_capture_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    state: Arc<HostState>,
     tx: mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
-) -> Result<cpal::Stream>
+) -> Result<(cpal::Stream, Arc<AtomicBool>)>
 where
     T: SizedSample + Sample,
     f32: FromSample<T>,
@@ -160,15 +159,14 @@ where
     let mut scratch: Vec<f32> = Vec::new();
     let mut pending: Vec<i16> = Vec::with_capacity(AUDIO_CHUNK_I16 * 2);
     let mut seq: u32 = 0;
-    let mut reported_error = false;
-    let err_state = state.clone();
-    let err_stop = stop.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let err_failed = failed.clone();
 
     let stream = device
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || err_failed.load(Ordering::Relaxed) {
                     return;
                 }
                 scratch.clear();
@@ -198,17 +196,18 @@ where
                     }
                 }
             },
-            move |_error| {
-                if !reported_error {
-                    reported_error = true;
-                    err_state.log("warn", "系统声音采集流出错，声音共享可能已中断");
-                    err_stop.store(true, Ordering::Relaxed);
+            {
+                let err_failed = failed.clone();
+                move |_error| {
+                    // Mark this stream as dead; the capture thread notices and
+                    // retries with a fresh stream (e.g. after a device change).
+                    err_failed.store(true, Ordering::Relaxed);
                 }
             },
             None,
         )
         .map_err(|error| anyhow!("无法打开系统声音回环采集：{error}"))?;
-    Ok(stream)
+    Ok((stream, failed))
 }
 
 fn run_capture_thread(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Arc<AtomicBool>) -> Result<()> {
@@ -221,25 +220,31 @@ fn run_capture_thread(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Ar
         .map_err(|error| anyhow!("无法读取默认输出设备配置：{error}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.config();
-    let stream = match format {
-        SampleFormat::F32 => build_capture_stream::<f32>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::I16 => build_capture_stream::<i16>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::U16 => build_capture_stream::<u16>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::I32 => build_capture_stream::<i32>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::U32 => build_capture_stream::<u32>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::I8 => build_capture_stream::<i8>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::U8 => build_capture_stream::<u8>(&device, config, state.clone(), tx.clone(), stop.clone())?,
-        SampleFormat::F64 => build_capture_stream::<f64>(&device, config, state.clone(), tx.clone(), stop.clone())?,
+    let (stream, failed) = match format {
+        SampleFormat::F32 => build_capture_stream::<f32>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::I16 => build_capture_stream::<i16>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::U16 => build_capture_stream::<u16>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::I32 => build_capture_stream::<i32>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::U32 => build_capture_stream::<u32>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::I8 => build_capture_stream::<i8>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::U8 => build_capture_stream::<u8>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::F64 => build_capture_stream::<f64>(&device, config, tx.clone(), stop.clone())?,
         other => bail!("暂不支持该音频采样格式：{other:?}"),
     };
     stream
         .play()
         .map_err(|error| anyhow!("无法启动系统声音采集：{error}"))?;
+    // Clears any previous "unavailable" notice on the controller (and marks
+    // audio as available once the loopback stream is actually running).
+    notify_audio_status(&tx, true, None);
     state.log("info", "已开始向控制端共享本机系统声音");
-    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() && !failed.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(60));
     }
     drop(stream);
+    if failed.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        bail!("系统声音采集流出错中断，正在重试");
+    }
     Ok(())
 }
 
@@ -264,11 +269,29 @@ fn loopback_supported_by_os() -> bool {
     true
 }
 
+/// Tells the controller whether this host can share system audio. The tiny
+/// JSON text rides the priority audio queue ahead of PCM packets, so the
+/// controller can explain "no sound" instead of silently staying silent.
+fn notify_audio_status(tx: &mpsc::Sender<Message>, available: bool, reason: Option<&str>) {
+    let payload = match reason {
+        Some(reason) => serde_json::json!({
+            "type": "audio_status",
+            "available": available,
+            "reason": reason,
+        }),
+        None => serde_json::json!({"type": "audio_status", "available": available}),
+    };
+    let _ = tx.try_send(Message::Text(payload.to_string().into()));
+}
+
 /// Starts system-audio loopback capture on a dedicated thread. Failures are
-/// reported to the host log and never interrupt screen sharing.
+/// reported to the host log and to the controller, and never interrupt screen
+/// sharing; transient failures (default device changes etc.) are retried.
 pub fn spawn_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) -> CaptureHandle {
     let stop = Arc::new(AtomicBool::new(false));
     if !loopback_supported_by_os() {
+        let reason = "被控端系统版本过低，无法采集系统声音（需要 macOS 14.2 或更新版本）";
+        notify_audio_status(&tx, false, Some(reason));
         state.log(
             "warn",
             "本机 macOS 版本不支持系统声音回环采集（需要 macOS 14.2 或更新版本），本次会话仅共享画面",
@@ -280,8 +303,29 @@ pub fn spawn_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) -> Captur
     let spawned = std::thread::Builder::new()
         .name("yuanlian-audio-capture".to_string())
         .spawn(move || {
-            if let Err(error) = run_capture_thread(state_thread.clone(), tx, stop_thread) {
-                state_thread.log("warn", format!("无法共享系统声音：{error}"));
+            // Keep retrying while the session lasts: the default output device
+            // may be missing when the session starts, or the stream may be
+            // invalidated by a device change / audio service restart. The
+            // warning is logged once (and then at most every ~30 seconds) so a
+            // permanently unavailable device does not flood the log.
+            let mut failures = 0u32;
+            while !stop_thread.load(Ordering::Relaxed) && !tx.is_closed() {
+                match run_capture_thread(state_thread.clone(), tx.clone(), stop_thread.clone()) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        notify_audio_status(&tx, false, Some(&error.to_string()));
+                        if failures == 0 || failures % 15 == 0 {
+                            state_thread.log("warn", format!("无法共享系统声音：{error}"));
+                        }
+                        failures = failures.saturating_add(1);
+                    }
+                }
+                for _ in 0..20 {
+                    if stop_thread.load(Ordering::Relaxed) || tx.is_closed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         });
     if let Err(error) = spawned {
@@ -357,7 +401,6 @@ impl PlaybackState {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn fill_output<T>(state: &mut PlaybackState, out: &mut [T], channels: usize)
 where
     T: SizedSample + FromSample<f32>,
@@ -379,7 +422,6 @@ where
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn build_playback_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -409,7 +451,6 @@ where
         .map_err(|error| format!("无法打开声音播放输出：{error}"))
 }
 
-#[cfg(not(target_os = "windows"))]
 fn run_playback_thread(
     queue: Arc<Mutex<VecDeque<f32>>>,
     stop: Arc<AtomicBool>,
@@ -458,7 +499,29 @@ impl AudioPlayer {
         #[cfg(target_os = "windows")]
         let spawned = std::thread::Builder::new()
             .name("yuanlian-audio-playback".to_string())
-            .spawn(move || winmm::run(queue_thread, stop_thread, ready_tx));
+            .spawn(move || {
+                // Preferred path: WinMM waveOut with 48 kHz stereo 16-bit PCM.
+                let winmm_error = match winmm::run(queue_thread.clone(), stop_thread.clone(), ready_tx.clone()) {
+                    Ok(()) => return,
+                    Err(error) => error,
+                };
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                eprintln!("[audio] WinMM 播放不可用（{winmm_error}），尝试 WASAPI 播放");
+                match run_playback_thread(queue_thread, stop_thread.clone()) {
+                    Ok(stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        while !stop_thread.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        drop(stream);
+                    }
+                    Err(wasapi_error) => {
+                        let _ = ready_tx.send(Err(format!("{winmm_error}；{wasapi_error}")));
+                    }
+                }
+            });
         #[cfg(not(target_os = "windows"))]
         let spawned = std::thread::Builder::new()
             .name("yuanlian-audio-playback".to_string())
@@ -613,15 +676,18 @@ mod winmm {
         queue: Arc<Mutex<VecDeque<f32>>>,
         stop: Arc<AtomicBool>,
         ready_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
-    ) {
+    ) -> std::result::Result<(), String> {
         let mut ready_sent = false;
         let result = run_inner(queue, stop, &mut ready_sent, &ready_tx);
         if let Err(error) = result {
             if !ready_sent {
-                let _ = ready_tx.send(Err(error.clone()));
+                // The caller may fall back to WASAPI; do not report failure yet.
+                return Err(error);
             }
-            eprintln!("[audio] Windows 声音播放中断：{error}");
+            eprintln!("[audio] WinMM 声音播放中断：{error}");
+            return Err(error);
         }
+        Ok(())
     }
 
     fn run_inner(

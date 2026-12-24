@@ -2,13 +2,13 @@ use super::*;
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Label,
-    Layout, Margin, Order, RichText, Sense, Stroke, StrokeKind, TextStyle, TopBottomPanel, Ui,
+    Layout, Margin, Order, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
+    TextStyle, TopBottomPanel, Ui,
 };
 
 mod dashboard;
 mod navigation;
 mod devices;
-mod history;
 mod session;
 mod settings;
 
@@ -23,34 +23,47 @@ pub fn configure_style(ctx: &Context) {
     visuals.window_fill = CARD;
     visuals.panel_fill = BG;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.window_corner_radius = CornerRadius::same(12);
     visuals.extreme_bg_color = INPUT_BG;
     visuals.faint_bg_color = BG;
-    visuals.selection.bg_fill = Color32::from_rgb(206, 224, 255);
+    visuals.selection.bg_fill = Color32::from_rgb(207, 224, 255);
     visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SOFT);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.inactive.weak_bg_fill = CARD;
     visuals.widgets.inactive.bg_fill = TOPBAR_BG;
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(228, 237, 255);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 240, 255);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(232, 240, 255);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.widgets.open = visuals.widgets.hovered;
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(11.0, 6.0);
-        style.spacing.interact_size.y = 32.0;
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.interact_size.y = 34.0;
         style.spacing.text_edit_width = 200.0;
         style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(24.0)),
-            (TextStyle::Body, FontId::proportional(14.5)),
-            (TextStyle::Button, FontId::proportional(14.5)),
+            (TextStyle::Heading, FontId::new(24.0, crate::fonts::semibold_family())),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
             (TextStyle::Small, FontId::proportional(12.0)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
         ]
         .into();
     });
+}
+
+/// Title/heading text rendered in the semibold CJK face (PingFang SC Semibold
+/// on macOS, Microsoft YaHei Bold on Windows). egui's `RichText::strong()` only
+/// changes colour, so card and page titles use this helper to get a real bold
+/// weight like UU Remote.
+pub(super) fn title(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).size(size).family(crate::fonts::semibold_family()).color(TEXT)
 }
 
 pub fn host_status(rt: &Runtime) -> (&'static str, Color32) {
@@ -77,6 +90,138 @@ pub(super) fn brand_mark(ui: &mut Ui, size: f32) {
         FontId::proportional(size * 0.5),
         ON_ACCENT,
     );
+}
+
+/// Vector icons painted by hand so the navigation never depends on glyphs that
+/// the system CJK font may lack (egui would otherwise draw tofu boxes).
+#[derive(Clone, Copy)]
+pub(super) enum Icon {
+    Devices,
+    Assist,
+    Start,
+    Star,
+    Settings,
+    ChevronUp,
+    ChevronDown,
+    Menu,
+    Monitor,
+}
+
+pub(super) fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32, bg: Option<Color32>) {
+    paint_icon_at(ui.painter(), icon, center, size, color, bg);
+}
+
+/// Paints `icon` centred on `center`; `size` is the width/height of a 20-unit
+/// design grid. `bg` fills the overlapping parts of layered icons.
+pub(super) fn paint_icon_at(
+    painter: &Painter,
+    icon: Icon,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    bg: Option<Color32>,
+) {
+    let s = size / 20.0;
+    let pt = |x: f32, y: f32| Pos2::new(center.x + x * s, center.y + y * s);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+    let stroke = Stroke::new((1.7 * s).max(1.2), color);
+    let radius = |r: f32| CornerRadius::same((r * s).round().max(1.0) as u8);
+    match icon {
+        Icon::Devices => {
+            // Two overlapping displays, like the UU "我的设备" icon.
+            painter.rect_stroke(rect(-8.2, -7.2, 3.8, 2.0), radius(2.2), stroke, StrokeKind::Inside);
+            if let Some(bg) = bg {
+                painter.rect_filled(rect(-3.8, -2.8, 9.8, 7.4), radius(2.4), bg);
+            }
+            painter.rect_stroke(rect(-3.8, -2.8, 9.8, 7.4), radius(2.2), stroke, StrokeKind::Inside);
+        }
+        Icon::Assist => {
+            // Headset: support / assistance.
+            let arc: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 18.0) * std::f32::consts::PI;
+                    pt(a.cos() * 6.4, 0.8 + a.sin() * 6.4)
+                })
+                .collect();
+            painter.add(Shape::line(arc, stroke));
+            painter.rect_filled(rect(-8.8, 0.6, -5.2, 6.2), radius(1.8), color);
+            painter.rect_filled(rect(5.2, 0.6, 8.8, 6.2), radius(1.8), color);
+            let boom = vec![pt(7.0, 6.0), pt(7.0, 7.6), pt(3.2, 8.8), pt(0.6, 8.8)];
+            painter.add(Shape::line(boom, Stroke::new((1.5 * s).max(1.1), color)));
+            painter.circle_filled(pt(0.2, 8.8), 1.35 * s, color);
+        }
+        Icon::Start => {
+            // Play symbol in a rounded square ("开始协助").
+            let body = rect(-7.8, -7.8, 7.8, 7.8);
+            if let Some(bg) = bg {
+                painter.rect_filled(body, radius(4.2), color);
+                painter.add(Shape::convex_polygon(
+                    vec![pt(-2.2, -3.4), pt(3.8, 0.0), pt(-2.2, 3.4)],
+                    bg,
+                    Stroke::NONE,
+                ));
+            } else {
+                painter.rect_stroke(body, radius(4.2), stroke, StrokeKind::Inside);
+                painter.add(Shape::convex_polygon(
+                    vec![pt(-2.2, -3.4), pt(3.8, 0.0), pt(-2.2, 3.4)],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Icon::Star => {
+            let mut points = Vec::with_capacity(10);
+            for i in 0..10 {
+                let r = if i % 2 == 0 { 8.4 } else { 3.7 };
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                points.push(pt(a.cos() * r, a.sin() * r));
+            }
+            for i in 0..10 {
+                painter.add(Shape::convex_polygon(
+                    vec![center, points[i], points[(i + 1) % 10]],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Icon::Settings => {
+            // Gear: ring plus eight teeth.
+            painter.circle_stroke(center, 5.0 * s, Stroke::new((2.1 * s).max(1.4), color));
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment(
+                    [pt(cos * 5.5, sin * 5.5), pt(cos * 8.5, sin * 8.5)],
+                    Stroke::new((2.4 * s).max(1.5), color),
+                );
+            }
+        }
+        Icon::ChevronUp => {
+            painter.add(Shape::line(
+                vec![pt(-4.2, 1.8), pt(0.0, -2.2), pt(4.2, 1.8)],
+                Stroke::new((1.6 * s).max(1.1), color),
+            ));
+        }
+        Icon::ChevronDown => {
+            painter.add(Shape::line(
+                vec![pt(-4.2, -1.8), pt(0.0, 2.2), pt(4.2, -1.8)],
+                Stroke::new((1.6 * s).max(1.1), color),
+            ));
+        }
+        Icon::Menu => {
+            let menu_stroke = Stroke::new((1.7 * s).max(1.2), color);
+            for y in [-5.2, 0.0, 5.2] {
+                painter.line_segment([pt(-7.2, y), pt(7.2, y)], menu_stroke);
+            }
+        }
+        Icon::Monitor => {
+            let screen = rect(-8.6, -7.0, 8.6, 4.6);
+            painter.rect_stroke(screen, radius(2.4), stroke, StrokeKind::Inside);
+            let stand = Stroke::new((1.8 * s).max(1.2), color);
+            painter.line_segment([pt(0.0, 4.6), pt(0.0, 7.6)], stand);
+            painter.line_segment([pt(-4.8, 8.0), pt(4.8, 8.0)], stand);
+        }
+    }
 }
 
 pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
@@ -387,15 +532,30 @@ impl eframe::App for App {
             self.update_fps();
             if let ControlStatus::Connected { platform, .. } = &status {
                 self.handle_session_input(ctx, host_pending || self.view_only || self.show_control_center, platform);
-                let (clipboard_error, audio_error) = {
+                let (clipboard_error, audio_error, audio_remote_error) = {
                     let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    (std::mem::take(&mut guard.clipboard_error), guard.audio_error.clone())
+                    (
+                        std::mem::take(&mut guard.clipboard_error),
+                        guard.audio_error.clone(),
+                        guard.audio_remote_error.clone(),
+                    )
                 };
                 if clipboard_error { self.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
-                if let Some(error) = audio_error {
-                    if self.audio_error_shown.as_deref() != Some(error.as_str()) {
-                        self.toast(format!("无法播放远程声音：{error}"), true);
-                        self.audio_error_shown = Some(error);
+                let audio_issue = if let Some(error) = audio_error {
+                    Some(format!("无法播放远程声音：{error}"))
+                } else {
+                    audio_remote_error.map(|reason| {
+                        if reason.is_empty() {
+                            "对方未能共享系统声音，本次会话仅共享画面".to_string()
+                        } else {
+                            format!("对方未能共享系统声音：{reason}")
+                        }
+                    })
+                };
+                if let Some(issue) = audio_issue {
+                    if self.audio_error_shown.as_deref() != Some(issue.as_str()) {
+                        self.toast(issue.clone(), true);
+                        self.audio_error_shown = Some(issue);
                     }
                 }
             }
@@ -407,7 +567,6 @@ impl eframe::App for App {
                 match self.tab {
                     HomeTab::Remote => self.ui_dashboard(ctx, &host_rt, &host_cfg),
                     HomeTab::Devices => self.ui_devices_tab(ctx, &host_rt, &host_cfg),
-                    HomeTab::History => self.ui_history_tab(ctx, &host_rt, &host_cfg),
                     HomeTab::Settings => self.ui_settings_tab(ctx, &host_rt, &host_cfg),
                 }
             }
@@ -487,7 +646,7 @@ impl App {
                 ui.horizontal(|ui| {
                     brand_mark(ui, 38.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("远联 YuanLian").size(18.0).strong().color(TEXT));
+                        ui.label(title("远联 YuanLian", 18.0));
                         ui.label(
                             RichText::new(format!("版本 v{} · {}", env!("CARGO_PKG_VERSION"), crate::host_config::platform_name()))
                                 .size(11.5)
@@ -510,9 +669,8 @@ impl App {
                 ui.label(RichText::new(format!("本机设备：{}（{}）", cfg.id.as_deref().map(protocol::format_device_id).unwrap_or_else(|| "等待分配".to_string()), cfg.name)).size(12.0).color(TEXT));
                 ui.label(RichText::new(format!("中继服务器：{}", cfg.server)).size(12.0).color(MUTED));
                 ui.label(RichText::new(format!("配置目录：{}", self.host.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default())).size(11.5).color(DIM));
-                ui.label(RichText::new(format!("连接记录：{}", self.host.history.path().display())).size(11.5).color(DIM));
                 ui.add_space(8.0);
-                ui.label(RichText::new("功能：远程桌面控制 · 系统声音 · 双向文本剪贴板 · 自定义密码 · 4K/120 fps · 连接记录与设备列表 · 开机自启 · 人工确认 · 仅观看模式").size(11.5).color(MUTED));
+                ui.add(Label::new(RichText::new("功能：远程桌面控制 · 系统声音 · 双向文本与截图剪贴板 · 自定义密码 · 记住验证码 · 4K/120 fps · 设备列表 · 开机自启 · 人工确认 · 仅观看模式").size(11.5).color(MUTED)).wrap());
                 ui.add_space(10.0);
                 if primary_button(ui, "关闭", 36.0).clicked() {
                     self.show_about = false;

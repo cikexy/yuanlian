@@ -62,8 +62,8 @@ fn help() -> String {
   --server <地址>    设置并保存中继服务器地址，例如 ws://127.0.0.1:18080 或 wss://remote.example.com\n\
                      （也支持 http:// / https://，会自动转换为 ws:// / wss://）\n\
   --name <名称>      设置并保存本机在对方客户端显示的名称（最多 48 个字符）\n\
-  --id <设备ID>      预填要连接的对方设备 ID（可带空格）\n\
-  --password <密码>  预填对方的连接密码；与 --id 同时提供时启动后自动连接\n\
+  --id <设备ID>      预填要连接的对方设备 ID（可带空格）；若该设备已验证过，会自动带入本机记住的密码\n\
+  --password <密码>  预填对方的连接密码；--id 命中已记住的密码或与 --password 同时提供时启动后自动连接\n\
   --fullscreen       以全屏启动\n\
   --reset-id         清除本机设备 ID 与凭据，重新注册后分配新设备 ID\n\
   -h, --help         显示此帮助\n\
@@ -254,12 +254,17 @@ fn run(cli: Cli) -> Result<()> {
     let host_state = started.state.clone();
     let shutdown_tx = started.shutdown_tx.clone();
 
+    // The desktop window has a fixed size: it cannot be enlarged, reduced or
+    // maximized. Only an active remote session may switch to fullscreen.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("远联 YuanLian")
             .with_app_id("io.yuanlian.desktop")
-            .with_inner_size([1110.0, 762.0])
-            .with_min_inner_size([980.0, 640.0])
+            .with_inner_size([1080.0, 690.0])
+            .with_min_inner_size([1080.0, 690.0])
+            .with_max_inner_size([1080.0, 690.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
             .with_fullscreen(cli.fullscreen),
         ..Default::default()
     };

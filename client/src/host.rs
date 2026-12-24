@@ -783,14 +783,6 @@ impl Connection {
         };
         let detail = message.unwrap_or("会话已结束");
         let viewer = session.viewer.clone().unwrap_or_default();
-        self.state.history.record_incoming(
-            &viewer.id,
-            &viewer.name,
-            &viewer.platform,
-            session.started_at_ms,
-            ended_at_ms,
-            detail,
-        );
         self.state.log(
             "info",
             format!(

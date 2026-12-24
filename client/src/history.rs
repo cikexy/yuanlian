@@ -1,93 +1,20 @@
-//! Persistent connection history and the device list derived from it.
+//! Saved devices: the device list ("我的设备"/"收藏设备") and the password
+//! remembered for each device after a successful connection.
 //!
-//! Stored next to `config.json` as `history.json` (mode 0600). Only device IDs,
-//! display names, timestamps, durations and failure reasons are kept — never
-//! connection passwords or session contents.
+//! Stored next to `config.json` as `history.json` (mode 0600). The file name is
+//! kept for compatibility with older versions, which also stored connection
+//! records here; those records are dropped on the next save.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::host_state::now_ms;
 
-pub const MAX_HISTORY_RECORDS: usize = 200;
 pub const MAX_DEVICES: usize = 100;
-
-pub const DIRECTION_OUT: &str = "out";
-pub const DIRECTION_IN: &str = "in";
-
-pub const STATUS_ACTIVE: &str = "active";
-pub const STATUS_SUCCESS: &str = "success";
-pub const STATUS_FAILED: &str = "failed";
-pub const STATUS_CANCELLED: &str = "cancelled";
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
-pub struct HistoryRecord {
-    pub id: String,
-    /// `out` = this computer controlled another device, `in` = another device controlled this computer.
-    pub direction: String,
-    pub peer_id: String,
-    pub peer_name: String,
-    pub platform: String,
-    pub started_at_ms: u64,
-    pub connected_at_ms: Option<u64>,
-    pub ended_at_ms: u64,
-    pub duration_secs: u64,
-    /// `active`, `success`, `failed` or `cancelled`.
-    pub status: String,
-    pub detail: String,
-}
-
-impl Default for HistoryRecord {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            direction: DIRECTION_OUT.to_string(),
-            peer_id: String::new(),
-            peer_name: String::new(),
-            platform: String::new(),
-            started_at_ms: 0,
-            connected_at_ms: None,
-            ended_at_ms: 0,
-            duration_secs: 0,
-            status: STATUS_FAILED.to_string(),
-            detail: String::new(),
-        }
-    }
-}
-
-impl HistoryRecord {
-    pub fn is_outgoing(&self) -> bool {
-        self.direction == DIRECTION_OUT
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.status == STATUS_ACTIVE
-    }
-
-    pub fn peer_display_name(&self) -> &str {
-        let name = self.peer_name.trim();
-        if name.is_empty() {
-            "未知设备"
-        } else {
-            name
-        }
-    }
-
-    pub fn status_label(&self) -> &'static str {
-        match self.status.as_str() {
-            STATUS_ACTIVE => "连接中",
-            STATUS_SUCCESS => "成功",
-            STATUS_CANCELLED => "已取消",
-            _ => "失败",
-        }
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -101,6 +28,8 @@ pub struct SavedDevice {
     pub last_connected_at_ms: u64,
     pub connect_count: u32,
     pub favorite: bool,
+    /// Last password that successfully connected to this device. Empty when unknown.
+    pub password: String,
 }
 
 impl SavedDevice {
@@ -120,61 +49,42 @@ impl SavedDevice {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct HistoryData {
-    records: Vec<HistoryRecord>,
     devices: Vec<SavedDevice>,
+    // Unknown legacy fields (e.g. `records` written by older versions) are
+    // ignored by serde and disappear the next time the file is saved.
 }
 
 pub struct HistoryStore {
     path: PathBuf,
     inner: Mutex<HistoryData>,
     write_lock: Mutex<()>,
-    seq: AtomicU64,
 }
 
 impl HistoryStore {
-    /// Loads history from `path`. Missing or corrupt files start empty; a
+    /// Loads saved devices from `path`. Missing or corrupt files start empty; a
     /// corrupt file is kept as `history.json.bak` so it is not silently lost.
     pub fn load(path: PathBuf) -> Self {
-        let mut data = match fs::read_to_string(&path) {
+        let data = match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<HistoryData>(&text) {
                 Ok(mut data) => {
                     data.sanitize();
                     data
                 }
                 Err(error) => {
-                    eprintln!("[warn] 连接记录文件格式有误，将重新创建：{error}");
+                    eprintln!("[warn] 设备列表文件格式有误，将重新创建：{error}");
                     let _ = fs::rename(&path, path.with_extension("json.bak"));
                     HistoryData::default()
                 }
             },
             Err(_) => HistoryData::default(),
         };
-        // A record still marked active belongs to a previous run that exited
-        // unexpectedly (crash / force quit): surface it as interrupted.
-        let now = now_ms();
-        for record in &mut data.records {
-            if record.is_active() {
-                record.status = STATUS_FAILED.to_string();
-                record.ended_at_ms = now;
-                record.detail = "上次连接意外中断".to_string();
-            }
-        }
         let store = Self {
             path,
             inner: Mutex::new(data),
             write_lock: Mutex::new(()),
-            seq: AtomicU64::new(0),
         };
         store.save();
         store
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn records(&self) -> Vec<HistoryRecord> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).records.clone()
     }
 
     /// Saved devices sorted with favourites first, then most recently connected.
@@ -189,17 +99,6 @@ impl HistoryStore {
         devices
     }
 
-    pub fn recent_devices(&self, limit: usize) -> Vec<SavedDevice> {
-        let mut devices: Vec<SavedDevice> = self
-            .devices()
-            .into_iter()
-            .filter(|device| !device.id.is_empty())
-            .collect();
-        devices.sort_by(|a, b| b.last_connected_at_ms.cmp(&a.last_connected_at_ms));
-        devices.truncate(limit);
-        devices
-    }
-
     pub fn device(&self, id: &str) -> Option<SavedDevice> {
         self.inner
             .lock()
@@ -208,13 +107,6 @@ impl HistoryStore {
             .iter()
             .find(|device| device.id == id)
             .cloned()
-    }
-
-    pub fn clear_records(&self) {
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        data.records.clear();
-        drop(data);
-        self.save();
     }
 
     /// Adds a device manually or updates the remark of an existing one.
@@ -239,6 +131,77 @@ impl HistoryStore {
         device
     }
 
+    /// Records a successful outgoing connection: upserts the device and bumps
+    /// its "last connected" time and counter.
+    pub fn connected(&self, id: &str, peer_name: &str, platform: &str) {
+        let now = now_ms();
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(device) = data.devices.iter_mut().find(|device| device.id == id) {
+            if !peer_name.trim().is_empty() {
+                device.name = peer_name.to_string();
+            }
+            if !platform.trim().is_empty() {
+                device.platform = platform.to_string();
+            }
+            device.last_connected_at_ms = now;
+            device.connect_count = device.connect_count.saturating_add(1);
+        } else {
+            data.devices.push(SavedDevice {
+                id: id.to_string(),
+                name: peer_name.to_string(),
+                platform: platform.to_string(),
+                last_connected_at_ms: now,
+                connect_count: 1,
+                ..SavedDevice::default()
+            });
+            trim_devices(&mut data);
+        }
+        drop(data);
+        self.save();
+    }
+
+    /// Remembers the password that just authenticated a device, creating the
+    /// saved device entry if it does not exist yet.
+    pub fn remember_password(&self, id: &str, password: &str) {
+        let password: String = password
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(64)
+            .collect();
+        if password.is_empty() {
+            return;
+        }
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(device) = data.devices.iter_mut().find(|device| device.id == id) {
+            if device.password == password {
+                return;
+            }
+            device.password = password;
+        } else {
+            data.devices.push(SavedDevice {
+                id: id.to_string(),
+                password,
+                ..SavedDevice::default()
+            });
+            trim_devices(&mut data);
+        }
+        drop(data);
+        self.save();
+    }
+
+    /// Returns the remembered connection password for `id`, when present.
+    pub fn password_for(&self, id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.password.trim().to_string())
+            .filter(|password| !password.is_empty())
+    }
+
     pub fn remove_device(&self, id: &str) -> bool {
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let before = data.devices.len();
@@ -261,115 +224,6 @@ impl HistoryStore {
         Some(favorite)
     }
 
-    /// Creates a placeholder record as soon as an outgoing attempt starts.
-    pub fn create_outgoing(&self, target_id: &str) -> String {
-        let now = now_ms();
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{now:x}-{seq:x}");
-        let record = HistoryRecord {
-            id: id.clone(),
-            direction: DIRECTION_OUT.to_string(),
-            peer_id: target_id.to_string(),
-            started_at_ms: now,
-            status: STATUS_ACTIVE.to_string(),
-            ..HistoryRecord::default()
-        };
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        data.records.insert(0, record);
-        trim_records(&mut data);
-        drop(data);
-        self.save();
-        id
-    }
-
-    /// Marks an outgoing attempt as connected and upserts the remote device.
-    pub fn mark_connected(&self, record_id: &str, peer_id: &str, peer_name: &str, platform: &str) {
-        let now = now_ms();
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = data.records.iter_mut().find(|record| record.id == record_id) {
-            if record.connected_at_ms.is_none() {
-                record.connected_at_ms = Some(now);
-            }
-            record.peer_id = peer_id.to_string();
-            record.peer_name = peer_name.to_string();
-            record.platform = platform.to_string();
-            record.status = STATUS_ACTIVE.to_string();
-        }
-        if let Some(device) = data.devices.iter_mut().find(|device| device.id == peer_id) {
-            if !peer_name.trim().is_empty() {
-                device.name = peer_name.to_string();
-            }
-            if !platform.trim().is_empty() {
-                device.platform = platform.to_string();
-            }
-            device.last_connected_at_ms = now;
-            device.connect_count = device.connect_count.saturating_add(1);
-        } else {
-            data.devices.push(SavedDevice {
-                id: peer_id.to_string(),
-                name: peer_name.to_string(),
-                platform: platform.to_string(),
-                last_connected_at_ms: now,
-                connect_count: 1,
-                ..SavedDevice::default()
-            });
-            trim_devices(&mut data);
-        }
-        drop(data);
-        self.save();
-    }
-
-    /// Finalizes an outgoing record (`success`, `failed` or `cancelled`).
-    pub fn finish(&self, record_id: &str, status: &str, detail: &str) {
-        let now = now_ms();
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(record) = data.records.iter_mut().find(|record| record.id == record_id) else {
-            return;
-        };
-        if !record.is_active() {
-            return;
-        }
-        record.ended_at_ms = now;
-        record.status = status.to_string();
-        record.detail = detail.chars().take(240).collect();
-        record.duration_secs = record
-            .connected_at_ms
-            .map(|connected| now.saturating_sub(connected) / 1000)
-            .unwrap_or(0);
-        drop(data);
-        self.save();
-    }
-
-    /// Records a session where another device controlled this computer.
-    pub fn record_incoming(
-        &self,
-        peer_id: &str,
-        peer_name: &str,
-        platform: &str,
-        connected_at_ms: u64,
-        ended_at_ms: u64,
-        detail: &str,
-    ) {
-        let record = HistoryRecord {
-            id: format!("{ended_at_ms:x}-in"),
-            direction: DIRECTION_IN.to_string(),
-            peer_id: peer_id.to_string(),
-            peer_name: peer_name.to_string(),
-            platform: platform.to_string(),
-            started_at_ms: connected_at_ms,
-            connected_at_ms: Some(connected_at_ms),
-            ended_at_ms,
-            duration_secs: ended_at_ms.saturating_sub(connected_at_ms) / 1000,
-            status: STATUS_SUCCESS.to_string(),
-            detail: detail.chars().take(240).collect(),
-        };
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        data.records.insert(0, record);
-        trim_records(&mut data);
-        drop(data);
-        self.save();
-    }
-
     fn save(&self) {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let json = {
@@ -377,7 +231,7 @@ impl HistoryStore {
             match serde_json::to_string_pretty(&*data) {
                 Ok(json) => json,
                 Err(error) => {
-                    eprintln!("[warn] 无法序列化连接记录：{error}");
+                    eprintln!("[warn] 无法序列化设备列表：{error}");
                     return;
                 }
             }
@@ -390,7 +244,7 @@ impl HistoryStore {
         }
         let tmp = self.path.with_extension("json.tmp");
         if let Err(error) = fs::write(&tmp, json) {
-            eprintln!("[warn] 无法写入连接记录 {}：{error}", tmp.display());
+            eprintln!("[warn] 无法写入设备列表 {}：{error}", tmp.display());
             return;
         }
         #[cfg(unix)]
@@ -399,45 +253,41 @@ impl HistoryStore {
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
         if let Err(error) = fs::rename(&tmp, &self.path) {
-            eprintln!("[warn] 无法保存连接记录 {}：{error}", self.path.display());
+            eprintln!("[warn] 无法保存设备列表 {}：{error}", self.path.display());
         }
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &std::path::Path {
+        &self.path
     }
 }
 
 impl HistoryData {
     fn sanitize(&mut self) {
-        self.records.truncate(MAX_HISTORY_RECORDS);
-        for record in &mut self.records {
-            record.peer_id = record.peer_id.chars().filter(|ch| !ch.is_control()).take(24).collect();
-            record.peer_name = record.peer_name.chars().filter(|ch| !ch.is_control()).take(48).collect();
-            record.platform = record.platform.chars().filter(|ch| !ch.is_control()).take(24).collect();
-            record.detail = record.detail.chars().filter(|ch| !ch.is_control()).take(240).collect();
-            if !matches!(
-                record.status.as_str(),
-                STATUS_ACTIVE | STATUS_SUCCESS | STATUS_FAILED | STATUS_CANCELLED
-            ) {
-                record.status = STATUS_FAILED.to_string();
-            }
-        }
         self.devices.retain(|device| !device.id.is_empty());
         for device in &mut self.devices {
             device.id = device.id.chars().filter(|ch| ch.is_ascii_digit()).take(24).collect();
             device.name = device.name.chars().filter(|ch| !ch.is_control()).take(48).collect();
             device.alias = device.alias.chars().filter(|ch| !ch.is_control()).take(32).collect();
             device.platform = device.platform.chars().filter(|ch| !ch.is_control()).take(24).collect();
+            device.password = device
+                .password
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(64)
+                .collect();
         }
+        // Drop duplicates (keeping the first) left over from older builds.
+        let mut seen = std::collections::HashSet::new();
+        self.devices.retain(|device| seen.insert(device.id.clone()));
         trim_devices(self);
         self.devices.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
                 .then_with(|| b.last_connected_at_ms.cmp(&a.last_connected_at_ms))
         });
-    }
-}
-
-fn trim_records(data: &mut HistoryData) {
-    if data.records.len() > MAX_HISTORY_RECORDS {
-        data.records.truncate(MAX_HISTORY_RECORDS);
     }
 }
 
@@ -480,7 +330,7 @@ pub fn format_timestamp(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_path(tag: &str) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -494,77 +344,21 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_attempt_tracks_connect_and_finish() {
-        let path = temp_path("out");
+    fn devices_are_upserted_on_connect_and_persisted() {
+        let path = temp_path("connect");
         let store = HistoryStore::load(path.clone());
-        let id = store.create_outgoing("123456789");
-        assert_eq!(store.records().len(), 1);
-        assert!(store.records()[0].is_active());
-
-        store.mark_connected(&id, "123456789", "办公室 Mac", "macos");
-        let record = store.records().remove(0);
-        assert!(record.connected_at_ms.is_some());
-        assert_eq!(record.peer_name, "办公室 Mac");
-        assert_eq!(record.status, "active");
-
-        store.finish(&id, STATUS_SUCCESS, "对方已断开本次会话");
-        let record = store.records().remove(0);
-        assert_eq!(record.status, "success");
-        assert!(!record.is_active());
-        assert_eq!(record.detail, "对方已断开本次会话");
-        // Finishing twice must not overwrite a terminal record.
-        store.finish(&id, STATUS_FAILED, "ignored");
-        assert_eq!(store.records()[0].status, "success");
-
-        // Device list is updated and persisted.
+        store.connected("123456789", "办公室 Mac", "macos");
+        store.connected("123456789", "办公室 Mac（新名称）", "macos");
         let devices = store.devices();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].id, "123456789");
-        assert_eq!(devices[0].name, "办公室 Mac");
-        assert_eq!(devices[0].connect_count, 1);
+        assert_eq!(devices[0].name, "办公室 Mac（新名称）");
+        assert_eq!(devices[0].connect_count, 2);
+        assert!(devices[0].last_connected_at_ms > 0);
 
-        // A fresh store reads the same data back.
         let reloaded = HistoryStore::load(path.clone());
-        assert_eq!(reloaded.records().len(), 1);
-        assert_eq!(reloaded.records()[0].status, "success");
-        assert_eq!(reloaded.devices()[0].display_name(), "办公室 Mac");
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn active_records_from_a_crashed_run_become_interrupted() {
-        let path = temp_path("crash");
-        let store = HistoryStore::load(path.clone());
-        store.create_outgoing("123456789");
-        drop(store);
-        let reloaded = HistoryStore::load(path.clone());
-        let record = reloaded.records().remove(0);
-        assert_eq!(record.status, "failed");
-        assert!(record.detail.contains("意外中断"));
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn records_incoming_sessions_and_clears() {
-        let path = temp_path("in");
-        let store = HistoryStore::load(path.clone());
-        store.record_incoming("987654321", "家里的 Windows", "windows", 1_000, 66_000, "对方已断开连接");
-        let record = store.records().remove(0);
-        assert_eq!(record.direction, "in");
-        assert!(!record.is_outgoing());
-        assert_eq!(record.duration_secs, 65);
-        assert_eq!(record.status, "success");
-        assert_eq!(record.peer_display_name(), "家里的 Windows");
-        assert_eq!(record.status_label(), "成功");
-        // Incoming sessions do not add reachable devices.
-        assert!(store.devices().is_empty());
-
-        store.create_outgoing("123456789");
-        assert_eq!(store.records().len(), 2);
-        store.clear_records();
-        assert!(store.records().is_empty());
-        let reloaded = HistoryStore::load(path.clone());
-        assert!(reloaded.records().is_empty());
+        assert_eq!(reloaded.devices().len(), 1);
+        assert_eq!(reloaded.devices()[0].connect_count, 2);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -572,13 +366,8 @@ mod tests {
     fn device_alias_favorites_and_removal() {
         let path = temp_path("devices");
         let store = HistoryStore::load(path.clone());
-        let id = store.create_outgoing("123456789");
-        store.mark_connected(&id, "123456789", "办公室 Mac", "macos");
-        store.finish(&id, STATUS_SUCCESS, "");
-
-        let id2 = store.create_outgoing("222333444");
-        store.mark_connected(&id2, "222333444", "客厅 PC", "windows");
-        store.finish(&id2, STATUS_SUCCESS, "");
+        store.connected("123456789", "办公室 Mac", "macos");
+        store.connected("222333444", "客厅 PC", "windows");
 
         // Most recently connected first until something is marked favourite.
         assert_eq!(store.devices()[0].id, "222333444");
@@ -594,6 +383,9 @@ mod tests {
         assert_eq!(renamed.alias, "研发机");
         assert_eq!(store.devices().len(), 3);
 
+        // Manual entry never invents connection metadata.
+        assert_eq!(store.device("555666777").unwrap().connect_count, 0);
+
         assert!(store.remove_device("555666777"));
         assert!(!store.remove_device("555666777"));
         assert_eq!(store.devices().len(), 2);
@@ -605,29 +397,89 @@ mod tests {
     }
 
     #[test]
+    fn remembers_device_passwords_across_reloads() {
+        let path = temp_path("passwords");
+        let store = HistoryStore::load(path.clone());
+        store.connected("123456789", "办公室 Mac", "macos");
+        assert_eq!(store.password_for("123456789"), None);
+
+        store.remember_password("123456789", "  s3cret-pw  ");
+        assert_eq!(store.password_for("123456789").as_deref(), Some("s3cret-pw"));
+        // Unknown devices are added when their password becomes known.
+        store.remember_password("222333444", "other-pw");
+        assert_eq!(store.password_for("222333444").as_deref(), Some("other-pw"));
+        assert_eq!(store.devices().len(), 2);
+        // Re-connecting with a new password replaces the remembered one.
+        store.remember_password("123456789", "new-pw");
+        assert_eq!(store.password_for("123456789").as_deref(), Some("new-pw"));
+
+        let reloaded = HistoryStore::load(path.clone());
+        assert_eq!(reloaded.password_for("123456789").as_deref(), Some("new-pw"));
+        assert_eq!(reloaded.password_for("222333444").as_deref(), Some("other-pw"));
+
+        // Removing a device forgets its password too.
+        assert!(reloaded.remove_device("123456789"));
+        assert_eq!(reloaded.password_for("123456789"), None);
+        // Blank values are ignored.
+        reloaded.remember_password("333444555", "   ");
+        assert_eq!(reloaded.password_for("333444555"), None);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn corrupt_history_is_backed_up_instead_of_crashing() {
         let path = temp_path("corrupt");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "{ not json").unwrap();
         let store = HistoryStore::load(path.clone());
-        assert!(store.records().is_empty());
+        assert!(store.devices().is_empty());
         assert!(path.with_extension("json.bak").is_file());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn formats_timestamps_and_limits_history() {
+    fn legacy_connection_records_are_dropped_but_devices_kept() {
+        let path = temp_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+              "records": [{"id": "old", "direction": "out", "peerId": "123456789",
+                           "peerName": "旧设备", "status": "success"}],
+              "devices": [{"id": "123456789", "name": "办公室 Mac", "password": "pw-1234"}]
+            }"#,
+        )
+        .unwrap();
+        let store = HistoryStore::load(path.clone());
+        assert_eq!(store.path(), path.as_path());
+        assert_eq!(store.devices().len(), 1);
+        assert_eq!(store.password_for("123456789").as_deref(), Some("pw-1234"));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("records"), "legacy records should be removed: {saved}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn device_list_is_capped_for_non_favorites() {
+        let path = temp_path("limit");
+        let store = HistoryStore::load(path.clone());
+        store.connected("111111111", "收藏设备", "macos");
+        store.toggle_favorite("111111111");
+        for index in 0..(MAX_DEVICES + 6) {
+            let id = format!("2{:08}", index);
+            store.add_device(&id, "");
+        }
+        let devices = store.devices();
+        assert_eq!(devices.len(), MAX_DEVICES);
+        assert!(devices.iter().any(|device| device.id == "111111111"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn formats_timestamps() {
         assert!(format_timestamp(0).contains("1970") || format_timestamp(0) == "—" || format_timestamp(0).contains('-'));
         let now = now_ms();
         let text = format_timestamp(now);
         assert!(text.starts_with("今天 "), "unexpected timestamp: {text}");
-
-        let path = temp_path("limit");
-        let store = HistoryStore::load(path.clone());
-        for _ in 0..(MAX_HISTORY_RECORDS + 5) {
-            store.record_incoming("123456789", "设备", "macos", 1, 2, "");
-        }
-        assert_eq!(store.records().len(), MAX_HISTORY_RECORDS);
-        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

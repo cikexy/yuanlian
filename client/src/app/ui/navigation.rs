@@ -1,145 +1,164 @@
 use super::*;
 
-fn item(ui: &mut Ui, glyph: &str, title: &str, active: bool, indent: f32) -> bool {
-    let width = (ui.available_width() - indent).max(0.0);
-    let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
-    let r = egui::Rect::from_min_size(slot.min + Vec2::new(indent, 0.0), Vec2::new(width, 42.0));
+const NAV_HEIGHT: f32 = 44.0;
+
+fn item(ui: &mut Ui, icon: Icon, title: &str, active: bool, indent: f32) -> bool {
+    let width = ui.available_width();
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(width, NAV_HEIGHT), Sense::hover());
+    let r = egui::Rect::from_min_size(slot.min, Vec2::new(width, NAV_HEIGHT));
     let response = ui.interact(r, ui.id().with(("nav_item", title)), Sense::click());
-    let p = ui.painter();
-    if active || response.hovered() {
-        p.rect_filled(r, 6.0, if active { Color32::from_rgb(223, 233, 252) } else { Color32::from_rgb(232, 238, 247) });
+    let hovered = response.hovered();
+    let pill = Color32::from_rgb(226, 234, 247);
+    let bg = if active {
+        pill
+    } else if hovered {
+        Color32::from_rgb(232, 238, 248)
+    } else {
+        BG
+    };
+    let icon_color = if active { ACCENT } else { Color32::from_rgb(86, 99, 122) };
+    let text_color = if active { TEXT } else { Color32::from_rgb(45, 55, 72) };
+    {
+        let p = ui.painter();
+        if active {
+            p.rect_filled(r, 8.0, pill);
+            // Blue indicator bar hugging the left edge, like UU Remote.
+            p.rect_filled(
+                egui::Rect::from_min_size(r.min + Vec2::new(-8.0, 11.0), Vec2::new(3.0, NAV_HEIGHT - 22.0)),
+                1.5,
+                ACCENT,
+            );
+        } else if hovered {
+            p.rect_filled(r, 8.0, bg);
+        }
     }
-    if active {
-        p.rect_filled(
-            egui::Rect::from_min_size(r.min + Vec2::new(0.0, 11.0), Vec2::new(3.0, 20.0)),
-            1.5,
-            ACCENT,
-        );
+    let center = r.left_center() + Vec2::new(indent + 28.0, 0.0);
+    if matches!(icon, Icon::Start) {
+        if active {
+            // Selected "play" icon: accent square with a white triangle.
+            paint_icon(ui, icon, center, 19.0, ACCENT, Some(ON_ACCENT));
+        } else {
+            // Unselected: outlined square with a play triangle.
+            paint_icon(ui, icon, center, 19.0, icon_color, None);
+        }
+    } else {
+        paint_icon(ui, icon, center, 19.0, icon_color, Some(bg));
     }
-    p.text(
-        r.left_center() + Vec2::new(25.0, 0.0),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(18.0),
-        if active { ACCENT } else { Color32::from_rgb(89, 102, 123) },
-    );
-    p.text(
-        r.left_center() + Vec2::new(46.0, 0.0),
+    ui.painter().text(
+        r.left_center() + Vec2::new(indent + 48.0, 0.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(if indent > 0.0 { 14.0 } else { 15.0 }),
-        if active { ACCENT } else { TEXT },
+        if active {
+            FontId::new(15.0, crate::fonts::semibold_family())
+        } else {
+            FontId::proportional(15.0)
+        },
+        text_color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn section_row(ui: &mut Ui, glyph: &str, title: &str) {
-    let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
-    let p = ui.painter();
-    p.text(
-        slot.left_center() + Vec2::new(25.0, 0.0),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(17.0),
-        Color32::from_rgb(89, 102, 123),
-    );
-    p.text(
-        slot.left_center() + Vec2::new(46.0, 0.0),
+fn section_row(ui: &mut Ui, icon: Icon, title: &str) {
+    let width = ui.available_width();
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
+    let color = Color32::from_rgb(86, 99, 122);
+    paint_icon(ui, icon, slot.left_center() + Vec2::new(28.0, 0.0), 19.0, color, Some(BG));
+    ui.painter().text(
+        slot.left_center() + Vec2::new(48.0, 0.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(14.5),
-        TEXT,
-    );
-    p.text(
-        slot.right_center() - Vec2::new(14.0, -1.0),
-        Align2::CENTER_CENTER,
-        "⌃",
         FontId::proportional(15.0),
+        Color32::from_rgb(45, 55, 72),
+    );
+    paint_icon(
+        ui,
+        Icon::ChevronUp,
+        slot.right_center() - Vec2::new(16.0, 0.0),
+        13.0,
         DIM,
+        Some(BG),
     );
 }
 
 impl App {
     pub(super) fn ui_top_bar(&mut self, ctx: &Context, rt: &Runtime, cfg: &Config) {
-        // 左侧导航占据整个窗口高度（UU 远程风格），右侧顶部只放状态与菜单。
+        // Left navigation spans the whole window height; the window background
+        // shows through so the main panel can appear as a rounded sheet on top.
         egui::SidePanel::left("navigation")
             .resizable(false)
-            .exact_width(214.0)
+            .exact_width(206.0)
             .frame(
                 Frame::NONE
-                    .fill(TOPBAR_BG)
+                    .fill(BG)
                     .inner_margin(Margin {
-                        left: 8,
+                        left: 10,
                         right: 8,
                         top: 14,
                         bottom: 12,
                     }),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    brand_mark(ui, 28.0);
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("远联").size(17.0).strong().color(TEXT));
-                    ui.label(RichText::new("YUANLIAN").size(9.5).color(DIM));
-                });
-                ui.add_space(16.0);
-                ui.separator();
                 ui.add_space(8.0);
-
-                if item(ui, "▣", "我的设备", self.tab == HomeTab::Devices && !self.favorites_only, 0.0) {
+                if item(ui, Icon::Devices, "我的设备", self.tab == HomeTab::Devices && !self.favorites_only, 0.0) {
                     self.tab = HomeTab::Devices;
                     self.favorites_only = false;
                 }
-                ui.add_space(6.0);
-                section_row(ui, "⌗", "远程协助");
-                if item(ui, "⇄", "开始协助", self.tab == HomeTab::Remote, 12.0) {
+                ui.add_space(4.0);
+                section_row(ui, Icon::Assist, "远程协助");
+                ui.add_space(2.0);
+                if item(ui, Icon::Start, "开始协助", self.tab == HomeTab::Remote, 12.0) {
                     self.tab = HomeTab::Remote;
                 }
-                if item(ui, "★", "收藏设备", self.tab == HomeTab::Devices && self.favorites_only, 12.0) {
+                ui.add_space(4.0);
+                if item(ui, Icon::Star, "收藏设备", self.tab == HomeTab::Devices && self.favorites_only, 12.0) {
                     self.tab = HomeTab::Devices;
                     self.favorites_only = true;
                 }
-                if item(ui, "◷", "连接记录", self.tab == HomeTab::History, 12.0) {
-                    self.tab = HomeTab::History;
-                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if item(ui, "⚙", "设置", self.tab == HomeTab::Settings, 0.0) {
+                    if item(ui, Icon::Settings, "设置", self.tab == HomeTab::Settings, 0.0) {
                         self.tab = HomeTab::Settings;
                     }
-                    ui.add_space(4.0);
-                    ui.separator();
                 });
             });
 
+        // Slim header over the main area: device name, relay status and menu.
         TopBottomPanel::top("app_top_bar")
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(20, 11)))
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin {
+                left: 8,
+                right: 14,
+                top: 12,
+                bottom: 8,
+            }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button(RichText::new("☰  菜单").size(13.0).color(TEXT), |ui| {
-                            ui.set_min_width(175.0);
-                            if ui.button("重新连接中继").clicked() {
-                                host_ops::reconnect(&self.host);
-                                ui.close_menu();
-                            }
-                            if ui.button("打开配置文件夹").clicked() {
-                                self.open_config_dir();
-                                ui.close_menu();
-                            }
-                            if ui.button("关于远联").clicked() {
-                                self.show_about = true;
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("退出远联").clicked() {
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                                ui.close_menu();
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
+                        // Menu button (icon-only, UU-style).
+                        let menu = ui
+                            .add(
+                                Button::new("")
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
+                                    .corner_radius(8)
+                                    .min_size(Vec2::new(34.0, 30.0)),
+                            )
+                            .on_hover_text("菜单");
+                        paint_icon_at(ui.painter(), Icon::Menu, menu.rect.center(), 16.0, MUTED, None);
+                        if menu.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(Id::new("app_main_menu")));
+                        }
+                        if ui.memory(|m| m.is_popup_open(Id::new("app_main_menu"))) {
+                            egui::popup::popup_below_widget(
+                                ui,
+                                Id::new("app_main_menu"),
+                                &menu,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(180.0);
+                                    menu_items(self, ctx, ui);
+                                },
+                            );
+                        }
+                        ui.add_space(6.0);
                         let (status, color) = if cfg.allow_assistance {
                             host_status(rt)
                         } else {
@@ -147,20 +166,41 @@ impl App {
                         };
                         Frame::NONE
                             .fill(CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
-                            .corner_radius(12)
-                            .inner_margin(Margin::symmetric(10, 4))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(14)
+                            .inner_margin(Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    status_dot(ui, color);
                                     ui.label(RichText::new(status).size(12.0).color(MUTED));
+                                    status_dot(ui, color);
                                 });
                             })
                             .response
                             .on_hover_text(&cfg.server);
-                        ui.label(RichText::new(&cfg.name).size(13.0).color(TEXT));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&cfg.name).size(13.5).color(TEXT));
                     });
                 });
             });
+    }
+}
+
+fn menu_items(app: &mut App, ctx: &Context, ui: &mut Ui) {
+    if ui.button("重新连接中继").clicked() {
+        host_ops::reconnect(&app.host);
+        ui.close_menu();
+    }
+    if ui.button("打开配置文件夹").clicked() {
+        app.open_config_dir();
+        ui.close_menu();
+    }
+    if ui.button("关于远联").clicked() {
+        app.show_about = true;
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("退出远联").clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ui.close_menu();
     }
 }

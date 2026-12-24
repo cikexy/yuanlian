@@ -5,7 +5,7 @@
 ; 当前用户的 Windows 启动项（HKCU\...\Run\YuanLian，与客户端设置页同一位置）。
 ;
 ; 由 scripts/build-dist.sh 调用：
-;   makensis /DVERSION=0.5.0 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
+;   makensis /DVERSION=0.6.0 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
 ;            /DOUT_FILE=... scripts/windows-installer.nsi
 
 !include "MUI2.nsh"
@@ -133,7 +133,7 @@ SectionEnd
 
 LangString DESC_SEC_MAIN ${LANG_SIMPCHINESE} "远联主程序、使用说明和卸载程序。同一个客户端既可以接受远程协助，也可以远程控制其他电脑。"
 LangString DESC_SEC_DESKTOP ${LANG_SIMPCHINESE} "在当前用户的桌面创建「远联 YuanLian」快捷方式。"
-LangString DESC_SEC_STARTUP ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台启动远联，方便随时接受远程协助。写入当前用户的启动项，与客户端「设置与日志」中的开关等效。"
+LangString DESC_SEC_STARTUP ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台启动远联，方便随时接受远程协助。写入当前用户的启动项，与客户端「设置」中的开关等效。"
 LangString DESC_SEC_MAIN ${LANG_ENGLISH} "YuanLian client, user guide and uninstaller."
 LangString DESC_SEC_DESKTOP ${LANG_ENGLISH} "Create a desktop shortcut for YuanLian."
 LangString DESC_SEC_STARTUP ${LANG_ENGLISH} "Start YuanLian automatically when you sign in to Windows."
@@ -170,8 +170,8 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\YuanLian"
 
   ; %APPDATA%\yuanlian\remote holds config.json / history.json and is kept on
-  ; purpose so reinstalling keeps devices and connection history.
-  MessageBox MB_OK|MB_ICONINFORMATION "远联已卸载。$\r$\n$\r$\n本机的设置、设备列表和连接记录仍保留在用户 AppData 目录中，重新安装后会自动恢复。"
+  ; purpose so reinstalling keeps saved devices and remembered passwords.
+  MessageBox MB_OK|MB_ICONINFORMATION "远联已卸载。$\r$\n$\r$\n本机的设置、设备列表和已记住的验证码仍保留在用户 AppData 目录中，重新安装后会自动恢复。"
 SectionEnd
 
 Function .onInstSuccess

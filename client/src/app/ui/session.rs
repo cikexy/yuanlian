@@ -68,13 +68,8 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("远联").size(16.0).strong().color(TEXT));
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("|").size(15.0).color(DIM));
-                    ui.add_space(2.0);
-
                     status_dot(ui, dot_color);
-                    ui.label(RichText::new(peer_name).size(14.5).strong().color(TEXT));
+                    ui.label(title(peer_name, 14.5));
                     if !platform_label.is_empty() {
                         Frame::NONE
                             .fill(BG)
@@ -195,7 +190,7 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(268.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("控制中心").size(15.0).strong().color(TEXT));
+                                ui.label(title("控制中心", 15.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.button("关闭").clicked() {
                                         close_center = true;
@@ -208,17 +203,25 @@ impl App {
                                 self.fullscreen = full;
                                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(full));
                             }
-                            let mut muted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted;
-                            if ui
-                                .add_enabled(
-                                    audio_active,
-                                    egui::Checkbox::new(
-                                        &mut muted,
-                                        if audio_active { "静音远程声音" } else { "未收到远程声音" },
-                                    ),
-                                )
-                                .changed()
-                            {
+                            let (mut muted, remote_audio_error) = {
+                                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                (guard.audio_muted, guard.audio_remote_error.clone())
+                            };
+                            let audio_label = if audio_active {
+                                "静音远程声音"
+                            } else if remote_audio_error.is_some() {
+                                "对方未共享系统声音"
+                            } else {
+                                "未收到远程声音"
+                            };
+                            let mut audio_box = ui.add_enabled(
+                                audio_active,
+                                egui::Checkbox::new(&mut muted, audio_label),
+                            );
+                            if let Some(reason) = remote_audio_error.filter(|reason| !reason.is_empty()) {
+                                audio_box = audio_box.on_disabled_hover_text(format!("对方未能共享系统声音：{reason}"));
+                            }
+                            if audio_box.changed() {
                                 self.shared.lock().unwrap_or_else(|e| e.into_inner()).audio_muted = muted;
                             }
                             ui.horizontal(|ui| {
@@ -236,7 +239,7 @@ impl App {
                             });
                             ui.add(
                                 Label::new(
-                                    RichText::new("会话中可直接用 Cmd/Ctrl+C、C、X、V 操作远端；仅同步纯文本，最多 32768 个字符。")
+                                    RichText::new("会话中可直接用 Cmd/Ctrl+C、C、X、V 操作远端；同步文字与截图，文字最多 32768 个字符。")
                                         .size(11.0)
                                         .color(DIM),
                                 )
