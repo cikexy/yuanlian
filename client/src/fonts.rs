@@ -133,7 +133,18 @@ pub fn install(ctx: &egui::Context) -> Option<String> {
             }
         }
     }
-    let (regular_source, description) = regular?;
+    let Some((regular_source, description)) = regular else {
+        // Even without a system CJK font, bind the semibold family to the
+        // bundled fallback so headings never panic on font lookup.
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts.families.insert(semibold_family(), fallback);
+        ctx.set_fonts(fonts);
+        return None;
+    };
 
     // Semibold face: PingFang SC Semibold was loaded above; otherwise probe the
     // dedicated bold candidates (unless the user forced a custom font file).
