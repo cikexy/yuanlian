@@ -367,6 +367,8 @@ mod tests {
         let path = temp_path("devices");
         let store = HistoryStore::load(path.clone());
         store.connected("123456789", "办公室 Mac", "macos");
+        // Make sure the second connection gets a strictly newer millisecond.
+        std::thread::sleep(std::time::Duration::from_millis(3));
         store.connected("222333444", "客厅 PC", "windows");
 
         // Most recently connected first until something is marked favourite.
