@@ -80,6 +80,50 @@ fn section_row(ui: &mut Ui, icon: Icon, title: &str) {
     );
 }
 
+/// Height shared by every control in the top bar so the relay-status pill
+/// and its neighbouring menu button line up and have the same size.
+const TOPBAR_CONTROL_HEIGHT: f32 = 34.0;
+
+fn topbar_status_pill(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, MUTED));
+    let dot = 8.0;
+    let dot_gap = 6.0;
+    let pad_x = 12.0;
+    let width = (pad_x * 2.0 + dot + dot_gap + galley.size().x).max(62.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TOPBAR_CONTROL_HEIGHT), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, CARD);
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+    let content_w = dot + dot_gap + galley.size().x;
+    let start = rect.center().x - content_w * 0.5;
+    painter.circle_filled(Pos2::new(start + dot * 0.5, rect.center().y), 3.5, color);
+    painter.galley(
+        Pos2::new(start + dot + dot_gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        MUTED,
+    );
+    response
+}
+
+fn topbar_icon_button(ui: &mut Ui, icon: Icon) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(36.0, TOPBAR_CONTROL_HEIGHT),
+        Sense::click(),
+    );
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, if hovered { ACCENT_SOFT } else { CARD });
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0_f32, if hovered { ACCENT } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    paint_icon_at(painter, icon, rect.center(), 16.0, if hovered { ACCENT } else { MUTED }, None);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 impl App {
     pub(super) fn ui_top_bar(&mut self, ctx: &Context, rt: &Runtime, cfg: &Config) {
         // Left navigation spans the whole window height; the window background
@@ -132,17 +176,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Menu button (icon-only, UU-style).
-                        let menu = ui
-                            .add(
-                                Button::new("")
-                                    .fill(CARD)
-                                    .stroke(Stroke::new(1.0_f32, BORDER))
-                                    .corner_radius(8)
-                                    .min_size(Vec2::new(34.0, 30.0)),
-                            )
-                            .on_hover_text("菜单");
-                        paint_icon_at(ui.painter(), Icon::Menu, menu.rect.center(), 16.0, MUTED, None);
+                        // Menu button (icon-only, UU-style); same height as the status pill.
+                        let menu = topbar_icon_button(ui, Icon::Menu).on_hover_text("菜单");
                         if menu.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(Id::new("app_main_menu")));
                         }
@@ -164,19 +199,7 @@ impl App {
                         } else {
                             ("已关闭被控", DIM)
                         };
-                        Frame::NONE
-                            .fill(CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(14)
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(status).size(12.0).color(MUTED));
-                                    status_dot(ui, color);
-                                });
-                            })
-                            .response
-                            .on_hover_text(&cfg.server);
+                        topbar_status_pill(ui, status, color).on_hover_text(&cfg.server);
                         ui.add_space(4.0);
                         ui.label(RichText::new(&cfg.name).size(13.5).color(TEXT));
                     });

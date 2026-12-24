@@ -333,70 +333,35 @@ impl App {
         let gap = 12.0;
         let button_width = 112.0;
         let field_width = ((ui.available_width() - gap * 2.0 - button_width) / 2.0).max(140.0);
+        let input_height = 40.0;
         let mut submit = false;
+        let mut paste_clicked = false;
+        let mut toggle_show = false;
 
+        // ---- labels row: three columns matching the inputs and button below
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-
-            // ---- partner device ID
-            ui.vertical(|ui| {
-                ui.set_width(field_width);
-                ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(field_width, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(field_width);
                     ui.label(RichText::new("伙伴的设备 ID").size(12.5).color(DIM));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(Button::new(RichText::new("粘贴分享信息").size(12.0).color(ACCENT)).frame(false))
                             .clicked()
                         {
-                            self.paste_shared_invite(ctx);
+                            paste_clicked = true;
                         }
                     });
-                });
-                ui.add_space(3.0);
-                let resp = ui.add(
-                    TextEdit::singleline(&mut self.device_id)
-                        .hint_text("输入 9 位设备 ID")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(12, 10)),
-                );
-                if resp.changed() {
-                    self.form_error = None;
-                    let previous = protocol::valid_device_id(&self.device_id);
-                    let mut raw = self.device_id.clone();
-                    let mut from_invite = false;
-                    if let Some((id, password)) = parse_invite(&raw) {
-                        self.password = password;
-                        raw = id;
-                        from_invite = true;
-                    }
-                    self.device_id = protocol::format_device_id(&raw);
-                    if !from_invite {
-                        let current = protocol::valid_device_id(&self.device_id);
-                        if current != previous {
-                            // Switching to another device: fill in its remembered password
-                            // (or clear the previous device's password).
-                            self.password = current
-                                .as_deref()
-                                .and_then(|id| self.host.history.password_for(id))
-                                .unwrap_or_default();
-                        }
-                    }
-                    if let Some(mut state) = TextEdit::load_state(ctx, resp.id) {
-                        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(
-                            self.device_id.chars().count(),
-                        ))));
-                        state.store(ctx, resp.id);
-                    }
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    ctx.memory_mut(|m| m.request_focus(password_id()));
-                }
-            });
-
-            // ---- password
-            ui.vertical(|ui| {
-                ui.set_width(field_width);
-                ui.horizontal(|ui| {
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(field_width, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(field_width);
                     ui.label(RichText::new("连接验证码").size(12.5).color(DIM));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if self.show_password { "隐藏" } else { "显示" };
@@ -404,46 +369,104 @@ impl App {
                             .add(Button::new(RichText::new(label).size(12.0).color(ACCENT)).frame(false))
                             .clicked()
                         {
-                            self.show_password = !self.show_password;
+                            toggle_show = true;
                         }
                     });
-                });
-                ui.add_space(3.0);
-                let pw = ui.add(
-                    TextEdit::singleline(&mut self.password)
-                        .id(password_id())
-                        .password(!self.show_password)
-                        .hint_text("输入连接验证码")
-                        .desired_width(f32::INFINITY)
-                        .char_limit(64)
-                        .margin(Margin::symmetric(12, 10)),
-                );
-                if pw.changed() {
-                    self.form_error = None;
-                }
-                submit = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            });
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(button_width, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(button_width);
+                },
+            );
+        });
+        if toggle_show {
+            self.show_password = !self.show_password;
+        }
+        if paste_clicked {
+            self.paste_shared_invite(ctx);
+        }
+        ui.add_space(5.0);
 
-            // ---- connect button aligned with the inputs
-            ui.vertical(|ui| {
-                ui.set_width(button_width);
-                // Push the button down to the input row (label height + spacing).
-                ui.add_space(23.0);
-                let ready = protocol::valid_device_id(&self.device_id).is_some() && !self.password.is_empty();
-                let button = Button::new(
-                    RichText::new("连接")
-                        .size(15.0)
-                        .family(crate::fonts::semibold_family())
-                        .color(ON_ACCENT),
-                )
-                .fill(if ready { ACCENT } else { Color32::from_rgb(190, 198, 210) })
-                .stroke(Stroke::NONE)
-                .corner_radius(8)
-                .min_size(Vec2::new(button_width, 40.0));
-                if ui.add_enabled(ready, button).clicked() {
-                    submit = true;
+        // ---- inputs + connect button: one row, identical outer height, so the
+        // button's top and bottom edges line up exactly with the input boxes.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // partner device ID
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.device_id)
+                    .hint_text("输入 9 位设备 ID")
+                    .desired_width(field_width - 24.0)
+                    .min_size(Vec2::new(field_width, input_height))
+                    .margin(Margin::symmetric(12, 10)),
+            );
+            if resp.changed() {
+                self.form_error = None;
+                let previous = protocol::valid_device_id(&self.device_id);
+                let mut raw = self.device_id.clone();
+                let mut from_invite = false;
+                if let Some((id, password)) = parse_invite(&raw) {
+                    self.password = password;
+                    raw = id;
+                    from_invite = true;
                 }
-            });
+                self.device_id = protocol::format_device_id(&raw);
+                if !from_invite {
+                    let current = protocol::valid_device_id(&self.device_id);
+                    if current != previous {
+                        // Switching to another device: fill in its remembered password
+                        // (or clear the previous device's password).
+                        self.password = current
+                            .as_deref()
+                            .and_then(|id| self.host.history.password_for(id))
+                            .unwrap_or_default();
+                    }
+                }
+                if let Some(mut state) = TextEdit::load_state(ctx, resp.id) {
+                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(
+                        self.device_id.chars().count(),
+                    ))));
+                    state.store(ctx, resp.id);
+                }
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                ctx.memory_mut(|m| m.request_focus(password_id()));
+            }
+
+            // password
+            let pw = ui.add(
+                TextEdit::singleline(&mut self.password)
+                    .id(password_id())
+                    .password(!self.show_password)
+                    .hint_text("输入连接验证码")
+                    .desired_width(field_width - 24.0)
+                    .min_size(Vec2::new(field_width, input_height))
+                    .char_limit(64)
+                    .margin(Margin::symmetric(12, 10)),
+            );
+            if pw.changed() {
+                self.form_error = None;
+            }
+            submit = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            // connect button aligned with the inputs
+            let ready = protocol::valid_device_id(&self.device_id).is_some() && !self.password.is_empty();
+            let button = Button::new(
+                RichText::new("连接")
+                    .size(15.0)
+                    .family(crate::fonts::semibold_family())
+                    .color(ON_ACCENT),
+            )
+            .fill(if ready { ACCENT } else { Color32::from_rgb(190, 198, 210) })
+            .stroke(Stroke::NONE)
+            .corner_radius(8)
+            .min_size(Vec2::new(button_width, input_height));
+            if ui.add_enabled(ready, button).clicked() {
+                submit = true;
+            }
         });
 
         if remembered {

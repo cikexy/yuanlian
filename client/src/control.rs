@@ -48,6 +48,10 @@ pub struct Shared {
     pub audio_error: Option<String>,
     /// Set when the remote host reports it cannot capture system audio.
     pub audio_remote_error: Option<String>,
+    /// Total binary bytes (video + audio) received during this attempt, for the stats panel.
+    pub recv_bytes: u64,
+    /// Time spent decoding the latest displayed video frame, in milliseconds.
+    pub frame_latency_ms: Option<u32>,
 }
 
 pub fn new_state() -> State {
@@ -63,6 +67,8 @@ pub fn new_state() -> State {
         clipboard_error: false,
         audio_error: None,
         audio_remote_error: None,
+        recv_bytes: 0,
+        frame_latency_ms: None,
     }))
 }
 
@@ -95,6 +101,7 @@ pub fn set_idle_if_current(shared: &State, attempt: u64) {
         s.rtt_ms = None;
         s.audio_active = false;
         s.audio_remote_error = None;
+        s.frame_latency_ms = None;
     });
 }
 
@@ -131,6 +138,8 @@ pub fn connect(
         guard.audio_remote_error = None;
         guard.rtt_ms = None;
         guard.audio_active = false;
+        guard.recv_bytes = 0;
+        guard.frame_latency_ms = None;
         guard.attempt
     };
     let shared_clone = shared.clone();
@@ -264,12 +273,14 @@ async fn run_attempt(
             }
             let bytes = frame_rx.borrow_and_update().clone();
             let Some(bytes) = bytes else { continue; };
+            let decode_started = std::time::Instant::now();
             let decoded = tokio::task::spawn_blocking(move || {
                 let (_w, _h, _seq, jpeg) = protocol::parse_frame(&bytes)?;
                 let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
                 Some(image.to_rgba8())
             })
             .await;
+            let decode_ms = decode_started.elapsed().as_millis().min(999) as u32;
             let Ok(Some(rgba)) = decoded else { continue; };
             // Skip stale decodes when a newer frame is already waiting.
             if frame_rx.has_changed().unwrap_or(false) {
@@ -288,6 +299,7 @@ async fn run_attempt(
                 if s.status.is_connected() {
                     s.frame = Some(frame);
                     s.frame_gen = s.frame_gen.wrapping_add(1);
+                    s.frame_latency_ms = Some(decode_ms);
                 }
             });
         }
@@ -353,6 +365,12 @@ async fn run_attempt(
                         if !connected {
                             continue;
                         }
+                        let len = bytes.len() as u64;
+                        update(&shared, attempt, |s| {
+                            if s.status.is_connected() {
+                                s.recv_bytes = s.recv_bytes.saturating_add(len);
+                            }
+                        });
                         if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
                             if audio.is_none() && !audio_failed {
                                 match crate::audio::AudioPlayer::start() {

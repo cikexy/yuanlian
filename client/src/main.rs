@@ -254,8 +254,9 @@ fn run(cli: Cli) -> Result<()> {
     let host_state = started.state.clone();
     let shutdown_tx = started.shutdown_tx.clone();
 
-    // The desktop window has a fixed size: it cannot be enlarged, reduced or
-    // maximized. Only an active remote session may switch to fullscreen.
+    // The home window is fixed at 1080x690 (no resize, no maximize button).
+    // Once a remote session is connected it becomes freely resizable and the
+    // remote picture scales with it; disconnecting restores the fixed size.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("远联 YuanLian")

@@ -10,6 +10,7 @@ mod dashboard;
 mod navigation;
 mod devices;
 mod session;
+mod session_bar;
 mod settings;
 
 use crate::control::Status as ControlStatus;
@@ -105,6 +106,19 @@ pub(super) enum Icon {
     ChevronDown,
     Menu,
     Monitor,
+    ControlCenter,
+    SwitchScreen,
+    Picture,
+    Window,
+    Volume,
+    Usb,
+    Cube,
+    Grid,
+    Fullscreen,
+    Exit,
+    ChevronRight,
+    SignalBars,
+    Check,
 }
 
 pub(super) fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32, bg: Option<Color32>) {
@@ -221,22 +235,147 @@ pub(super) fn paint_icon_at(
             painter.line_segment([pt(0.0, 4.6), pt(0.0, 7.6)], stand);
             painter.line_segment([pt(-4.8, 8.0), pt(4.8, 8.0)], stand);
         }
+        Icon::ControlCenter => {
+            // Two stacked toggle switches, matching UU's control-center glyph.
+            let sw = Stroke::new((1.55 * s).max(1.1), color);
+            painter.rect_stroke(rect(-8.2, -6.6, 8.2, -1.4), radius(2.6), sw, StrokeKind::Inside);
+            painter.rect_stroke(rect(-8.2, 1.4, 8.2, 6.6), radius(2.6), sw, StrokeKind::Inside);
+            painter.circle_filled(pt(-3.8, -4.0), 1.8 * s, color);
+            painter.circle_filled(pt(3.8, 4.0), 1.8 * s, color);
+        }
+        Icon::SwitchScreen => {
+            let sw = Stroke::new((1.6 * s).max(1.1), color);
+            painter.rect_stroke(rect(-8.4, -7.2, 1.2, 1.6), radius(2.0), sw, StrokeKind::Inside);
+            painter.line_segment([pt(0.4, 4.2), pt(8.4, 4.2)], sw);
+            painter.add(Shape::line(vec![pt(5.2, 1.2), pt(8.4, 4.2), pt(5.2, 7.2)], sw));
+            painter.line_segment([pt(-3.6, 1.6), pt(-3.6, 4.2)], sw);
+        }
+        Icon::Picture => {
+            let sw = Stroke::new((1.6 * s).max(1.1), color);
+            painter.rect_stroke(rect(-8.4, -6.6, 8.4, 6.6), radius(2.2), sw, StrokeKind::Inside);
+            painter.add(Shape::line(
+                vec![pt(-5.4, 3.8), pt(-2.0, 0.2), pt(0.2, 2.3), pt(2.4, 0.2), pt(5.6, 3.9)],
+                sw,
+            ));
+            painter.circle_filled(pt(-4.2, -3.0), 1.5 * s, color);
+        }
+        Icon::Window => {
+            let sw = Stroke::new((1.6 * s).max(1.1), color);
+            painter.rect_stroke(rect(-8.2, -6.8, 8.2, 6.8), radius(2.2), sw, StrokeKind::Inside);
+            painter.line_segment([pt(-8.2, -2.6), pt(8.2, -2.6)], sw);
+            painter.line_segment([pt(-5.2, -4.7), pt(-4.0, -4.7)], sw);
+            painter.line_segment([pt(-2.2, -4.7), pt(-1.0, -4.7)], sw);
+        }
+        Icon::Volume => {
+            let sw = Stroke::new((1.55 * s).max(1.1), color);
+            painter.rect_filled(rect(-8.4, -2.8, -4.4, 2.8), radius(1.0), color);
+            painter.add(Shape::convex_polygon(
+                vec![pt(-4.6, -2.8), pt(0.2, -6.6), pt(0.2, 6.6), pt(-4.6, 2.8)],
+                color,
+                Stroke::NONE,
+            ));
+            for r in [3.8_f32, 6.6_f32] {
+                let pts: Vec<Pos2> = (0..=16)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_3
+                            + (i as f32 / 16.0) * std::f32::consts::PI * 2.0 / 3.0;
+                        pt(0.4 + a.cos() * r, a.sin() * r)
+                    })
+                    .collect();
+                painter.add(Shape::line(pts, sw));
+            }
+        }
+        Icon::Usb => {
+            let sw = Stroke::new((1.5 * s).max(1.1), color);
+            painter.line_segment([pt(0.0, -6.8), pt(0.0, 7.0)], sw);
+            painter.add(Shape::convex_polygon(
+                vec![pt(-2.2, -5.0), pt(2.2, -5.0), pt(0.0, -8.4)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([pt(0.0, 3.0), pt(-5.0, 0.4)], sw);
+            painter.line_segment([pt(-5.0, 0.4), pt(-5.0, -1.6)], sw);
+            painter.circle_filled(pt(-5.0, -2.9), 1.5 * s, color);
+            painter.line_segment([pt(0.0, 1.2), pt(5.0, -1.4)], sw);
+            painter.line_segment([pt(5.0, -1.4), pt(5.0, -3.0)], sw);
+            painter.rect_filled(rect(3.7, -4.9, 6.3, -2.6), radius(0.8), color);
+            painter.circle_filled(pt(0.0, 7.4), 1.5 * s, color);
+        }
+        Icon::Cube => {
+            let sw = Stroke::new((1.55 * s).max(1.1), color);
+            painter.add(Shape::line(
+                vec![
+                    pt(0.0, -8.4),
+                    pt(7.3, -4.2),
+                    pt(7.3, 4.2),
+                    pt(0.0, 8.4),
+                    pt(-7.3, 4.2),
+                    pt(-7.3, -4.2),
+                    pt(0.0, -8.4),
+                ],
+                sw,
+            ));
+            painter.line_segment([pt(0.0, -8.4), pt(0.0, 0.0)], sw);
+            painter.line_segment([pt(-7.3, -4.2), pt(0.0, 0.0)], sw);
+            painter.line_segment([pt(7.3, -4.2), pt(0.0, 0.0)], sw);
+            painter.line_segment([pt(0.0, 0.0), pt(0.0, 8.4)], sw);
+        }
+        Icon::Grid => {
+            let sw = Stroke::new((1.65 * s).max(1.15), color);
+            for (x, y) in [(-7.6_f32, -7.6_f32), (1.2, -7.6), (-7.6, 1.2), (1.2, 1.2)] {
+                painter.rect_stroke(
+                    rect(x, y, x + 6.4, y + 6.4),
+                    radius(1.8),
+                    sw,
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        Icon::Fullscreen => {
+            let sw = Stroke::new((1.8 * s).max(1.2), color);
+            let e = 7.8;
+            let l = 4.2;
+            painter.add(Shape::line(vec![pt(-e, -e + l), pt(-e, -e), pt(-e + l, -e)], sw));
+            painter.add(Shape::line(vec![pt(e - l, -e), pt(e, -e), pt(e, -e + l)], sw));
+            painter.add(Shape::line(vec![pt(e, e - l), pt(e, e), pt(e - l, e)], sw));
+            painter.add(Shape::line(vec![pt(-e + l, e), pt(-e, e), pt(-e, e - l)], sw));
+        }
+        Icon::Exit => {
+            let sw = Stroke::new((1.7 * s).max(1.2), color);
+            painter.add(Shape::line(
+                vec![pt(1.0, -7.4), pt(-7.2, -7.4), pt(-7.2, 7.4), pt(1.0, 7.4)],
+                sw,
+            ));
+            painter.line_segment([pt(-2.8, 0.0), pt(8.2, 0.0)], sw);
+            painter.add(Shape::line(vec![pt(4.8, -3.0), pt(8.2, 0.0), pt(4.8, 3.0)], sw));
+        }
+        Icon::ChevronRight => {
+            painter.add(Shape::line(
+                vec![pt(-2.4, -4.3), pt(2.0, 0.0), pt(-2.4, 4.3)],
+                Stroke::new((1.7 * s).max(1.2), color),
+            ));
+        }
+        Icon::SignalBars => {
+            for (x, top) in [(-6.0_f32, 2.2_f32), (-2.0, -0.6), (2.0, -3.6), (6.0, -6.8)] {
+                painter.rect_filled(
+                    rect(x - 1.5, top, x + 1.5, 7.6),
+                    radius(1.0),
+                    color,
+                );
+            }
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![pt(-6.2, 0.2), pt(-2.2, 4.4), pt(6.4, -5.0)],
+                Stroke::new((2.0 * s).max(1.4), color),
+            ));
+        }
     }
 }
 
 pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
-}
-
-pub(super) fn topbar_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
-        Button::new(RichText::new(label).size(13.0).color(TEXT))
-            .fill(CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 30.0)),
-    )
 }
 
 pub(super) fn primary_button(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
@@ -330,6 +469,27 @@ fn run_screenshot_job(ctx: &Context, job: &mut ScreenshotJob) -> bool {
 }
 
 impl App {
+    /// Local-only keyboard shortcuts for the connected window (not forwarded to the peer).
+    fn handle_local_shortcuts(&mut self, ctx: &Context) {
+        let toggle_fullscreen = ctx.input(|i| {
+            let m = i.modifiers;
+            (m.ctrl || m.command) && m.alt && i.key_pressed(egui::Key::F)
+        });
+        if toggle_fullscreen {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        // Swallow the combo so the remote computer does not also receive F.
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::Key { key: egui::Key::F, modifiers, .. } => {
+                    !(modifiers.alt && (modifiers.ctrl || modifiers.command))
+                }
+                _ => true,
+            });
+        });
+    }
+
     pub(super) fn handle_session_input(&mut self, ctx: &Context, blocked: bool, platform: &str) {
         if blocked {
             if !self.input.is_empty() {
@@ -508,8 +668,57 @@ impl eframe::App for App {
             self.text_input.clear();
             self.reset_metrics();
             ctx.memory_mut(|m| m.surrender_focus(send_text_id()));
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
         }
         self.was_connected = connected;
+
+        // Connected sessions may be freely resized/maximized and the remote
+        // picture scales with the window; home pages return to the fixed sheet.
+        let viewport_fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        if connected != self.window_session_mode {
+            if connected {
+                self.window_session_mode = true;
+                Self::apply_session_window_mode(ctx, true);
+            } else if !self.fullscreen && !viewport_fullscreen {
+                self.window_session_mode = false;
+                Self::apply_session_window_mode(ctx, false);
+            }
+        }
+
+        if connected {
+            if self.session_started.is_none() {
+                self.session_started = Some(Instant::now());
+            }
+            if self.screenshot.is_some() && !self.screenshot_connected_applied {
+                self.screenshot_connected_applied = true;
+                if let Some(size) = self.screenshot_size {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                }
+                match self.screenshot_open.as_deref() {
+                    Some("control") => self.show_control_center = true,
+                    Some("stats") => self.show_net_stats = true,
+                    Some(value) if value.starts_with("control:") => {
+                        self.show_control_center = true;
+                        self.control_submenu = match &value["control:".len()..] {
+                            "display" => Some(ControlSubmenu::Display),
+                            "quality" => Some(ControlSubmenu::Quality),
+                            "window" => Some(ControlSubmenu::Window),
+                            "sound" => Some(ControlSubmenu::Sound),
+                            "peripherals" => Some(ControlSubmenu::Peripherals),
+                            "tools" => Some(ControlSubmenu::Tools),
+                            "more" => Some(ControlSubmenu::More),
+                            _ => None,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.session_started = None;
+        }
 
         if matches!(status, ControlStatus::Idle) {
             self.conn = None;
@@ -530,8 +739,16 @@ impl eframe::App for App {
                 self.frame_gen_seen = frame_gen;
             }
             self.update_fps();
+            self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
-                self.handle_session_input(ctx, host_pending || self.view_only || self.show_control_center, platform);
+                let input_blocked = host_pending
+                    || self.view_only
+                    || self.show_control_center
+                    || self.show_net_stats;
+                if !input_blocked {
+                    self.handle_local_shortcuts(ctx);
+                }
+                self.handle_session_input(ctx, input_blocked, platform);
                 let (clipboard_error, audio_error, audio_remote_error) = {
                     let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     (

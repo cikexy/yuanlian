@@ -25,20 +25,9 @@ impl App {
         main_panel(ctx, |ui| {
             page_body(ui, heading, |ui| {
                 self.ui_host_alerts(ui, rt, cfg);
-                let gap = 16.0;
-                let left = ((ui.available_width() - gap) * 0.63).max(440.0);
-                let right = (ui.available_width() - gap - left).max(250.0);
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(left);
-                        action = self.ui_device_list(ui);
-                    });
-                    ui.add_space(gap - 8.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(right);
-                        self.ui_add_device_card(ui, cfg);
-                    });
-                });
+                action = self.ui_device_list(ui);
+                ui.add_space(12.0);
+                self.ui_add_device_card(ui, cfg);
             });
         });
 
@@ -110,7 +99,7 @@ impl App {
             ui.add_space(12.0);
 
             if visible_total == 0 {
-                ui.add_space(26.0);
+                ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
                     ui.painter().circle_filled(rect.center(), 26.0, ACCENT_SOFT);
@@ -125,7 +114,7 @@ impl App {
                     ui.add_space(10.0);
                     ui.label(title(if favorites_only { "还没有收藏的设备" } else { "还没有保存的设备" }, 14.5));
                 });
-                ui.add_space(30.0);
+                ui.add_space(6.0);
             } else if devices.is_empty() {
                 ui.add_space(16.0);
                 ui.vertical_centered(|ui| {
@@ -228,7 +217,7 @@ impl App {
     fn ui_add_device_card(&mut self, ui: &mut Ui, cfg: &Config) {
         card(ui, |ui| {
             ui.label(title("添加设备", 16.0));
-            ui.add_space(14.0);
+            ui.add_space(8.0);
 
             ui.label(RichText::new("设备 ID").size(12.5).color(DIM));
             ui.add_space(2.0);
@@ -253,7 +242,7 @@ impl App {
                 };
                 ui.add(Label::new(RichText::new(hint).size(11.0).color(WARN)).wrap());
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.label(RichText::new("备注名（可选）").size(12.5).color(DIM));
             ui.add_space(2.0);
             ui.add(
@@ -267,7 +256,7 @@ impl App {
                 ui.add_space(8.0);
                 error_banner(ui, error);
             }
-            ui.add_space(14.0);
+            ui.add_space(12.0);
             if primary_button(ui, "保存到设备列表", 40.0).clicked() {
                 self.save_manual_device(cfg);
             }

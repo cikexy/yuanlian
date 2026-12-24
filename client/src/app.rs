@@ -65,6 +65,18 @@ pub enum HomeTab {
     Settings,
 }
 
+/// Category submenus inside the in-session "控制中心" dropdown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlSubmenu {
+    Display,
+    Quality,
+    Window,
+    Sound,
+    Peripherals,
+    Tools,
+    More,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
@@ -125,6 +137,8 @@ pub struct App {
     view_only: bool,
     remote_copy: Option<Instant>,
     show_control_center: bool,
+    control_submenu: Option<ControlSubmenu>,
+    show_net_stats: bool,
     audio_error_shown: Option<String>,
 
     // Remote session
@@ -136,6 +150,12 @@ pub struct App {
     fps: f32,
     fps_frames: u32,
     fps_window_start: Instant,
+    session_started: Option<Instant>,
+    bandwidth_mbps: f32,
+    bw_bytes_seen: u64,
+    bw_window_start: Instant,
+    /// True once the window has been switched to the free/resizable session size mode.
+    window_session_mode: bool,
 
     // Remote input
     input: InputTracker,
@@ -146,6 +166,9 @@ pub struct App {
 
     // Debug helper: `YUANLIAN_SCREENSHOT=<png path>` renders the UI, saves a screenshot and exits.
     screenshot: Option<ScreenshotJob>,
+    screenshot_open: Option<String>,
+    screenshot_size: Option<Vec2>,
+    screenshot_connected_applied: bool,
 }
 
 pub struct ScreenshotJob {
@@ -173,10 +196,11 @@ impl App {
         let cfg = host.config_snapshot();
         crate::autostart::refresh_if_enabled();
         let autostart_enabled = crate::autostart::is_enabled();
-        let initial_tab = match std::env::var("YUANLIAN_SCREENSHOT_TAB").as_deref() {
-            Ok("settings") => HomeTab::Settings,
-            Ok("devices") => HomeTab::Devices,
-            _ => HomeTab::Remote,
+        let (initial_tab, initial_favorites) = match std::env::var("YUANLIAN_SCREENSHOT_TAB").as_deref() {
+            Ok("settings") => (HomeTab::Settings, false),
+            Ok("devices") => (HomeTab::Devices, false),
+            Ok("favorites") => (HomeTab::Devices, true),
+            _ => (HomeTab::Remote, false),
         };
         let mut app = Self {
             rt,
@@ -210,10 +234,12 @@ impl App {
             device_form_error: None,
             device_search: String::new(),
             show_about: false,
-            favorites_only: false,
+            favorites_only: initial_favorites,
             view_only: false,
             remote_copy: None,
             show_control_center: false,
+            control_submenu: None,
+            show_net_stats: false,
             audio_error_shown: None,
             texture: None,
             frame_gen_seen: 0,
@@ -223,11 +249,22 @@ impl App {
             fps: 0.0,
             fps_frames: 0,
             fps_window_start: Instant::now(),
+            session_started: None,
+            bandwidth_mbps: 0.0,
+            bw_bytes_seen: 0,
+            bw_window_start: Instant::now(),
+            window_session_mode: false,
             input: InputTracker::default(),
             text_focus: false,
             text_input: String::new(),
             toast: None,
             screenshot: ui::screenshot_job_from_env(),
+            screenshot_open: std::env::var("YUANLIAN_SCREENSHOT_OPEN").ok(),
+            screenshot_size: std::env::var("YUANLIAN_SCREENSHOT_SIZE").ok().and_then(|value| {
+                let (w, h) = value.split_once('x')?;
+                Some(Vec2::new(w.trim().parse().ok()?, h.trim().parse().ok()?))
+            }),
+            screenshot_connected_applied: false,
         };
         app.refresh_monitors();
 
@@ -347,6 +384,24 @@ impl App {
         self.fps = 0.0;
         self.fps_frames = 0;
         self.fps_window_start = Instant::now();
+        self.bandwidth_mbps = 0.0;
+        self.bw_bytes_seen = 0;
+        self.bw_window_start = Instant::now();
+    }
+
+    /// Samples received bytes once per second for the network-details panel.
+    fn update_bandwidth(&mut self) {
+        let recv = self.shared.lock().unwrap_or_else(|e| e.into_inner()).recv_bytes;
+        if recv < self.bw_bytes_seen {
+            self.bw_bytes_seen = recv;
+        }
+        let elapsed = self.bw_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let delta = recv.saturating_sub(self.bw_bytes_seen);
+            self.bandwidth_mbps = delta as f32 * 8.0 / elapsed.as_secs_f32() / 1_000_000.0;
+            self.bw_bytes_seen = recv;
+            self.bw_window_start = Instant::now();
+        }
     }
 
     fn begin_connect(&mut self, ctx: &Context) {
@@ -379,7 +434,10 @@ impl App {
         self.view_only = false;
         self.remote_copy = None;
         self.show_control_center = false;
+        self.control_submenu = None;
+        self.show_net_stats = false;
         self.audio_error_shown = None;
+        self.session_started = None;
         self.conn = None;
         let mut stale = Vec::new();
         self.input.release_all(&mut stale);
@@ -432,7 +490,10 @@ impl App {
         self.text_input.clear();
         self.form_error = None;
         self.show_control_center = false;
+        self.control_submenu = None;
+        self.show_net_stats = false;
         self.audio_error_shown = None;
+        self.session_started = None;
         self.tab = HomeTab::Remote;
         if self.fullscreen {
             self.fullscreen = false;
@@ -495,7 +556,36 @@ impl App {
         self.text_input.clear();
     }
 
-    fn apply_frame(&mut self, ctx: &Context, frame: Arc<FrameImage>) {
+    /// Switches the native window between the fixed home size (1080×690,
+/// non-resizable, no maximize button) and the freely resizable session window.
+fn apply_session_window_mode(ctx: &Context, active: bool) {
+    if active {
+        ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::new(
+            f32::INFINITY,
+            f32::INFINITY,
+        )));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(720.0, 480.0)));
+        ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+            close: true,
+            minimized: true,
+            maximize: true,
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+    } else {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::new(1080.0, 690.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1080.0, 690.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1080.0, 690.0)));
+        ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+            close: true,
+            minimized: true,
+            maximize: false,
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+    }
+}
+
+fn apply_frame(&mut self, ctx: &Context, frame: Arc<FrameImage>) {
         let size = [frame.width as usize, frame.height as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
         match &mut self.texture {
