@@ -22,38 +22,38 @@ pub fn configure_style(ctx: &Context) {
     let mut visuals = egui::Visuals::light();
     visuals.override_text_color = Some(TEXT);
     visuals.window_fill = CARD;
-    visuals.panel_fill = BG;
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.panel_fill = MAIN_BG;
+    visuals.window_stroke = Stroke::new(0.85_f32, BORDER);
+    visuals.window_corner_radius = CornerRadius::same(14);
     visuals.extreme_bg_color = INPUT_BG;
     visuals.faint_bg_color = BG;
-    visuals.selection.bg_fill = Color32::from_rgb(207, 224, 255);
-    visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT);
+    visuals.selection.bg_fill = Color32::from_rgb(204, 224, 255);
+    visuals.selection.stroke = Stroke::new(1.25_f32, ACCENT);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SOFT);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.inactive.weak_bg_fill = CARD;
-    visuals.widgets.inactive.bg_fill = TOPBAR_BG;
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 240, 255);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(232, 240, 255);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 243, 246);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(246, 247, 249);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(239, 241, 244);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(203, 208, 216));
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.25_f32, ACCENT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
     visuals.widgets.open = visuals.widgets.hovered;
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(12.0, 6.0);
-        style.spacing.interact_size.y = 34.0;
-        style.spacing.text_edit_width = 200.0;
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(14.0, 8.0);
+        style.spacing.interact_size.y = 38.0;
+        style.spacing.text_edit_width = 240.0;
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(24.0, crate::fonts::semibold_family())),
+            (TextStyle::Heading, FontId::new(20.0, crate::fonts::semibold_family())),
             (TextStyle::Body, FontId::proportional(14.0)),
             (TextStyle::Button, FontId::proportional(14.0)),
             (TextStyle::Small, FontId::proportional(12.0)),
-            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (TextStyle::Monospace, FontId::new(12.0, egui::FontFamily::Monospace)),
         ]
         .into();
     });
@@ -123,6 +123,13 @@ pub(super) enum Icon {
     WindowMaximize,
     WindowRestore,
     WindowClose,
+    Folder,
+    Info,
+    Shield,
+    VolumeOff,
+    Eye,
+    EyeOff,
+    Refresh,
 }
 
 pub(super) fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32, bg: Option<Color32>) {
@@ -401,43 +408,281 @@ pub(super) fn paint_icon_at(
             painter.line_segment([pt(-4.4, -4.4), pt(4.4, 4.4)], sw);
             painter.line_segment([pt(-4.4, 4.4), pt(4.4, -4.4)], sw);
         }
+        Icon::Folder => {
+            let sw = Stroke::new((1.55 * s).max(1.15), color);
+            painter.add(Shape::line(
+                vec![
+                    pt(-8.0, -6.2),
+                    pt(-3.0, -6.2),
+                    pt(-0.9, -3.9),
+                    pt(8.0, -3.9),
+                    pt(8.0, 6.4),
+                    pt(-8.0, 6.4),
+                    pt(-8.0, -6.2),
+                ],
+                sw,
+            ));
+            painter.line_segment([pt(-8.0, -0.4), pt(8.0, -0.4)], sw);
+        }
+        Icon::Info => {
+            let sw = Stroke::new((1.55 * s).max(1.15), color);
+            painter.circle_stroke(center, 7.8 * s, sw);
+            painter.line_segment([pt(0.0, -1.2), pt(0.0, 4.6)], Stroke::new((1.8 * s).max(1.2), color));
+            painter.circle_filled(pt(0.0, -4.4), 1.25 * s, color);
+        }
+        Icon::Shield => {
+            let sw = Stroke::new((1.55 * s).max(1.15), color);
+            painter.add(Shape::line(
+                vec![
+                    pt(0.0, -8.0),
+                    pt(6.4, -5.6),
+                    pt(6.4, -0.2),
+                    pt(5.0, 4.2),
+                    pt(0.0, 8.0),
+                    pt(-5.0, 4.2),
+                    pt(-6.4, -0.2),
+                    pt(-6.4, -5.6),
+                    pt(0.0, -8.0),
+                ],
+                sw,
+            ));
+        }
+        Icon::VolumeOff => {
+            let sw = Stroke::new((1.55 * s).max(1.15), color);
+            painter.rect_filled(rect(-8.4, -2.8, -4.4, 2.8), radius(1.0), color);
+            painter.add(Shape::convex_polygon(
+                vec![pt(-4.6, -2.8), pt(0.2, -6.6), pt(0.2, 6.6), pt(-4.6, 2.8)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([pt(3.0, -3.4), pt(8.2, 3.4)], sw);
+            painter.line_segment([pt(3.0, 3.4), pt(8.2, -3.4)], sw);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            let sw = Stroke::new((1.55 * s).max(1.15), color);
+            painter.add(Shape::line(
+                vec![
+                    pt(-8.4, 0.0),
+                    pt(-4.8, -4.2),
+                    pt(0.0, -5.6),
+                    pt(4.8, -4.2),
+                    pt(8.4, 0.0),
+                ],
+                sw,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pt(-8.4, 0.0),
+                    pt(-4.8, 4.2),
+                    pt(0.0, 5.6),
+                    pt(4.8, 4.2),
+                    pt(8.4, 0.0),
+                ],
+                sw,
+            ));
+            painter.circle_filled(center, 2.4 * s, color);
+            if matches!(icon, Icon::EyeOff) {
+                painter.line_segment([pt(-6.8, 6.8), pt(6.8, -6.8)], sw);
+            }
+        }
+        Icon::Refresh => {
+            let sw = Stroke::new((1.65 * s).max(1.15), color);
+            let arc = |start: f32, end: f32| -> Vec<Pos2> {
+                (0..=18)
+                    .map(|i| {
+                        let a = start + (i as f32 / 18.0) * (end - start);
+                        pt(a.cos() * 6.4, a.sin() * 6.4)
+                    })
+                    .collect()
+            };
+            painter.add(Shape::line(
+                arc(-std::f32::consts::FRAC_PI_2 - 1.4, -std::f32::consts::FRAC_PI_2 + 1.8),
+                sw,
+            ));
+            painter.add(Shape::line(
+                arc(std::f32::consts::FRAC_PI_2 - 1.4, std::f32::consts::FRAC_PI_2 + 1.8),
+                sw,
+            ));
+            painter.add(Shape::line(
+                vec![pt(4.2, -7.8), pt(6.9, -5.0), pt(3.8, -3.4)],
+                sw,
+            ));
+            painter.add(Shape::line(
+                vec![pt(-4.2, 7.8), pt(-6.9, 5.0), pt(-3.8, 3.4)],
+                sw,
+            ));
+        }
     }
 }
 
-/// Custom frameless-window control (minimize / maximize / restore / close),
-/// painted in the same vector style as the rest of the UI.
-pub(super) fn window_control_button(ui: &mut Ui, icon: Icon, height: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, height), Sense::click());
-    let hovered = response.hovered();
-    let is_close = matches!(icon, Icon::WindowClose);
-    if hovered {
-        ui.painter().rect_filled(
-            rect,
-            8.0,
-            if is_close {
-                Color32::from_rgb(253, 230, 230)
-            } else {
-                Color32::from_rgb(224, 232, 244)
-            },
-        );
-    }
-    let color = if is_close && hovered {
-        DANGER
-    } else if hovered {
-        TEXT
+/// Platform tile used in the sidebar and device lists: blue rounded square
+/// with a white Windows grid / Apple silhouette / monitor glyph.
+pub(super) fn platform_badge(ui: &mut Ui, platform: &str, size: f32, muted: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    platform_badge_at(ui.painter(), platform, rect.center(), size, muted);
+}
+
+pub(super) fn platform_badge_at(
+    painter: &Painter,
+    platform: &str,
+    center: Pos2,
+    size: f32,
+    muted: bool,
+) {
+    let tile = Rect::from_center_size(center, Vec2::splat(size));
+    let fill = if muted {
+        Color32::from_rgb(190, 195, 203)
     } else {
-        Color32::from_rgb(66, 76, 92)
+        ACCENT
     };
-    paint_icon_at(ui.painter(), icon, rect.center(), 14.0, color, None);
-    let tip = match icon {
-        Icon::WindowMinimize => "最小化",
-        Icon::WindowMaximize => "最大化",
-        Icon::WindowRestore => "还原",
-        _ => "关闭",
+    painter.rect_filled(tile, (size * 0.25).max(3.0), fill);
+    let s = size / 24.0;
+    let pt = |x: f32, y: f32| Pos2::new(center.x + x * s, center.y + y * s);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Rect::from_min_max(pt(x0, y0), pt(x1, y1))
     };
+    let paper = Color32::WHITE;
+    match platform {
+        "windows" => {
+            for (x0, y0, x1, y1) in [
+                (-7.2, -7.2, -0.8, -0.8),
+                (0.8, -7.2, 7.2, -0.8),
+                (-7.2, 0.8, -0.8, 7.2),
+                (0.8, 0.8, 7.2, 7.2),
+            ] {
+                painter.rect_filled(r(x0, y0, x1, y1), (1.2 * s).max(1.0), paper);
+            }
+        }
+        "macos" => {
+            // Stylised apple: body from overlapping circles, a leaf and a bite.
+            painter.circle_filled(pt(-2.5, 1.6), 4.6 * s, paper);
+            painter.circle_filled(pt(2.5, 1.6), 4.6 * s, paper);
+            painter.circle_filled(pt(0.0, 4.0), 4.6 * s, paper);
+            painter.circle_filled(pt(-2.0, -2.0), 4.4 * s, paper);
+            painter.circle_filled(pt(2.0, -2.0), 4.4 * s, paper);
+            let leaf = vec![
+                pt(0.2, -4.4),
+                pt(2.8, -8.0),
+                pt(5.2, -7.4),
+                pt(3.4, -4.4),
+            ];
+            painter.add(Shape::convex_polygon(leaf, paper, Stroke::NONE));
+            painter.circle_filled(pt(6.6, 0.8), 2.6 * s, fill);
+        }
+        _ => {
+            // Linux / unknown: monitor outline.
+            let sw = Stroke::new((1.8 * s).max(1.2), paper);
+            painter.rect_stroke(r(-7.4, -6.0, 7.4, 3.4), (1.8 * s).max(1.0) as u8, sw, StrokeKind::Inside);
+            painter.line_segment([pt(0.0, 3.4), pt(0.0, 6.4)], sw);
+            painter.line_segment([pt(-4.2, 7.0), pt(4.2, 7.0)], sw);
+        }
+    }
+}
+
+/// macOS-style traffic-light window buttons drawn at the top-left of the
+/// custom title bar (red = close, yellow = minimize, green = maximize/restore).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrafficAction {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+pub(super) fn traffic_lights(
+    ui: &mut Ui,
+    height: f32,
+    maximize_enabled: bool,
+    maximized: bool,
+) -> Option<TrafficAction> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (index, kind) in [
+            TrafficAction::Close,
+            TrafficAction::Minimize,
+            TrafficAction::Maximize,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let enabled = kind != TrafficAction::Maximize || maximize_enabled;
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(15.0, height), Sense::click());
+            let center = rect.center();
+            let hovered = enabled && response.hovered();
+            let base = match kind {
+                TrafficAction::Close => Color32::from_rgb(255, 95, 87),
+                TrafficAction::Minimize => Color32::from_rgb(254, 188, 46),
+                TrafficAction::Maximize => {
+                    if maximize_enabled {
+                        Color32::from_rgb(40, 200, 64)
+                    } else {
+                        Color32::from_rgb(205, 209, 216)
+                    }
+                }
+            };
+            ui.painter().circle_filled(center, 6.0, base);
+            if hovered {
+                let ink = Color32::from_rgb(70, 45, 28);
+                let (icon, size) = match kind {
+                    TrafficAction::Close => (Icon::WindowClose, 8.5),
+                    TrafficAction::Minimize => (Icon::WindowMinimize, 8.5),
+                    TrafficAction::Maximize => {
+                        if maximized {
+                            (Icon::WindowRestore, 8.5)
+                        } else {
+                            (Icon::WindowMaximize, 8.5)
+                        }
+                    }
+                };
+                paint_icon_at(ui.painter(), icon, center, size, ink, None);
+            }
+            if enabled {
+                let tip = match kind {
+                    TrafficAction::Close => "关闭",
+                    TrafficAction::Minimize => "最小化",
+                    TrafficAction::Maximize => {
+                        if !maximize_enabled {
+                            "最大化（连接后可调整窗口）"
+                        } else if maximized {
+                            "还原"
+                        } else {
+                            "最大化"
+                        }
+                    }
+                };
+                let response = response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                if response.clicked() {
+                    clicked = Some(kind);
+                }
+            } else if kind == TrafficAction::Maximize {
+                let _ = response.on_hover_text("最大化（连接后可调整窗口）");
+            }
+            let _ = index;
+        }
+    });
+    clicked
+}
+
+/// Square ghost icon button used in headers, cards and toolbars.
+pub(super) fn icon_button(ui: &mut Ui, icon: Icon, size: f32, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, 8.0, TOOLBAR_HOVER);
+    }
+    paint_icon_at(
+        ui.painter(),
+        icon,
+        rect.center(),
+        (size * 0.52).clamp(14.0, 19.0),
+        if hovered { TEXT } else { MUTED },
+        None,
+    );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+        .on_hover_text(tooltip)
 }
 
 pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
@@ -447,31 +692,36 @@ pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
 
 pub(super) fn primary_button(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
     let width = ui.available_width();
-    ui.add_sized(
-        Vec2::new(width, height),
-        Button::new(RichText::new(label).size(15.0).strong().color(ON_ACCENT))
-            .fill(ACCENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(11),
+    ui.add(
+        Button::new(
+            RichText::new(label)
+                .size(14.5)
+                .family(crate::fonts::semibold_family())
+                .color(ON_ACCENT),
+        )
+        .fill(ACCENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(255)
+        .min_size(Vec2::new(width, height)),
     )
 }
 
 pub(super) fn secondary_button(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
     let width = ui.available_width();
-    ui.add_sized(
-        Vec2::new(width, height),
+    ui.add(
         Button::new(RichText::new(label).size(14.0).color(TEXT))
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(10),
+            .corner_radius(255)
+            .min_size(Vec2::new(width, height)),
     )
 }
 
 pub(super) fn error_banner(ui: &mut Ui, text: &str) {
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 22))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 90)))
-        .corner_radius(9)
+        .fill(Color32::from_rgba_unmultiplied(229, 72, 77, 20))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(229, 72, 77, 70)))
+        .corner_radius(10)
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.add(Label::new(RichText::new(text).size(12.5).color(DANGER)).wrap());

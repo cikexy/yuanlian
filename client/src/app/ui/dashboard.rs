@@ -1,7 +1,7 @@
 use super::*;
 
 use eframe::egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText,
+    Align, Button, CentralPanel, Color32, Frame, Label, Layout, Margin, RichText,
     ScrollArea, Shadow, Stroke, TextEdit, Ui,
 };
 
@@ -12,90 +12,89 @@ use crate::host_state::{
 use crate::host_ops;
 use crate::protocol;
 
-/// Rounded card used for every panel inside the main sheet (UU Remote style:
-/// white fill, hairline border and a very soft shadow).
+/// OpenRemote-style content card: pure white surface, hairline border, 14 px
+/// radius, 24 px padding and only a whisper of shadow.
 pub(super) fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(10)
+        .stroke(Stroke::new(0.85_f32, BORDER))
+        .corner_radius(14)
         .shadow(Shadow {
             offset: [0, 2],
-            blur: 10,
+            blur: 12,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(31, 56, 110, 14),
+            color: Color32::from_rgba_unmultiplied(16, 24, 40, 12),
         })
-        .inner_margin(Margin::symmetric(24, 20))
+        .inner_margin(Margin::same(24))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
         });
 }
 
-/// Divider that spans the full card width (edge to edge) like UU's cards,
-/// even though the card body is inset by its 24 px inner margin.
+/// Hairline divider spanning the card's inner content width.
 pub(super) fn card_rule(ui: &mut Ui) {
-    let content = ui.max_rect();
-    let top = ui.cursor().top();
-    let rect = egui::Rect::from_min_size(
-        Pos2::new(content.left() - 24.0, top),
-        Vec2::new(content.width() + 48.0, 1.0),
-    );
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, BORDER_SOFT);
-    ui.add_space(1.0);
 }
 
-/// Small link-style text button (no frame) in the accent colour.
+/// Small ghost/link text button in the accent colour.
 pub(super) fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(Button::new(RichText::new(text).size(12.5).color(ACCENT)).frame(false))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(
+        Button::new(
+            RichText::new(text)
+                .size(13.0)
+                .family(crate::fonts::semibold_family())
+                .color(ACCENT),
+        )
+        .frame(false),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Main content sheet: the window/ sidebar colour stays visible as a thin
-/// gutter around a near-white rounded panel, matching UU Remote's layout.
+/// Main content surface: flat white area to the right of the grey sidebar,
+/// matching OpenRemote's desktop layout (no tinted rounded sheet).
 pub(super) fn main_panel(ctx: &Context, add: impl FnOnce(&mut Ui)) {
     CentralPanel::default()
-        .frame(Frame::NONE.fill(BG).inner_margin(Margin {
-            left: 0,
-            right: 12,
-            top: 8,
-            bottom: 12,
-        }))
+        .frame(Frame::NONE.fill(MAIN_BG))
         .show(ctx, |ui| {
-            let rect = ui.max_rect();
-            ui.painter().rect_filled(rect, CornerRadius::same(14), MAIN_BG);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                add(ui);
-            });
+            add(ui);
         });
 }
 
-/// Scrollable page body inside a main sheet with the UU-like page heading.
+/// Scrollable page body: centred column up to 980 px wide with 32 px page
+/// padding, white background. The page title lives in the top bar.
 pub(super) fn page_body(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
     ScrollArea::vertical()
         .id_salt(("page", heading))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             centered(ui, |ui| {
-                ui.add_space(24.0);
-                ui.label(title(heading, 26.0));
-                ui.add_space(16.0);
+                ui.add_space(28.0);
                 add(ui);
-                ui.add_space(20.0);
+                ui.add_space(48.0);
             });
         });
 }
 
 fn toggle(ui: &mut Ui, on: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
+    let (r, response) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
     ui.painter().rect_filled(
         r,
         r.height() / 2.0,
-        if on { ACCENT } else { Color32::from_rgb(196, 203, 214) },
+        if on {
+            ACCENT
+        } else {
+            Color32::from_rgb(208, 212, 219)
+        },
     );
-    let knob_x = if on { r.right() - 12.0 } else { r.left() + 12.0 };
-    ui.painter().circle_filled(Pos2::new(knob_x, r.center().y), 9.0, CARD);
+    let knob_x = if on {
+        r.right() - 13.0
+    } else {
+        r.left() + 13.0
+    };
+    ui.painter().circle_filled(Pos2::new(knob_x, r.center().y), 10.0, CARD);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -114,7 +113,7 @@ impl App {
     fn local_device(&mut self, ui: &mut Ui, ctx: &Context, rt: &Runtime, cfg: &Config) {
         // ---- card header: title + allow-assistance toggle
         ui.horizontal(|ui| {
-            ui.label(title("本设备", 17.5));
+            ui.label(title("本设备", 20.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let toggle_response = toggle(ui, cfg.allow_assistance)
                     .on_hover_text("关闭将断开当前被控会话，仍可协助其他设备");
@@ -124,25 +123,29 @@ impl App {
                     }
                     self.show_local_password = false;
                 }
-                ui.add_space(2.0);
-                ui.label(RichText::new("允许他人远程协助").size(13.5).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("允许他人远程协助").size(14.0).color(TEXT));
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         card_rule(ui);
-        ui.add_space(18.0);
+        ui.add_space(8.0);
 
         if !cfg.allow_assistance {
-            ui.label(RichText::new("已关闭远程协助，本机不会接收他人的连接请求。").size(13.0).color(MUTED));
+            ui.label(
+                RichText::new("已关闭远程协助，本机不会接收他人的连接请求。")
+                    .size(14.0)
+                    .color(MUTED),
+            );
             return;
         }
         if !rt.online || cfg.id.is_none() {
             ui.label(
                 RichText::new(rt.last_error.as_deref().unwrap_or("正在连接中继服务器…"))
-                    .size(13.0)
+                    .size(14.0)
                     .color(WARN),
             );
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             if link_button(ui, "前往设置检查中继服务器").clicked() {
                 self.tab = HomeTab::Settings;
             }
@@ -151,52 +154,79 @@ impl App {
         let id = protocol::format_device_id(cfg.id.as_deref().unwrap_or_default());
         let fixed = cfg.custom_password.is_some();
         let busy = rt.connected.is_some();
-        let available = ui.available_width();
+        let inner_w = ui.available_width();
+        let left_w = ((inner_w - 16.0) * 5.0 / 11.0).max(240.0);
+        let right_w = (inner_w - 16.0 - left_w).max(220.0);
 
-        ui.horizontal(|ui| {
-            // ---- device ID column
+        // Row 1: device ID column and verification-code column (OpenRemote's
+        // medium-width card layout: labels on top, 32 px display values below).
+        ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(236.0);
-                ui.label(RichText::new("本设备 ID").size(12.5).color(DIM));
-                ui.add_space(4.0);
+                ui.set_width(left_w);
+                ui.label(RichText::new("本设备 ID").size(13.0).color(MUTED));
                 let id_response = ui.add(
-                    Label::new(title(&id, 25.0))
+                    Label::new(title(&id, 32.0).extra_letter_spacing(1.0))
                         .sense(Sense::click())
                         .truncate(),
                 );
-                if id_response.clone().on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("点击复制 ID").clicked() {
-                    ctx.copy_text(id.clone());
-                    self.toast("设备 ID 已复制", false);
-                }
-                ui.add_space(4.0);
-                if link_button(ui, "复制 ID").clicked() {
+                if id_response
+                    .clone()
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("点击复制 ID")
+                    .clicked()
+                {
                     ctx.copy_text(id.clone());
                     self.toast("设备 ID 已复制", false);
                 }
             });
-
-            // ---- verification code column
+            ui.add_space(16.0);
             ui.vertical(|ui| {
-                ui.set_width((available - 236.0 - 128.0).max(260.0));
+                ui.set_width(right_w);
+                let method = if fixed { "固定验证码" } else { "仅使用临时验证码" };
+                let verify_popup = Id::new("verify_method_popup");
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("验证方式：").size(12.5).color(DIM));
-                    let method = if fixed { "自定义固定验证码" } else { "仅使用临时验证码" };
-                    let verify_popup = Id::new("verify_method_popup");
-                    let method_resp = ui.add_enabled(
-                        !busy,
-                        Label::new(RichText::new(method).size(12.5).color(MUTED))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_text("点击切换验证方式");
-                    paint_icon_at(
-                        ui.painter(),
-                        Icon::ChevronDown,
-                        Pos2::new(method_resp.rect.right() + 10.0, method_resp.rect.center().y + 1.0),
-                        13.0,
-                        MUTED,
-                        None,
-                    );
-                    ui.add_space(14.0);
+                    ui.label(RichText::new("验证方式：").size(13.0).color(MUTED));
+                    ui.add_space(2.0);
+                    let select_rect = Frame::NONE
+                        .fill(CARD)
+                        .stroke(Stroke::new(0.85_f32, BORDER))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(168.0, 20.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(method).size(13.0).color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(14.0),
+                                        Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui,
+                                        Icon::ChevronDown,
+                                        r.center(),
+                                        12.0,
+                                        if busy { DIM } else { MUTED },
+                                        None,
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .rect;
+                    let method_resp = ui
+                        .interact(
+                            select_rect,
+                            ui.id().with("verify_method_select"),
+                            if busy { Sense::hover() } else { Sense::click() },
+                        )
+                        .on_hover_cursor(if busy {
+                            egui::CursorIcon::Default
+                        } else {
+                            egui::CursorIcon::PointingHand
+                        })
+                        .on_hover_text("点击切换验证方式");
                     if method_resp.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(verify_popup));
                     }
@@ -207,7 +237,7 @@ impl App {
                             &method_resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                ui.set_min_width(176.0);
+                                ui.set_min_width(188.0);
                                 if ui.button("复制验证码").clicked() {
                                     ctx.copy_text(rt.password.clone());
                                     self.toast("验证码已复制", false);
@@ -218,7 +248,11 @@ impl App {
                                     ui.close_menu();
                                 }
                                 if ui
-                                    .button(if fixed { "修改或取消固定验证码" } else { "设置固定验证码" })
+                                    .button(if fixed {
+                                        "修改或取消固定验证码"
+                                    } else {
+                                        "设置固定验证码"
+                                    })
                                     .clicked()
                                 {
                                     self.tab = HomeTab::Settings;
@@ -228,53 +262,77 @@ impl App {
                         );
                     }
                 });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let show = self.show_local_password && !busy;
-                    let value = if show { rt.password.as_str() } else { "••••••••" };
-                    ui.add(
-                        Label::new(
-                            title(value, 23.0)
-                                .color(if show { ACCENT } else { TEXT })
-                                .extra_letter_spacing(if show { 0.6 } else { 1.8 }),
-                        )
-                        .truncate(),
-                    );
-                    ui.add_space(2.0);
-                    let toggle_label = if show { "隐藏" } else { "显示" };
-                    let response = ui.add_enabled(
-                        !busy,
-                        Button::new(RichText::new(toggle_label).size(12.5).color(ACCENT)).frame(false),
-                    );
-                    if response.clicked() {
-                        self.show_local_password = !show;
-                    }
-                });
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(if fixed {
-                        "自定义验证码长期有效，可在设置中修改"
-                    } else {
-                        "每次远程协助结束后自动刷新"
-                    })
-                    .size(12.0)
-                    .color(DIM),
+                let show = self.show_local_password && !busy;
+                let value = if show { rt.password.as_str() } else { "••••••••" };
+                ui.add(
+                    Label::new(
+                        title(value, 32.0)
+                            .color(if show { ACCENT } else { TEXT })
+                            .extra_letter_spacing(if show { 1.0 } else { 2.0 }),
+                    )
+                    .truncate(),
                 );
             });
+        });
 
-            // ---- share button
+        ui.add_space(8.0);
+        let note = if fixed {
+            "自定义验证码长期有效，可在设置中修改"
+        } else {
+            "每次远程协助结束后自动刷新"
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(note).size(12.0).color(DIM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let share = ui.add(
-                    Button::new(RichText::new("复制并分享").size(13.5).color(TEXT))
+                    Button::new(RichText::new("复制并分享").size(13.0).color(TEXT))
                         .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(8)
-                        .min_size(Vec2::new(112.0, 38.0)),
+                        .stroke(Stroke::new(0.85_f32, BORDER))
+                        .corner_radius(255)
+                        .min_size(Vec2::new(0.0, 32.0)),
                 );
                 if share.clicked() {
                     ctx.copy_text(format!("远联设备 ID：{id}\n验证码：{}", rt.password));
                     self.toast("已复制设备 ID 和验证码，请仅分享给信任的人", false);
                 }
+                let gear = icon_button(ui, Icon::Settings, 32.0, "验证码与远程协助设置");
+                if gear.clicked() {
+                    self.tab = HomeTab::Settings;
+                }
+                let refresh_tip = if fixed {
+                    "固定验证码请在设置中修改"
+                } else {
+                    "立即刷新临时验证码"
+                };
+                let refresh = icon_button(ui, Icon::Refresh, 32.0, refresh_tip);
+                if refresh.clicked() && !busy {
+                    if fixed {
+                        self.tab = HomeTab::Settings;
+                    } else {
+                        host_ops::regenerate_password(&self.host);
+                        self.show_local_password = false;
+                        self.toast("验证码已刷新", false);
+                    }
+                }
+                let eye_tip = if self.show_local_password {
+                    "隐藏验证码"
+                } else {
+                    "显示验证码"
+                };
+                let eye = icon_button(
+                    ui,
+                    if self.show_local_password {
+                        Icon::EyeOff
+                    } else {
+                        Icon::Eye
+                    },
+                    32.0,
+                    eye_tip,
+                );
+                if eye.clicked() && !busy {
+                    self.show_local_password = !self.show_local_password;
+                }
+                ui.add_space(2.0);
             });
         });
     }
@@ -314,173 +372,248 @@ impl App {
     }
 
     fn partner_device(&mut self, ui: &mut Ui, ctx: &Context) {
-        ui.label(title("远控伙伴设备", 17.5));
-        ui.add_space(3.0);
+        let mut paste_clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(title("远控伙伴设备", 20.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new("粘贴分享信息")
+                                .size(13.0)
+                                .family(crate::fonts::semibold_family())
+                                .color(ACCENT),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    paste_clicked = true;
+                }
+            });
+        });
         ui.label(
-            RichText::new("输入伙伴的设备 ID 和连接验证码，或粘贴对方分享的连接信息。")
-                .size(12.5)
+            RichText::new("通过其他设备的【设备 ID】及【设备验证码】启动远程控制")
+                .size(13.0)
                 .color(MUTED),
         );
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         card_rule(ui);
-        ui.add_space(18.0);
+        ui.add_space(8.0);
+        if paste_clicked {
+            self.paste_shared_invite(ctx);
+        }
 
         let remembered = !self.password.is_empty()
             && protocol::valid_device_id(&self.device_id).is_some_and(|id| {
                 self.host.history.password_for(&id).as_deref() == Some(self.password.as_str())
             });
 
-        let gap = 12.0;
-        let button_width = 112.0;
-        let field_width = ((ui.available_width() - gap * 2.0 - button_width) / 2.0).max(140.0);
-        let input_height = 40.0;
+        let gap = 16.0;
+        let inner_w = ui.available_width();
+        let field_w = ((inner_w - gap) * 0.5).max(200.0);
         let mut submit = false;
-        let mut paste_clicked = false;
+        let mut view_only = false;
         let mut toggle_show = false;
 
-        // ---- labels row: three columns matching the inputs and button below
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(
-                Vec2::new(field_width, 20.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(field_width);
-                    ui.label(RichText::new("伙伴的设备 ID").size(12.5).color(DIM));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(Button::new(RichText::new("粘贴分享信息").size(12.0).color(ACCENT)).frame(false))
-                            .clicked()
-                        {
-                            paste_clicked = true;
+        // Two input columns with equal-height label rows and 38 px fields.
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(field_w);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(field_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("伙伴的设备 ID").size(14.0).color(TEXT));
+                    },
+                );
+                let resp = ui.add(
+                    TextEdit::singleline(&mut self.device_id)
+                        .hint_text("请输入设备 ID")
+                        .desired_width(f32::INFINITY)
+                        .min_size(Vec2::new(field_w, 38.0))
+                        .margin(Margin {
+                            left: 36,
+                            right: 12,
+                            top: 9,
+                            bottom: 9,
+                        }),
+                );
+                paint_icon_at(
+                    ui.painter(),
+                    Icon::Monitor,
+                    Pos2::new(resp.rect.left() - 18.0, resp.rect.center().y),
+                    16.0,
+                    DIM,
+                    None,
+                );
+                if resp.changed() {
+                    self.form_error = None;
+                    let previous = protocol::valid_device_id(&self.device_id);
+                    let mut raw = self.device_id.clone();
+                    let mut from_invite = false;
+                    if let Some((id, password)) = parse_invite(&raw) {
+                        self.password = password;
+                        raw = id;
+                        from_invite = true;
+                    }
+                    self.device_id = protocol::format_device_id(&raw);
+                    if !from_invite {
+                        let current = protocol::valid_device_id(&self.device_id);
+                        if current != previous {
+                            self.password = current
+                                .as_deref()
+                                .and_then(|id| self.host.history.password_for(id))
+                                .unwrap_or_default();
                         }
-                    });
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(field_width, 20.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(field_width);
-                    ui.label(RichText::new("连接验证码").size(12.5).color(DIM));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.show_password { "隐藏" } else { "显示" };
-                        if ui
-                            .add(Button::new(RichText::new(label).size(12.0).color(ACCENT)).frame(false))
-                            .clicked()
-                        {
-                            toggle_show = true;
-                        }
-                    });
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(button_width, 20.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(button_width);
-                },
-            );
+                    }
+                    if let Some(mut state) = TextEdit::load_state(ctx, resp.id) {
+                        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(
+                            self.device_id.chars().count(),
+                        ))));
+                        state.store(ctx, resp.id);
+                    }
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    ctx.memory_mut(|m| m.request_focus(password_id()));
+                }
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(field_w);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(field_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("设备验证码").size(14.0).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let label = if self.show_password { "隐藏" } else { "显示" };
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(label).size(12.5).color(ACCENT))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                toggle_show = true;
+                            }
+                        });
+                    },
+                );
+                let pw = ui.add(
+                    TextEdit::singleline(&mut self.password)
+                        .id(password_id())
+                        .password(!self.show_password)
+                        .hint_text("请输入设备验证码")
+                        .desired_width(f32::INFINITY)
+                        .char_limit(64)
+                        .min_size(Vec2::new(field_w, 38.0))
+                        .margin(Margin {
+                            left: 36,
+                            right: 12,
+                            top: 9,
+                            bottom: 9,
+                        }),
+                );
+                paint_icon_at(
+                    ui.painter(),
+                    Icon::Shield,
+                    Pos2::new(pw.rect.left() - 18.0, pw.rect.center().y),
+                    16.0,
+                    DIM,
+                    None,
+                );
+                if pw.changed() {
+                    self.form_error = None;
+                }
+                submit = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
         });
         if toggle_show {
             self.show_password = !self.show_password;
         }
-        if paste_clicked {
-            self.paste_shared_invite(ctx);
-        }
-        ui.add_space(5.0);
 
-        // ---- inputs + connect button: one row, identical outer height, so the
-        // button's top and bottom edges line up exactly with the input boxes.
+        ui.add_space(16.0);
+        let ready =
+            protocol::valid_device_id(&self.device_id).is_some() && !self.password.is_empty();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-
-            // partner device ID
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.device_id)
-                    .hint_text("输入 9 位设备 ID")
-                    .desired_width(field_width - 24.0)
-                    .min_size(Vec2::new(field_width, input_height))
-                    .margin(Margin::symmetric(12, 10)),
+            let connect = ui.add(
+                Button::new(
+                    RichText::new("连接")
+                        .size(14.0)
+                        .family(crate::fonts::semibold_family())
+                        .color(ON_ACCENT),
+                )
+                .fill(if ready {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(158, 190, 248)
+                })
+                .stroke(Stroke::NONE)
+                .corner_radius(255)
+                .min_size(Vec2::new(76.0, 38.0)),
             );
-            if resp.changed() {
-                self.form_error = None;
-                let previous = protocol::valid_device_id(&self.device_id);
-                let mut raw = self.device_id.clone();
-                let mut from_invite = false;
-                if let Some((id, password)) = parse_invite(&raw) {
-                    self.password = password;
-                    raw = id;
-                    from_invite = true;
-                }
-                self.device_id = protocol::format_device_id(&raw);
-                if !from_invite {
-                    let current = protocol::valid_device_id(&self.device_id);
-                    if current != previous {
-                        // Switching to another device: fill in its remembered password
-                        // (or clear the previous device's password).
-                        self.password = current
-                            .as_deref()
-                            .and_then(|id| self.host.history.password_for(id))
-                            .unwrap_or_default();
+            if connect.clicked() && ready {
+                submit = true;
+            }
+            ui.add_space(8.0);
+            let view = ui.add(
+                Button::new(
+                    RichText::new("观看模式")
+                        .size(14.0)
+                        .color(if ready { TEXT } else { DIM }),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(0.85_f32, BORDER))
+                .corner_radius(255)
+                .min_size(Vec2::new(96.0, 38.0)),
+            )
+            .on_hover_text("连接后只看画面，不向对方发送键鼠和文字输入");
+            if view.clicked() && ready {
+                view_only = true;
+                submit = true;
+            }
+            ui.add_space(4.0);
+            let star = icon_button(ui, Icon::Star, 36.0, "收藏该设备");
+            if star.clicked() {
+                if let Some(id) = protocol::valid_device_id(&self.device_id) {
+                    if self.host.history.device(&id).is_none() {
+                        self.host.history.add_device(&id, "");
+                    }
+                    if let Some(favorite) = self.host.history.toggle_favorite(&id) {
+                        self.toast(
+                            if favorite {
+                                "已收藏该设备"
+                            } else {
+                                "已取消收藏"
+                            },
+                            false,
+                        );
                     }
                 }
-                if let Some(mut state) = TextEdit::load_state(ctx, resp.id) {
-                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(
-                        self.device_id.chars().count(),
-                    ))));
-                    state.store(ctx, resp.id);
-                }
-            }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                ctx.memory_mut(|m| m.request_focus(password_id()));
-            }
-
-            // password
-            let pw = ui.add(
-                TextEdit::singleline(&mut self.password)
-                    .id(password_id())
-                    .password(!self.show_password)
-                    .hint_text("输入连接验证码")
-                    .desired_width(field_width - 24.0)
-                    .min_size(Vec2::new(field_width, input_height))
-                    .char_limit(64)
-                    .margin(Margin::symmetric(12, 10)),
-            );
-            if pw.changed() {
-                self.form_error = None;
-            }
-            submit = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-            // connect button aligned with the inputs
-            let ready = protocol::valid_device_id(&self.device_id).is_some() && !self.password.is_empty();
-            let button = Button::new(
-                RichText::new("连接")
-                    .size(15.0)
-                    .family(crate::fonts::semibold_family())
-                    .color(ON_ACCENT),
-            )
-            .fill(if ready { ACCENT } else { Color32::from_rgb(190, 198, 210) })
-            .stroke(Stroke::NONE)
-            .corner_radius(8)
-            .min_size(Vec2::new(button_width, input_height));
-            if ui.add_enabled(ready, button).clicked() {
-                submit = true;
             }
         });
 
         if remembered {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 status_dot(ui, OK);
-                ui.label(RichText::new("已自动填入上次连接成功的验证码").size(12.0).color(DIM));
+                ui.label(
+                    RichText::new("已填入上次连接成功的验证码，可直接连接")
+                        .size(12.5)
+                        .color(DIM),
+                );
             });
         }
         if submit {
-            self.begin_connect(ctx);
+            if view_only {
+                self.begin_connect_with(ctx, true);
+            } else {
+                self.begin_connect(ctx);
+            }
         }
         if let Some(error) = &self.form_error {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             error_banner(ui, error);
         }
     }
@@ -510,13 +643,14 @@ fn recognizes_shared_invitation_with_newline_or_space() {
 
 pub(super) fn centered<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let avail = ui.available_width();
-    let content = (avail - 60.0).clamp(0.0, 1000.0);
-    let pad = ((avail - content) * 0.5).max(18.0);
+    let content = (avail - 64.0).clamp(0.0, 980.0);
+    let pad = ((avail - content) * 0.5).max(24.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(pad);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
             ui.set_width(content);
             add(ui)
         })
@@ -535,28 +669,28 @@ pub(super) fn small_primary(ui: &mut Ui, label: &str) -> egui::Response {
         )
         .fill(ACCENT)
         .stroke(Stroke::NONE)
-        .corner_radius(8)
-        .min_size(Vec2::new(66.0, 32.0)),
+        .corner_radius(255)
+        .min_size(Vec2::new(64.0, 30.0)),
     )
 }
 
 pub(super) fn small_secondary(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(
-        Button::new(RichText::new(label).size(12.5).color(TEXT))
+        Button::new(RichText::new(label).size(13.0).color(TEXT))
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 32.0)),
+            .corner_radius(255)
+            .min_size(Vec2::new(0.0, 30.0)),
     )
 }
 
 pub(super) fn danger_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(
-        Button::new(RichText::new(label).size(12.5).color(RED_LIGHT))
-            .fill(Color32::from_rgb(255, 246, 246))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(250, 214, 214)))
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 32.0)),
+        Button::new(RichText::new(label).size(13.0).color(DANGER))
+            .fill(Color32::from_rgba_unmultiplied(229, 72, 77, 26))
+            .stroke(Stroke::NONE)
+            .corner_radius(255)
+            .min_size(Vec2::new(0.0, 30.0)),
     )
 }
 
@@ -564,7 +698,7 @@ pub(super) fn ribbon(ui: &mut Ui, fill: Color32, border: Color32, add: impl FnOn
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(12)
+        .corner_radius(14)
         .inner_margin(Margin::symmetric(20, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

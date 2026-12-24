@@ -20,27 +20,38 @@ mod ui;
 // Palette
 // ---------------------------------------------------------------------------
 
-/// Window, sidebar and outer gutter background (soft blue-grey like UU Remote).
-pub const BG: egui::Color32 = egui::Color32::from_rgb(238, 242, 248);
-/// Main content panel: a near-white rounded sheet floating on `BG`.
-pub const MAIN_BG: egui::Color32 = egui::Color32::from_rgb(250, 251, 254);
+// Palette follows the OpenRemote desktop design tokens (foundation/tokens.dart):
+// light grey-blue page background, cool grey sidebar, pure white cards and
+// surfaces, hairline borders, black status pills, iOS-like accent blue.
+/// App/page background (#F2F4F7).
+pub const BG: egui::Color32 = egui::Color32::from_rgb(242, 244, 247);
+/// Sidebar surface (#E8EAEE).
+pub const SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(232, 234, 238);
+/// Main content surface (#FFFFFF).
+pub const MAIN_BG: egui::Color32 = egui::Color32::WHITE;
 pub const STAGE_BG: egui::Color32 = egui::Color32::from_rgb(13, 17, 25);
-/// Light blue-grey used for chips, avatars and subtle fills.
-pub const TOPBAR_BG: egui::Color32 = egui::Color32::from_rgb(234, 240, 249);
+/// Header/session toolbar surface (white; session bar tints it softly).
+pub const TOPBAR_BG: egui::Color32 = egui::Color32::WHITE;
+pub const SURFACE_MUTED: egui::Color32 = egui::Color32::from_rgb(246, 247, 249);
 pub const CARD: egui::Color32 = egui::Color32::WHITE;
-pub const INPUT_BG: egui::Color32 = egui::Color32::WHITE;
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(226, 231, 240);
-pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(236, 240, 246);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(29, 33, 41);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(78, 89, 105);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(134, 144, 156);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(51, 112, 255);
-pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(232, 240, 255);
-pub const DANGER: egui::Color32 = egui::Color32::from_rgb(208, 58, 68);
-pub const WARN: egui::Color32 = egui::Color32::from_rgb(196, 112, 8);
-pub const OK: egui::Color32 = egui::Color32::from_rgb(18, 158, 92);
+pub const INPUT_BG: egui::Color32 = SURFACE_MUTED;
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(226, 229, 234);
+pub const BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(236, 238, 241);
+pub const TEXT: egui::Color32 = egui::Color32::from_rgb(22, 24, 29);
+pub const MUTED: egui::Color32 = egui::Color32::from_rgb(92, 99, 112);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(154, 160, 170);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(51, 120, 246);
+pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(231, 239, 254);
+pub const DANGER: egui::Color32 = egui::Color32::from_rgb(229, 72, 77);
+pub const WARN: egui::Color32 = egui::Color32::from_rgb(245, 165, 36);
+pub const OK: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
 pub const ON_ACCENT: egui::Color32 = egui::Color32::WHITE;
-pub const RED_LIGHT: egui::Color32 = DANGER;
+pub const PILL_BG: egui::Color32 = egui::Color32::from_rgb(22, 24, 29);
+/// Selected/hover fills in the sidebar and toolbars (black overlays over the grey).
+pub const SIDEBAR_SELECTED: egui::Color32 = egui::Color32::from_rgb(213, 216, 221);
+pub const SIDEBAR_HOVER: egui::Color32 = egui::Color32::from_rgb(223, 226, 231);
+pub const TOOLBAR_HOVER: egui::Color32 = egui::Color32::from_rgb(239, 241, 244);
+pub const SESSION_BAR_BG: egui::Color32 = egui::Color32::from_rgb(243, 243, 244);
 
 const MAX_TEXT_INPUT: usize = 4000;
 
@@ -232,7 +243,7 @@ impl App {
             device_id: protocol::format_device_id(&options.id),
             password: options.password,
             show_password: false,
-            show_local_password: false,
+            show_local_password: true,
             form_error: None,
             device_add_id: String::new(),
             device_add_alias: String::new(),
@@ -415,6 +426,12 @@ impl App {
     }
 
     fn begin_connect(&mut self, ctx: &Context) {
+        self.begin_connect_with(ctx, false);
+    }
+
+    /// Starts an outgoing session; `view_only` connects without sending any
+    /// remote keyboard/mouse/text input (观看模式).
+    fn begin_connect_with(&mut self, ctx: &Context, view_only: bool) {
         self.form_error = None;
         let Some(id) = protocol::valid_device_id(&self.device_id) else {
             self.form_error = Some("请输入 9 位数字设备 ID（首位不能为 0）。".to_string());
@@ -441,7 +458,7 @@ impl App {
         }
 
         // Dropping the previous sender makes its network task close the old socket.
-        self.view_only = false;
+        self.view_only = view_only;
         self.remote_copy = None;
         self.show_control_center = false;
         self.control_submenu = None;
@@ -528,6 +545,7 @@ impl App {
         let remembered = saved.is_some();
         self.password = saved.unwrap_or_default();
         self.form_error = None;
+        self.favorites_only = false;
         self.tab = HomeTab::Remote;
         if remembered {
             ctx.memory_mut(|m| m.surrender_focus(password_id()));

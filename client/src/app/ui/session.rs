@@ -140,7 +140,10 @@ impl App {
         match overlay_action {
             OverlayAction::None => {}
             OverlayAction::Cancel => self.leave_session(ctx, false, true),
-            OverlayAction::Retry => self.begin_connect(ctx),
+            OverlayAction::Retry => {
+                let view_only = self.view_only;
+                self.begin_connect_with(ctx, view_only);
+            }
             OverlayAction::Back => self.leave_session(ctx, false, true),
         }
     }

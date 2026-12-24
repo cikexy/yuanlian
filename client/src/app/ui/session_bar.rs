@@ -13,7 +13,7 @@ use crate::host_config::Config;
 use crate::protocol;
 
 const BAR_CONTROL_H: f32 = 32.0;
-const MENU_ROW_H: f32 = 36.0;
+const MENU_ROW_H: f32 = 34.0;
 const SUB_ROW_H: f32 = 34.0;
 
 impl App {
@@ -31,6 +31,11 @@ impl App {
     ) -> bool {
         let connected = status.is_connected();
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        let audio_muted = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_muted;
         let (peer_name, platform) = match status {
             Status::Connected { peer_name, platform } => (peer_name.as_str(), platform.as_str()),
             Status::Connecting { .. } => ("正在建立会话", ""),
@@ -44,7 +49,7 @@ impl App {
             .unwrap_or(0);
         let display_label = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            format!("显示屏 {}", guard.monitor_index + 1)
+            format!("显示器 {}", guard.monitor_index + 1)
         };
 
         let mut cc_clicked = false;
@@ -53,14 +58,21 @@ impl App {
         let mut minimize_clicked = false;
         let mut maximize_clicked = false;
         let mut bar_clicked = false;
+        let mut switch_clicked = false;
+        let mut toggle_mute = false;
         let mut stats_rect = Rect::NOTHING;
 
         let bar = TopBottomPanel::top("session_top_bar")
             .frame(
                 Frame::NONE
-                    .fill(TOPBAR_BG)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
-                    .inner_margin(Margin::symmetric(14, 6)),
+                    .fill(SESSION_BAR_BG)
+                    .stroke(Stroke::new(0.85_f32, BORDER_SOFT))
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 14,
+                        top: 6,
+                        bottom: 6,
+                    }),
             )
             .show(ctx, |ui| {
                 let width = ui.available_width();
@@ -68,26 +80,22 @@ impl App {
                     Vec2::new(width, BAR_CONTROL_H),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        brand_mark(ui, 26.0);
-                        ui.add_space(4.0);
-
-                        let right_reserved = if connected { 232.0 } else { 112.0 };
-                        let chips_reserved = if connected { 240.0 } else { 0.0 };
-                        let name_max = (ui.available_width() - right_reserved - chips_reserved)
-                            .clamp(90.0, 260.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(name_max, BAR_CONTROL_H),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let label = ui.add(Label::new(title(peer_name, 15.0)).truncate());
-                                if !platform_label.is_empty() {
-                                    label.on_hover_text(format!("{peer_name} · {platform_label}"));
-                                }
-                            },
-                        );
+                        if let Some(action) = traffic_lights(ui, BAR_CONTROL_H, connected, maximized) {
+                            match action {
+                                TrafficAction::Close => close_clicked = true,
+                                TrafficAction::Minimize => minimize_clicked = true,
+                                TrafficAction::Maximize => maximize_clicked = true,
+                            }
+                        }
+                        ui.add_space(8.0);
 
                         if connected {
-                            ui.add_space(4.0);
+                            let short_name = truncate_label(peer_name, 24);
+                            let tab = device_tab(ui, &short_name);
+                            if !platform_label.is_empty() {
+                                tab.on_hover_text(format!("{peer_name} · {platform_label}"));
+                            }
+                            ui.add_space(6.0);
                             let chip = display_chip(ui, &display_label, resolution);
                             if !platform_label.is_empty() {
                                 chip.on_hover_text(format!(
@@ -95,34 +103,38 @@ impl App {
                                 ));
                             }
                             ui.add_space(4.0);
+                            if icon_button(ui, Icon::SwitchScreen, 32.0, "切换下一个屏幕（Ctrl+Alt+→）")
+                                .clicked()
+                            {
+                                switch_clicked = true;
+                            }
+                            ui.add_space(2.0);
                             let stats = stats_chip(ui, elapsed_secs, self.show_net_stats);
                             stats_rect = stats.rect;
                             if stats.clicked() {
                                 stats_clicked = true;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if window_control_button(ui, Icon::WindowClose, BAR_CONTROL_H)
-                                    .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                                let max_icon = if maximized {
-                                    Icon::WindowRestore
-                                } else {
-                                    Icon::WindowMaximize
-                                };
-                                if window_control_button(ui, max_icon, BAR_CONTROL_H).clicked() {
-                                    maximize_clicked = true;
-                                }
-                                if window_control_button(ui, Icon::WindowMinimize, BAR_CONTROL_H)
-                                    .clicked()
-                                {
-                                    minimize_clicked = true;
-                                }
-                                ui.add_space(2.0);
                                 if control_center_button(ui, self.show_control_center).clicked() {
                                     cc_clicked = true;
                                 }
+                                if audio_active {
+                                    ui.add_space(2.0);
+                                    let mute_icon = if audio_muted {
+                                        Icon::VolumeOff
+                                    } else {
+                                        Icon::Volume
+                                    };
+                                    let tip = if audio_muted {
+                                        "恢复远程声音"
+                                    } else {
+                                        "静音远程声音"
+                                    };
+                                    if icon_button(ui, mute_icon, 32.0, tip).clicked() {
+                                        toggle_mute = true;
+                                    }
+                                }
+                                ui.add_space(2.0);
                                 let drag_w = ui.available_width().max(0.0);
                                 if drag_w > 1.0 {
                                     let (_, drag) = ui.allocate_exact_size(
@@ -141,10 +153,6 @@ impl App {
                                 }
                             });
                         } else {
-                            if !platform_label.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(platform_label).size(12.0).color(MUTED));
-                            }
                             let (text, color) = match status {
                                 Status::Connecting { .. } => ("连接中…", WARN),
                                 Status::Error { .. } => ("连接失败", DANGER),
@@ -154,19 +162,13 @@ impl App {
                                 let (dot, _) =
                                     ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 4.0, color);
-                                ui.label(RichText::new(text).size(12.5).color(MUTED));
+                                ui.label(RichText::new(text).size(14.0).color(MUTED));
+                            }
+                            if !platform_label.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(platform_label).size(12.5).color(DIM));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if window_control_button(ui, Icon::WindowClose, BAR_CONTROL_H)
-                                    .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                                if window_control_button(ui, Icon::WindowMinimize, BAR_CONTROL_H)
-                                    .clicked()
-                                {
-                                    minimize_clicked = true;
-                                }
                                 let drag_w = ui.available_width().max(0.0);
                                 if drag_w > 1.0 {
                                     let (_, drag) = ui.allocate_exact_size(
@@ -193,6 +195,13 @@ impl App {
         }
         if maximize_clicked {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        if switch_clicked {
+            self.send_host_control("next_monitor", None);
+        }
+        if toggle_mute {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.audio_muted = !audio_muted;
         }
         if !connected {
             self.close_session_popups(ctx);
@@ -328,7 +337,7 @@ impl App {
                 guard.quality_preset.clone(),
             )
         };
-        let display_label = format!("显示屏 {}", monitor_index + 1);
+        let display_label = format!("显示器 {}", monitor_index + 1);
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         let mut disconnect = false;
         let mut close_menu = false;
@@ -339,18 +348,18 @@ impl App {
 
         let area = egui::Area::new(Id::new("session_control_center"))
             .order(Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, bar_bottom + 6.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, bar_bottom + 8.0))
             .movable(false)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(12)
+                    .fill(Color32::from_rgba_unmultiplied(252, 252, 253, 250))
+                    .stroke(Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210)))
+                    .corner_radius(14)
                     .shadow(menu_shadow())
-                    .inner_margin(Margin::symmetric(8, 8))
+                    .inner_margin(Margin::same(5))
                     .show(ui, |ui| {
-                        ui.set_width(248.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.set_width(250.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         let r = control_menu_row(
                             ui,
@@ -490,7 +499,11 @@ impl App {
                         }
 
                         menu_divider(ui);
-                        let fs_label = if self.fullscreen { "退出全屏" } else { "全屏" };
+                        let fs_label = if self.fullscreen {
+                            "退出全屏幕"
+                        } else {
+                            "进入全屏幕"
+                        };
                         let r = control_menu_row(
                             ui,
                             Icon::Fullscreen,
@@ -545,7 +558,7 @@ impl App {
         let mut submenu_rect: Option<Rect> = None;
         if let Some(kind) = self.control_submenu {
             if let Some(&(_, row_rect)) = sub_rects.iter().find(|(k, _)| *k == kind) {
-                let sub_width = 288.0;
+                let sub_width = 332.0;
                 let left_x = menu_rect.left() - sub_width - 6.0;
                 let x = if left_x >= 8.0 {
                     left_x
@@ -561,14 +574,14 @@ impl App {
                     .movable(false)
                     .show(ctx, |ui| {
                         Frame::NONE
-                            .fill(CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(12)
+                            .fill(Color32::from_rgba_unmultiplied(252, 252, 253, 250))
+                            .stroke(Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210)))
+                            .corner_radius(14)
                             .shadow(menu_shadow())
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .inner_margin(Margin::same(5))
                             .show(ui, |ui| {
-                                ui.set_width(268.0);
-                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.set_width(322.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 match kind {
                                     ControlSubmenu::Display => {
                                         let label =
@@ -925,11 +938,21 @@ fn rtt_or_dash(rtt: Option<u32>) -> String {
 
 fn menu_shadow() -> Shadow {
     Shadow {
-        offset: [0, 4],
-        blur: 16,
+        offset: [0, 8],
+        blur: 24,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(31, 56, 110, 36),
+        color: Color32::from_rgba_unmultiplied(16, 24, 40, 44),
     }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn fmt_clock(total_secs: u64) -> String {
@@ -939,34 +962,69 @@ fn fmt_clock(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+fn device_tab(ui: &mut Ui, name: &str) -> Response {
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            name.to_string(),
+            FontId::new(14.5, crate::fonts::semibold_family()),
+            TEXT,
+        )
+    });
+    let width = 12.0 + galley.size().x + 6.0 + 15.0 + 12.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, BAR_CONTROL_H), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, CARD);
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(0.85_f32, BORDER_SOFT),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+    let shield_x = rect.right() - 12.0 - 7.5;
+    paint_icon_at(
+        painter,
+        Icon::Shield,
+        Pos2::new(shield_x, rect.center().y),
+        15.0,
+        OK,
+        None,
+    );
+    response
+}
+
 fn display_chip(ui: &mut Ui, label: &str, resolution: &str) -> Response {
     let galley = ui.fonts(|f| {
         f.layout_no_wrap(
             label.to_string(),
             FontId::proportional(13.5),
-            Color32::from_rgb(36, 43, 54),
+            TEXT,
         )
     });
-    let width = 35.0 + galley.size().x + 13.0;
+    let width = 12.0 + 16.0 + 6.0 + galley.size().x + 13.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, BAR_CONTROL_H), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 9.0, CARD);
+    painter.rect_filled(rect, 10.0, CARD);
     painter.rect_stroke(
         rect,
-        9.0,
-        Stroke::new(1.0_f32, BORDER_SOFT),
+        10.0,
+        Stroke::new(0.85_f32, BORDER_SOFT),
         StrokeKind::Inside,
     );
     paint_icon_at(
         painter,
         Icon::Monitor,
-        Pos2::new(rect.left() + 20.5, rect.center().y),
+        Pos2::new(rect.left() + 12.0 + 8.0, rect.center().y),
         16.0,
-        Color32::from_rgb(56, 66, 82),
+        TEXT,
         None,
     );
     painter.galley(
-        Pos2::new(rect.left() + 35.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.left() + 12.0 + 16.0 + 6.0, rect.center().y - galley.size().y * 0.5),
         galley,
         TEXT,
     );
@@ -977,38 +1035,32 @@ fn display_chip(ui: &mut Ui, label: &str, resolution: &str) -> Response {
 fn stats_chip(ui: &mut Ui, elapsed_secs: u64, open: bool) -> Response {
     let timer = fmt_clock(elapsed_secs);
     let galley = ui.fonts(|f| {
-        f.layout_no_wrap(timer, FontId::proportional(12.5), MUTED)
+        f.layout_no_wrap(
+            timer,
+            FontId::new(12.5, egui::FontFamily::Monospace),
+            MUTED,
+        )
     });
-    let width = 37.0 + galley.size().x;
+    let width = 35.0 + galley.size().x + 8.0;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, BAR_CONTROL_H), Sense::click());
     let painter = ui.painter();
-    let fill = if open {
-        Color32::from_rgb(228, 238, 255)
+    if open {
+        painter.rect_filled(rect, 8.0, CARD);
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(0.85_f32, BORDER_SOFT),
+            StrokeKind::Inside,
+        );
     } else if response.hovered() {
-        Color32::from_rgb(244, 247, 252)
-    } else {
-        Color32::from_rgb(248, 250, 253)
-    };
-    painter.rect_filled(rect, 9.0, fill);
-    painter.rect_stroke(
-        rect,
-        9.0,
-        Stroke::new(
-            1.0_f32,
-            if open {
-                Color32::from_rgb(190, 208, 242)
-            } else {
-                BORDER_SOFT
-            },
-        ),
-        StrokeKind::Inside,
-    );
+        painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(255, 255, 255, 140));
+    }
     paint_icon_at(
         painter,
         Icon::SignalBars,
         Pos2::new(rect.left() + 15.0, rect.center().y),
-        14.0,
+        15.0,
         OK,
         None,
     );
@@ -1030,25 +1082,25 @@ fn control_center_button(ui: &mut Ui, open: bool) -> Response {
             TEXT,
         )
     });
-    let width = 11.0 + 17.0 + 6.0 + galley.size().x + 12.0;
+    let width = 12.0 + 16.0 + 6.0 + galley.size().x + 12.0;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, BAR_CONTROL_H), Sense::click());
     let painter = ui.painter();
     if open {
-        painter.rect_filled(rect, 9.0, Color32::from_rgb(211, 220, 234));
+        painter.rect_filled(rect, 9.0, Color32::from_rgba_unmultiplied(22, 24, 29, 26));
     } else if response.hovered() {
-        painter.rect_filled(rect, 9.0, Color32::from_rgb(226, 233, 244));
+        painter.rect_filled(rect, 9.0, Color32::from_rgba_unmultiplied(22, 24, 29, 14));
     }
     paint_icon_at(
         painter,
         Icon::ControlCenter,
-        Pos2::new(rect.left() + 19.5, rect.center().y),
-        17.0,
-        Color32::from_rgb(45, 55, 72),
+        Pos2::new(rect.left() + 12.0 + 8.0, rect.center().y),
+        16.0,
+        TEXT,
         None,
     );
     painter.galley(
-        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.left() + 12.0 + 16.0 + 6.0, rect.center().y - galley.size().y * 0.5),
         galley,
         TEXT,
     );
@@ -1067,60 +1119,69 @@ fn control_menu_row(
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, MENU_ROW_H), Sense::click());
-    let hovered = enabled && response.hovered();
+    let active = enabled && response.hovered();
     let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 8.0, Color32::from_rgb(242, 245, 250));
+    if active {
+        painter.rect_filled(
+            rect,
+            6.0,
+            if danger { DANGER } else { ACCENT },
+        );
     }
+    let secondary = if active {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+    } else {
+        MUTED
+    };
     let text_color = if !enabled {
-        Color32::from_rgb(156, 165, 178)
+        Color32::from_rgba_unmultiplied(92, 99, 112, 165)
+    } else if active {
+        ON_ACCENT
     } else if danger {
         DANGER
     } else {
-        Color32::from_rgb(36, 43, 54)
+        TEXT
     };
     let icon_color = if !enabled {
-        Color32::from_rgb(166, 174, 186)
+        Color32::from_rgba_unmultiplied(92, 99, 112, 165)
+    } else if active {
+        ON_ACCENT
     } else if danger {
         DANGER
     } else {
-        Color32::from_rgb(78, 89, 105)
+        MUTED
     };
     paint_icon_at(
         painter,
         icon,
-        Pos2::new(rect.left() + 18.0, rect.center().y),
-        18.0,
+        Pos2::new(rect.left() + 16.5, rect.center().y),
+        17.0,
         icon_color,
         None,
     );
     painter.text(
-        Pos2::new(rect.left() + 40.0, rect.center().y),
+        Pos2::new(rect.left() + 33.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(14.0, crate::fonts::semibold_family()),
+        FontId::proportional(14.5),
         text_color,
     );
     if chevron {
         paint_icon_at(
             painter,
             Icon::ChevronRight,
-            Pos2::new(rect.right() - 12.0, rect.center().y),
-            13.0,
-            if enabled {
-                Color32::from_rgb(112, 122, 138)
-            } else {
-                Color32::from_rgb(178, 186, 198)
-            },
+            Pos2::new(rect.right() - 11.0, rect.center().y),
+            16.0,
+            secondary,
             None,
         );
     } else if !trailing.is_empty() {
         painter.text(
-            Pos2::new(rect.right() - 8.0, rect.center().y),
+            Pos2::new(rect.right() - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,
             trailing,
-            FontId::proportional(12.0),
-            Color32::from_rgb(140, 150, 164),
+            FontId::proportional(13.0),
+            secondary,
         );
     }
     if enabled {
@@ -1131,19 +1192,19 @@ fn control_menu_row(
 }
 
 fn menu_divider(ui: &mut Ui) {
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, BORDER_SOFT);
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
 fn submenu_divider(ui: &mut Ui) {
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, BORDER_SOFT);
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
 fn submenu_option_row(
@@ -1156,18 +1217,30 @@ fn submenu_option_row(
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, SUB_ROW_H), Sense::click());
-    let hovered = enabled && response.hovered();
+    let active = enabled && response.hovered();
     let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, 8.0, Color32::from_rgb(242, 245, 250));
+    if active {
+        painter.rect_filled(rect, 6.0, ACCENT);
     }
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(92, 99, 112, 165)
+    } else if active {
+        ON_ACCENT
+    } else {
+        TEXT
+    };
+    let dim = if active {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+    } else {
+        MUTED
+    };
     if selected {
         paint_icon_at(
             painter,
             Icon::Check,
             Pos2::new(rect.left() + 14.0, rect.center().y),
-            14.0,
-            if enabled { ACCENT } else { DIM },
+            16.0,
+            if !enabled { DIM } else { fg },
             None,
         );
     }
@@ -1175,16 +1248,16 @@ fn submenu_option_row(
         Pos2::new(rect.left() + 29.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
-        if enabled { TEXT } else { DIM },
+        FontId::proportional(14.5),
+        fg,
     );
     if !trailing.is_empty() {
         painter.text(
             Pos2::new(rect.right() - 8.0, rect.center().y),
             Align2::RIGHT_CENTER,
             trailing,
-            FontId::proportional(11.5),
-            DIM,
+            FontId::proportional(12.5),
+            dim,
         );
     }
     if enabled {

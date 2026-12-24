@@ -26,35 +26,83 @@ pub(super) fn monitor_label(monitor: &MonitorInfo) -> String {
 }
 
 fn field_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.5).color(MUTED));
-    ui.add_space(2.0);
+    ui.label(RichText::new(text).size(13.0).color(MUTED));
+    ui.add_space(0.0);
 }
 
 fn hint(ui: &mut Ui, text: &str) {
-    ui.add(Label::new(RichText::new(text).size(11.5).color(DIM)).wrap());
+    ui.add(Label::new(RichText::new(text).size(12.0).color(DIM)).wrap());
 }
 
 fn settings_card(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
     card(ui, |ui| {
-        ui.label(title(heading, 16.0));
-        ui.add_space(12.0);
+        ui.label(title(heading, 20.0));
+        ui.add_space(8.0);
         card_rule(ui);
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         add(ui);
     });
-    ui.add_space(12.0);
+    ui.add_space(16.0);
+}
+
+fn switch(ui: &mut Ui, on: bool) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
+    ui.painter().rect_filled(
+        r,
+        r.height() / 2.0,
+        if on {
+            ACCENT
+        } else {
+            Color32::from_rgb(208, 212, 219)
+        },
+    );
+    let knob_x = if on {
+        r.right() - 13.0
+    } else {
+        r.left() + 13.0
+    };
+    ui.painter()
+        .circle_filled(egui::Pos2::new(knob_x, r.center().y), 10.0, CARD);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// OpenRemote settings row: label left, switch right, optional caption below.
+fn switch_row(ui: &mut Ui, value: &mut bool, label: &str, caption: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(14.0).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if switch(ui, *value).clicked() {
+                *value = !*value;
+                changed = true;
+            }
+        });
+    });
+    if !caption.is_empty() {
+        ui.add_space(2.0);
+        hint(ui, caption);
+    }
+    changed
 }
 
 fn preset_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     ui.add(
         Button::new(
             RichText::new(label)
-                .size(12.5)
+                .size(13.0)
+                .family(if selected {
+                    crate::fonts::semibold_family()
+                } else {
+                    egui::FontFamily::Proportional
+                })
                 .color(if selected { ACCENT } else { TEXT }),
         )
         .fill(if selected { ACCENT_SOFT } else { CARD })
-        .stroke(Stroke::new(1.0_f32, if selected { Color32::from_rgb(176, 200, 255) } else { BORDER }))
-        .corner_radius(8)
+        .stroke(Stroke::new(
+            0.85_f32,
+            if selected { ACCENT } else { BORDER },
+        ))
+        .corner_radius(255)
         .min_size(Vec2::new(118.0, 34.0)),
     )
 }
@@ -65,9 +113,9 @@ impl App {
             // Sticky footer: "保存并应用" stays visible while the settings scroll.
             TopBottomPanel::bottom("settings_actions")
                 .frame(Frame::NONE.fill(MAIN_BG).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 10,
+                    left: 32,
+                    right: 32,
+                    top: 12,
                     bottom: 12,
                 }))
                 .show_inside(ui, |ui| {
@@ -76,7 +124,7 @@ impl App {
                         Vec2::new(ui.max_rect().width(), 1.0),
                     );
                     ui.painter().rect_filled(line, 0.0, BORDER_SOFT);
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     centered(ui, |ui| self.ui_settings_actions(ui, cfg));
                 });
 
@@ -85,24 +133,21 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     centered(ui, |ui| {
-                        ui.add_space(24.0);
-                        ui.label(title("设置", 26.0));
-                        ui.add_space(16.0);
+                        ui.add_space(28.0);
                         self.ui_host_alerts(ui, rt, cfg);
-                        ui.add_space(2.0);
                         self.ui_settings_cards(ui);
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "远联 YuanLian v{} · 设置保存在本机，修改中继地址或名称后本机服务会自动重连",
                                     env!("CARGO_PKG_VERSION")
                                 ))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(DIM),
                             );
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(24.0);
                     });
                 });
         });
@@ -212,7 +257,7 @@ impl App {
                 }
             }
 
-            ui.add_space(14.0);
+            ui.add_space(8.0);
             field_label(ui, "画质预设");
             let hd = self.max_width == 1920 && self.max_fps == 60 && self.quality == 70;
             let uhd = self.max_width == 3840 && self.max_fps == 120 && self.quality == 82;
@@ -265,40 +310,34 @@ impl App {
 
         // --------------------------------------------------------- 权限与确认
         settings_card(ui, "权限与确认", |ui| {
-            ui.checkbox(
+            switch_row(
+                ui,
                 &mut self.require_approval,
-                RichText::new("新连接需要人工确认").size(13.5).color(TEXT),
+                "新连接需要人工确认",
+                "开启后，对方通过密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。",
             );
-            ui.add_space(2.0);
-            hint(ui, "开启后，对方通过密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。");
-            ui.add_space(10.0);
-            ui.checkbox(
+            ui.add_space(14.0);
+            switch_row(
+                ui,
                 &mut self.allow_input,
-                RichText::new("允许对方控制鼠标和键盘").size(13.5).color(TEXT),
+                "允许对方控制鼠标和键盘",
+                "关闭后对方只能观看画面，不能操作键鼠（仅观看模式）。",
             );
-            ui.add_space(2.0);
-            hint(ui, "关闭后对方只能观看画面，不能操作键鼠（仅观看模式）。");
         });
 
         // ------------------------------------------------------ 声音与剪贴板
         settings_card(ui, "声音与剪贴板", |ui| {
-            ui.checkbox(
-                &mut self.send_audio,
-                RichText::new("共享本机系统声音给控制端").size(13.5).color(TEXT),
-            );
-            ui.add_space(2.0);
-            hint(
+            switch_row(
                 ui,
+                &mut self.send_audio,
+                "共享本机系统声音给控制端",
                 "把本机正在播放的系统声音实时转发给对方（非麦克风）。声音走独立通道，不受画面卡顿影响；采集或播放设备不可用时会在界面上给出提示，并继续共享画面。",
             );
-            ui.add_space(10.0);
-            ui.checkbox(
-                &mut self.sync_clipboard,
-                RichText::new("双向同步文本与图片剪贴板").size(13.5).color(TEXT),
-            );
-            ui.add_space(2.0);
-            hint(
+            ui.add_space(14.0);
+            switch_row(
                 ui,
+                &mut self.sync_clipboard,
+                "双向同步文本与图片剪贴板",
                 "会话期间任意一方复制文字或截图（Ctrl/Cmd+C、截图工具），另一方直接粘贴（Ctrl/Cmd+V）即可使用；文字最多 32768 个字符，图片最长边 8192 像素、最大 1677 万像素且 PNG 不超过 24 MB。",
             );
         });
@@ -306,11 +345,13 @@ impl App {
         // --------------------------------------------------------- 系统与启动
         if crate::autostart::supported() {
             settings_card(ui, "系统与启动", |ui| {
-                let auto_resp = ui.checkbox(
+                let auto_changed = switch_row(
+                    ui,
                     &mut self.autostart_enabled,
-                    RichText::new("开机自动启动（登录后自动运行远联）").size(13.5).color(TEXT),
+                    "开机自动启动（登录后自动运行远联）",
+                    "",
                 );
-                if auto_resp.changed() {
+                if auto_changed {
                     let want = self.autostart_enabled;
                     match crate::autostart::set_enabled(want) {
                         Ok(()) => {
@@ -327,7 +368,7 @@ impl App {
                         }
                     }
                 }
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 hint(ui, &format!("当前状态：{}。{}", crate::autostart::status_text(), autostart_hint()));
             });
         }
@@ -365,36 +406,47 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .add(
-                    Button::new(
-                        RichText::new("保存并应用")
-                            .size(14.0)
-                            .family(crate::fonts::semibold_family())
-                            .color(ON_ACCENT),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(8)
-                    .min_size(Vec2::new(120.0, 38.0)),
+                    Button::new(RichText::new("还原当前配置").size(13.0).color(MUTED))
+                        .frame(false),
                 )
-                .clicked()
-            {
-                self.save_settings();
-            }
-            ui.add_space(4.0);
-            if ui
-                .add(Button::new(RichText::new("还原当前配置").size(12.5).color(MUTED)).frame(false))
                 .clicked()
             {
                 self.load_settings_form(cfg);
                 self.toast("已还原为当前生效的配置", false);
             }
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("重新连接中继")
+                            .size(13.0)
+                            .family(crate::fonts::semibold_family())
+                            .color(ACCENT),
+                    )
+                    .frame(false),
+                )
+                .clicked()
+            {
+                crate::host_ops::reconnect(&self.host);
+                self.toast("已触发本机重新连接中继服务器", false);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(Button::new(RichText::new("重新连接中继").size(12.5).color(ACCENT)).frame(false))
+                    .add(
+                        Button::new(
+                            RichText::new("保存并应用")
+                                .size(14.0)
+                                .family(crate::fonts::semibold_family())
+                                .color(ON_ACCENT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(255)
+                        .min_size(Vec2::new(132.0, 38.0)),
+                    )
                     .clicked()
                 {
-                    crate::host_ops::reconnect(&self.host);
-                    self.toast("已触发本机重新连接中继服务器", false);
+                    self.save_settings();
                 }
             });
         });
