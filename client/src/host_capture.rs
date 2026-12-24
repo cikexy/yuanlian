@@ -11,6 +11,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio_tungstenite::tungstenite::Message;
 use xcap::Monitor;
 
+use crate::host_input::InputCmd;
 use crate::host_protocol::{MonitorRect, build_frame};
 use crate::host_state::HostState;
 
@@ -108,7 +109,11 @@ pub fn capture_frame(monitor: &Monitor, max_width: u32, quality: u8) -> Result<C
 /// Continuously captures the selected display, encodes JPEG frames and pushes
 /// them into the WebSocket writer queue. Runs until the session task is
 /// aborted; a stop flag then lets the long-lived capture thread exit.
-pub async fn run_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) {
+pub async fn run_capture(
+    state: Arc<HostState>,
+    tx: mpsc::Sender<Message>,
+    monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
+) {
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
@@ -120,7 +125,7 @@ pub async fn run_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) {
     let _guard = StopOnDrop(stop.clone());
     // A single long-lived blocking thread owns xcap::Monitor (not Send on
     // Windows) and avoids per-frame spawn_blocking overhead at 60–120 fps.
-    let _ = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop)).await;
+    let _ = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx)).await;
 }
 
 fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
@@ -139,24 +144,39 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-fn capture_loop(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Arc<AtomicBool>) {
+fn capture_loop(
+    state: Arc<HostState>,
+    tx: mpsc::Sender<Message>,
+    stop: Arc<AtomicBool>,
+    mut monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
+) {
     let selected = state.config_snapshot().monitor;
-    let monitor = match resolve_monitor(selected) {
+    let mut monitor = match resolve_monitor(selected) {
         Ok((monitor, _)) => monitor,
         Err(error) => {
             state.log("warn", format!("无法开始屏幕捕获：{error}"));
             return;
         }
     };
+    let _ = monitor_rx.borrow_and_update();
 
     let mut seq: u32 = 0;
     let mut consecutive_failures: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
-        let config = state.config_snapshot();
-        let fps = u32::from(config.max_fps.clamp(5, 120));
-        let max_width = config.max_width.clamp(640, 3840);
-        let quality = config.quality.clamp(30, 95);
+        // The viewer's 控制中心 can ask the host to switch to the next display.
+        if monitor_rx.has_changed().unwrap_or(false) {
+            let selection = *monitor_rx.borrow_and_update();
+            match resolve_monitor(selection) {
+                Ok((next_monitor, rect)) => {
+                    monitor = next_monitor;
+                    let _ = state.input_tx.send(InputCmd::SetGeometry(Some(rect)));
+                    state.log("info", "已按控制中心请求切换共享显示器");
+                }
+                Err(error) => state.log("warn", format!("切换共享显示器失败：{error}")),
+            }
+        }
+        let (fps, max_width, quality) = state.capture_params();
         let frame_started = Instant::now();
 
         match capture_frame(&monitor, max_width, quality) {

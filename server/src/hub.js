@@ -517,6 +517,13 @@ export class Hub {
       // Plain-text clipboard sync from viewer to host.
       if (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_CLIPBOARD_CHARS) return;
       sendJson(host.ws, { type: 'clipboard', text: msg.text });
+    } else if (msg.type === 'control') {
+      // Whitelisted 控制中心 commands from the paired viewer to the host.
+      if (msg.action === 'next_monitor') {
+        sendJson(host.ws, { type: 'control', action: 'next_monitor' });
+      } else if (msg.action === 'quality' && ['auto', 'original', 'balanced', 'smooth'].includes(msg.preset)) {
+        sendJson(host.ws, { type: 'control', action: 'quality', preset: msg.preset });
+      }
     } else if (msg.type === 'ping') {
       sendJson(host.ws, { type: 'ping', t: msg.t });
     }

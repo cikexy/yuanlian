@@ -52,6 +52,8 @@ struct ActiveSession {
     /// Dropping the sender ends the clipboard sync worker for this session.
     clipboard_tx: Option<std::sync::mpsc::Sender<crate::clipboard::Write>>,
     clipboard_failed: bool,
+    /// Viewer 控制中心 can request switching to the next display.
+    monitor_tx: Option<tokio::sync::watch::Sender<Option<usize>>>,
 }
 
 struct PendingAuth {
@@ -515,6 +517,19 @@ impl Connection {
                     }
                 }
             }
+            "control" => {
+                if self.session.is_none() {
+                    return;
+                }
+                match value.get("action").and_then(Value::as_str).unwrap_or("") {
+                    "next_monitor" => self.handle_next_monitor().await,
+                    "quality" => {
+                        let preset = value.get("preset").and_then(Value::as_str).unwrap_or("").to_string();
+                        self.handle_quality(&preset);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -548,6 +563,86 @@ impl Connection {
                 self.send_json(json!({"type":"clipboard_error"}));
             }
         }
+    }
+
+    fn send_control_status(
+        &self,
+        ok: bool,
+        message: String,
+        action: &str,
+        display_index: Option<usize>,
+        preset: Option<&str>,
+    ) {
+        let mut payload = json!({
+            "type": "control_status",
+            "action": action,
+            "ok": ok,
+            "message": message,
+        });
+        if let Some(index) = display_index {
+            payload["displayIndex"] = json!(index as u32);
+        }
+        if let Some(preset) = preset {
+            payload["preset"] = json!(preset);
+        }
+        self.send_json(payload);
+    }
+
+    /// Cycles the shared display to the next monitor connected to this host.
+    async fn handle_next_monitor(&mut self) {
+        let listed = tokio::task::spawn_blocking(crate::host_capture::list_monitors).await;
+        let monitors = match listed {
+            Ok(Ok(monitors)) => monitors,
+            Ok(Err(error)) => {
+                self.send_control_status(false, format!("无法枚举被控端显示器：{error}"), "monitor", None, None);
+                return;
+            }
+            Err(_) => {
+                self.send_control_status(false, "无法枚举被控端显示器".to_string(), "monitor", None, None);
+                return;
+            }
+        };
+        if monitors.len() <= 1 {
+            self.send_control_status(false, "被控端仅连接了一块显示屏，无法切换".to_string(), "monitor", None, None);
+            return;
+        }
+        let Some(session) = self.session.as_mut() else { return; };
+        let current = session.monitor_tx.as_ref().and_then(|tx| *tx.borrow());
+        let current_index = current
+            .filter(|index| *index < monitors.len())
+            .unwrap_or_else(|| monitors.iter().position(|m| m.primary).unwrap_or(0));
+        let next = (current_index + 1) % monitors.len();
+        let sent = session
+            .monitor_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Some(next)).is_ok());
+        if !sent {
+            self.send_control_status(false, "切换显示屏失败：投屏任务已结束".to_string(), "monitor", None, None);
+            return;
+        }
+        let monitor = &monitors[next];
+        let message = format!("已切换到显示器 {}（{}×{}）", next + 1, monitor.width, monitor.height);
+        self.state.log("info", message.clone());
+        self.send_control_status(true, message, "monitor", Some(next), None);
+    }
+
+    /// Applies a temporary capture-quality preset requested from the viewer.
+    fn handle_quality(&mut self, preset: &str) {
+        let (max_width, quality, label) = match preset {
+            "auto" => (None, None, "跟随被控端设置"),
+            "original" => (Some(3840_u32), Some(82_u8), "清晰优先（最高 3840 px）"),
+            "balanced" => (Some(1920), Some(70), "均衡（最高 1920 px）"),
+            "smooth" => (Some(1280), Some(55), "省流（最高 1280 px）"),
+            _ => return,
+        };
+        {
+            let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.max_width_override = max_width;
+            rt.quality_override = quality;
+        }
+        let message = format!("本次会话画质已切换为：{label}");
+        self.state.log("info", message.clone());
+        self.send_control_status(true, message, "quality", None, Some(preset));
     }
 
     fn handle_auth(&mut self, request_id: &str, password: &str) {
@@ -702,6 +797,8 @@ impl Connection {
                 viewer: viewer.clone(),
             });
             rt.session_count = rt.session_count.saturating_add(1);
+            rt.quality_override = None;
+            rt.max_width_override = None;
             (rt.frames_sent, rt.bytes_sent)
         };
         if let Some(viewer) = &viewer {
@@ -713,8 +810,9 @@ impl Connection {
         let cfg = self.state.config_snapshot();
         let capture_state = self.state.clone();
         let frame_tx = self.frame_tx.clone();
+        let (monitor_tx, monitor_rx) = tokio::sync::watch::channel(cfg.monitor);
         let capture_task = tokio::spawn(async move {
-            crate::host_capture::run_capture(capture_state, frame_tx).await;
+            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx).await;
         });
 
         // System audio (loopback) is sent on its own queue so backpressure on
@@ -745,6 +843,7 @@ impl Connection {
             audio,
             clipboard_tx,
             clipboard_failed: false,
+            monitor_tx: Some(monitor_tx),
         });
 
         // Tell the input worker where the selected monitor lives so normalized
@@ -770,12 +869,15 @@ impl Connection {
             audio.stop();
         }
         session.clipboard_tx = None;
+        session.monitor_tx = None;
         let _ = self.input_tx.send(InputCmd::ReleaseAll);
         let ended_at_ms = now_ms();
         let (frames_sent, bytes_sent) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.connected = None;
             rt.pending_approval = None;
+            rt.quality_override = None;
+            rt.max_width_override = None;
             (
                 rt.frames_sent.saturating_sub(session.frames_at_start),
                 rt.bytes_sent.saturating_sub(session.bytes_at_start),

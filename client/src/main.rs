@@ -261,6 +261,7 @@ fn run(cli: Cli) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("远联 YuanLian")
             .with_app_id("io.yuanlian.desktop")
+            .with_decorations(false)
             .with_inner_size([1080.0, 690.0])
             .with_min_inner_size([1080.0, 690.0])
             .with_max_inner_size([1080.0, 690.0])

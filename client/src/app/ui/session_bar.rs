@@ -30,6 +30,7 @@ impl App {
         host_cfg: &Config,
     ) -> bool {
         let connected = status.is_connected();
+        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         let (peer_name, platform) = match status {
             Status::Connected { peer_name, platform } => (peer_name.as_str(), platform.as_str()),
             Status::Connecting { .. } => ("正在建立会话", ""),
@@ -41,9 +42,17 @@ impl App {
             .session_started
             .map(|start| start.elapsed().as_secs())
             .unwrap_or(0);
+        let display_label = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            format!("显示屏 {}", guard.monitor_index + 1)
+        };
 
         let mut cc_clicked = false;
         let mut stats_clicked = false;
+        let mut close_clicked = false;
+        let mut minimize_clicked = false;
+        let mut maximize_clicked = false;
+        let mut bar_clicked = false;
         let mut stats_rect = Rect::NOTHING;
 
         let bar = TopBottomPanel::top("session_top_bar")
@@ -62,7 +71,7 @@ impl App {
                         brand_mark(ui, 26.0);
                         ui.add_space(4.0);
 
-                        let right_reserved = if connected { 124.0 } else { 0.0 };
+                        let right_reserved = if connected { 232.0 } else { 112.0 };
                         let chips_reserved = if connected { 240.0 } else { 0.0 };
                         let name_max = (ui.available_width() - right_reserved - chips_reserved)
                             .clamp(90.0, 260.0);
@@ -79,10 +88,10 @@ impl App {
 
                         if connected {
                             ui.add_space(4.0);
-                            let chip = display_chip(ui, resolution);
+                            let chip = display_chip(ui, &display_label, resolution);
                             if !platform_label.is_empty() {
                                 chip.on_hover_text(format!(
-                                    "{peer_name} · {platform_label} · 当前共享的显示屏（{resolution}）"
+                                    "{peer_name} · {platform_label} · 当前共享的{display_label}（{resolution}）"
                                 ));
                             }
                             ui.add_space(4.0);
@@ -92,11 +101,50 @@ impl App {
                                 stats_clicked = true;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if window_control_button(ui, Icon::WindowClose, BAR_CONTROL_H)
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                                let max_icon = if maximized {
+                                    Icon::WindowRestore
+                                } else {
+                                    Icon::WindowMaximize
+                                };
+                                if window_control_button(ui, max_icon, BAR_CONTROL_H).clicked() {
+                                    maximize_clicked = true;
+                                }
+                                if window_control_button(ui, Icon::WindowMinimize, BAR_CONTROL_H)
+                                    .clicked()
+                                {
+                                    minimize_clicked = true;
+                                }
+                                ui.add_space(2.0);
                                 if control_center_button(ui, self.show_control_center).clicked() {
                                     cc_clicked = true;
                                 }
+                                let drag_w = ui.available_width().max(0.0);
+                                if drag_w > 1.0 {
+                                    let (_, drag) = ui.allocate_exact_size(
+                                        Vec2::new(drag_w, BAR_CONTROL_H),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if drag.dragged() {
+                                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                                    }
+                                    if drag.double_clicked() {
+                                        maximize_clicked = true;
+                                    }
+                                    if drag.clicked() {
+                                        bar_clicked = true;
+                                    }
+                                }
                             });
                         } else {
+                            if !platform_label.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(platform_label).size(12.0).color(MUTED));
+                            }
                             let (text, color) = match status {
                                 Status::Connecting { .. } => ("连接中…", WARN),
                                 Status::Error { .. } => ("连接失败", DANGER),
@@ -109,8 +157,25 @@ impl App {
                                 ui.label(RichText::new(text).size(12.5).color(MUTED));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if !platform_label.is_empty() {
-                                    ui.label(RichText::new(platform_label).size(12.0).color(MUTED));
+                                if window_control_button(ui, Icon::WindowClose, BAR_CONTROL_H)
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                                if window_control_button(ui, Icon::WindowMinimize, BAR_CONTROL_H)
+                                    .clicked()
+                                {
+                                    minimize_clicked = true;
+                                }
+                                let drag_w = ui.available_width().max(0.0);
+                                if drag_w > 1.0 {
+                                    let (_, drag) = ui.allocate_exact_size(
+                                        Vec2::new(drag_w, BAR_CONTROL_H),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if drag.dragged() {
+                                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                                    }
                                 }
                             });
                         }
@@ -119,9 +184,42 @@ impl App {
             });
         let bar_bottom = bar.response.rect.bottom();
 
+        if close_clicked {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return false;
+        }
+        if minimize_clicked {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if maximize_clicked {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
         if !connected {
             self.close_session_popups(ctx);
             return false;
+        }
+
+        // Dismiss an open popup on a click outside it. This is evaluated from
+        // last frame's rects instead of a full-screen overlay, so clicks on
+        // menu rows/submenu options are never swallowed by a backdrop.
+        let popup_open = self.show_control_center || self.show_net_stats;
+        if popup_open {
+            let click = ctx.input(|i| {
+                if i.pointer.any_click() {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            });
+            if let Some(pos) = click {
+                let in_topbar = pos.y < bar_bottom;
+                let in_popup = self.control_menu_rect.is_some_and(|r| r.contains(pos))
+                    || self.control_submenu_rect.is_some_and(|r| r.contains(pos))
+                    || self.stats_popup_rect.is_some_and(|r| r.contains(pos));
+                if !in_topbar && !in_popup {
+                    self.close_session_popups(ctx);
+                }
+            }
         }
 
         if stats_clicked {
@@ -129,17 +227,31 @@ impl App {
             if self.show_net_stats {
                 self.show_control_center = false;
                 self.control_submenu = None;
+                self.control_menu_rect = None;
+                self.control_submenu_rect = None;
                 self.release_text_focus(ctx);
+            } else {
+                self.stats_popup_rect = None;
             }
         }
         if cc_clicked {
             self.show_control_center = !self.show_control_center;
             self.control_submenu = None;
+            self.control_submenu_rect = None;
             if self.show_control_center {
                 self.show_net_stats = false;
+                self.stats_popup_rect = None;
             } else {
+                self.control_menu_rect = None;
                 self.release_text_focus(ctx);
             }
+        }
+        if bar_clicked
+            && !cc_clicked
+            && !stats_clicked
+            && (self.show_control_center || self.show_net_stats)
+        {
+            self.close_session_popups(ctx);
         }
         if (self.show_control_center || self.show_net_stats)
             && ctx.input(|i| i.key_pressed(Key::Escape))
@@ -148,43 +260,27 @@ impl App {
             return false;
         }
 
-        let popup_open = self.show_control_center || self.show_net_stats;
-        if popup_open {
-            // Invisible click-catching layer under the dropdown/card: any click
-            // outside dismisses the popup, like UU's menu.
-            let screen = ctx.screen_rect();
-            let mut dismiss = false;
-            egui::Area::new(Id::new("session_popup_backdrop"))
-                .order(Order::Foreground)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    let (_, response) = ui.allocate_exact_size(screen.size(), Sense::click());
-                    if response.clicked() || response.secondary_clicked() {
-                        dismiss = true;
-                    }
-                });
-            if dismiss {
-                self.close_session_popups(ctx);
-                return false;
-            }
-        }
-
         let mut disconnect = false;
         if self.show_control_center {
-            disconnect = self.ui_control_center(
-                ctx,
-                bar_bottom,
-                audio_active,
-                resolution,
-                fps_text,
-            );
-        } else if self.show_net_stats {
-            self.ui_net_stats(ctx, bar_bottom, stats_rect, rtt, resolution, fps_text, host_cfg);
+            disconnect = self.ui_control_center(ctx, bar_bottom, audio_active, resolution, fps_text);
+        } else {
+            self.control_menu_rect = None;
+            self.control_submenu_rect = None;
+            if self.show_net_stats {
+                self.ui_net_stats(ctx, bar_bottom, stats_rect, rtt, resolution, fps_text, host_cfg);
+            } else {
+                self.stats_popup_rect = None;
+            }
         }
 
         if !self.show_control_center {
             self.control_submenu = None;
+            self.control_menu_rect = None;
+            self.control_submenu_rect = None;
             self.release_text_focus(ctx);
+        }
+        if !self.show_net_stats {
+            self.stats_popup_rect = None;
         }
         disconnect
     }
@@ -200,6 +296,9 @@ impl App {
         self.show_control_center = false;
         self.show_net_stats = false;
         self.control_submenu = None;
+        self.control_menu_rect = None;
+        self.control_submenu_rect = None;
+        self.stats_popup_rect = None;
         self.release_text_focus(ctx);
     }
 
@@ -211,17 +310,30 @@ impl App {
         resolution: &str,
         fps_text: &str,
     ) -> bool {
-        let (audio_muted, remote_audio_error, clipboard_enabled, clipboard_error) = {
+        let (
+            audio_muted,
+            remote_audio_error,
+            clipboard_enabled,
+            clipboard_error,
+            monitor_index,
+            quality_preset,
+        ) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.audio_muted,
                 guard.audio_remote_error.clone(),
                 guard.clipboard_enabled,
                 guard.clipboard_error,
+                guard.monitor_index,
+                guard.quality_preset.clone(),
             )
         };
+        let display_label = format!("显示屏 {}", monitor_index + 1);
+        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         let mut disconnect = false;
+        let mut close_menu = false;
         let mut hovered_sub: Option<ControlSubmenu> = None;
+        let mut clicked_sub: Option<ControlSubmenu> = None;
         let mut hovered_plain_row = false;
         let mut sub_rects: Vec<(ControlSubmenu, Rect)> = Vec::new();
 
@@ -243,7 +355,7 @@ impl App {
                         let r = control_menu_row(
                             ui,
                             Icon::Monitor,
-                            "显示屏 1",
+                            &display_label,
                             "",
                             true,
                             false,
@@ -253,6 +365,9 @@ impl App {
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Display);
                         }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Display);
+                        }
 
                         let r = control_menu_row(
                             ui,
@@ -261,9 +376,16 @@ impl App {
                             "Ctrl+Alt+→",
                             false,
                             false,
-                            false,
+                            true,
                         );
-                        let _ = r.on_hover_text("当前版本一次仅共享被控端的一块显示屏");
+                        if r.hovered() {
+                            hovered_plain_row = true;
+                        }
+                        if r.clicked() {
+                            self.send_host_control("next_monitor", None);
+                            close_menu = true;
+                            hovered_plain_row = true;
+                        }
 
                         let r = control_menu_row(
                             ui,
@@ -277,6 +399,9 @@ impl App {
                         sub_rects.push((ControlSubmenu::Quality, r.rect));
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Quality);
+                        }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Quality);
                         }
 
                         let r = control_menu_row(
@@ -292,6 +417,9 @@ impl App {
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Window);
                         }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Window);
+                        }
 
                         let r = control_menu_row(
                             ui,
@@ -305,6 +433,9 @@ impl App {
                         sub_rects.push((ControlSubmenu::Sound, r.rect));
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Sound);
+                        }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Sound);
                         }
 
                         let r = control_menu_row(
@@ -320,6 +451,9 @@ impl App {
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Peripherals);
                         }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Peripherals);
+                        }
 
                         let r = control_menu_row(
                             ui,
@@ -334,6 +468,9 @@ impl App {
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::Tools);
                         }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::Tools);
+                        }
 
                         let r = control_menu_row(
                             ui,
@@ -347,6 +484,9 @@ impl App {
                         sub_rects.push((ControlSubmenu::More, r.rect));
                         if r.hovered() {
                             hovered_sub = Some(ControlSubmenu::More);
+                        }
+                        if r.clicked() {
+                            clicked_sub = Some(ControlSubmenu::More);
                         }
 
                         menu_divider(ui);
@@ -366,6 +506,7 @@ impl App {
                         if r.clicked() {
                             self.fullscreen = !self.fullscreen;
                             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+                            close_menu = true;
                             hovered_plain_row = true;
                         }
                         menu_divider(ui);
@@ -387,8 +528,11 @@ impl App {
                     });
             });
         let menu_rect = area.response.rect;
+        self.control_menu_rect = Some(menu_rect);
 
-        if let Some(sub) = hovered_sub {
+        if let Some(sub) = clicked_sub {
+            self.control_submenu = Some(sub);
+        } else if let Some(sub) = hovered_sub {
             self.control_submenu = Some(sub);
         } else if hovered_plain_row {
             self.control_submenu = None;
@@ -398,7 +542,7 @@ impl App {
             self.release_text_focus(ctx);
         }
 
-        let mut close_menu = false;
+        let mut submenu_rect: Option<Rect> = None;
         if let Some(kind) = self.control_submenu {
             if let Some(&(_, row_rect)) = sub_rects.iter().find(|(k, _)| *k == kind) {
                 let sub_width = 288.0;
@@ -409,8 +553,9 @@ impl App {
                     menu_rect.right() + 6.0
                 };
                 let screen = ctx.screen_rect();
-                let y = (row_rect.top() - 8.0).min((screen.bottom() - 220.0).max(bar_bottom + 6.0));
-                egui::Area::new(Id::new("session_control_submenu"))
+                let y = (row_rect.top() - 8.0)
+                    .min((screen.bottom() - 240.0).max(bar_bottom + 6.0));
+                let sub = egui::Area::new(Id::new("session_control_submenu"))
                     .order(Order::Foreground)
                     .fixed_pos(Pos2::new(x, y))
                     .movable(false)
@@ -426,9 +571,11 @@ impl App {
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 match kind {
                                     ControlSubmenu::Display => {
+                                        let label =
+                                            format!("{display_label}（当前共享）");
                                         if submenu_option_row(
                                             ui,
-                                            "显示屏 1",
+                                            &label,
                                             resolution,
                                             true,
                                             true,
@@ -440,21 +587,34 @@ impl App {
                                         submenu_divider(ui);
                                         submenu_hint(
                                             ui,
-                                            "当前正在共享被控端的一块显示屏；如需切换显示器，请在对方电脑的「设置 → 画面与显示」中修改。",
+                                            "点击主菜单的「切换下一个屏幕」或按 Ctrl+Alt+→ 可切换到被控端的下一块显示屏（需对方连接多块显示屏）；也可在对方电脑的「设置 → 画面与显示」中固定选择。",
                                         );
                                     }
                                     ControlSubmenu::Quality => {
-                                        submenu_info_row(ui, "分辨率", resolution);
-                                        submenu_info_row(
-                                            ui,
-                                            "当前帧率",
-                                            &format!("{fps_text} fps"),
-                                        );
-                                        submenu_info_row(ui, "画面编码", "JPEG");
+                                        let presets = [
+                                            ("auto", "跟随被控端设置", "原始画质"),
+                                            ("original", "清晰优先", "最高 3840 px"),
+                                            ("balanced", "均衡", "最高 1920 px"),
+                                            ("smooth", "省流", "最高 1280 px"),
+                                        ];
+                                        for (id, label, trailing) in presets {
+                                            let selected = quality_preset == id;
+                                            if submenu_option_row(
+                                                ui, label, trailing, selected, true,
+                                            )
+                                            .clicked()
+                                                && !selected
+                                            {
+                                                self.send_host_control("quality", Some(id));
+                                            }
+                                        }
                                         submenu_divider(ui);
                                         submenu_hint(
                                             ui,
-                                            "画质由被控端「设置 → 画面与显示」决定（分辨率上限、帧率上限与压缩质量）。",
+                                            &format!(
+                                                "当前流 {} · {fps_text} fps。此处仅临时调整本次会话的画面宽度上限与 JPEG 质量，不改写被控端保存的设置，断开后恢复。",
+                                                resolution
+                                            ),
                                         );
                                     }
                                     ControlSubmenu::Window => {
@@ -471,6 +631,21 @@ impl App {
                                             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
                                                 self.fullscreen,
                                             ));
+                                            close_menu = true;
+                                        }
+                                        if submenu_option_row(
+                                            ui,
+                                            "最大化窗口",
+                                            "",
+                                            maximized,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx.send_viewport_cmd(ViewportCommand::Maximized(
+                                                !maximized,
+                                            ));
+                                            close_menu = true;
                                         }
                                         let size = ctx.screen_rect().size();
                                         submenu_info_row(
@@ -481,7 +656,7 @@ impl App {
                                         submenu_divider(ui);
                                         submenu_hint(
                                             ui,
-                                            "连接后可自由拖拽窗口边缘调整大小，远程画面会按比例自动适应窗口。",
+                                            "连接后可拖拽窗口四边/四角自由缩放，远程画面会按比例自动适应窗口。",
                                         );
                                     }
                                     ControlSubmenu::Sound => {
@@ -501,15 +676,17 @@ impl App {
                                                     .unwrap_or_else(|e| e.into_inner());
                                                 guard.audio_muted = !audio_muted;
                                             }
-                                        } else {
-                                            let text = if remote_audio_error.is_some() {
-                                                "对方未共享系统声音"
-                                            } else {
-                                                "未收到远程声音"
-                                            };
-                                            let _ = submenu_option_row(
-                                                ui, text, "", false, false,
+                                            submenu_info_row(
+                                                ui,
+                                                "当前状态",
+                                                if audio_muted { "已静音" } else { "正在播放" },
                                             );
+                                        } else if remote_audio_error.is_some() {
+                                            submenu_info_row(
+                                                ui, "当前状态", "对方未共享系统声音",
+                                            );
+                                        } else {
+                                            submenu_info_row(ui, "当前状态", "未收到远程声音");
                                         }
                                         submenu_divider(ui);
                                         if let Some(reason) =
@@ -522,7 +699,7 @@ impl App {
                                         } else {
                                             submenu_hint(
                                                 ui,
-                                                "播放被控端默认输出设备的系统声音（不采集麦克风）。",
+                                                "播放被控端默认输出设备的系统声音（不采集麦克风）。静音后仅本机停止播放并丢弃收到的音频包，再点一次恢复。",
                                             );
                                         }
                                     }
@@ -618,6 +795,8 @@ impl App {
                                             self.show_net_stats = true;
                                             self.show_control_center = false;
                                             self.control_submenu = None;
+                                            self.control_menu_rect = None;
+                                            self.control_submenu_rect = None;
                                             self.release_text_focus(ctx);
                                         }
                                         if submenu_option_row(
@@ -640,12 +819,16 @@ impl App {
                                 }
                             });
                     });
+                submenu_rect = Some(sub.response.rect);
             }
         }
+        self.control_submenu_rect = submenu_rect;
 
         if close_menu {
             self.show_control_center = false;
             self.control_submenu = None;
+            self.control_menu_rect = None;
+            self.control_submenu_rect = None;
             self.release_text_focus(ctx);
         }
         disconnect
@@ -676,7 +859,7 @@ impl App {
         let x = x.clamp(12.0, (screen.right() - 312.0).max(12.0));
         let secure = host_cfg.server.starts_with("wss://") || host_cfg.server.starts_with("https://");
 
-        egui::Area::new(Id::new("session_net_stats"))
+        let area = egui::Area::new(Id::new("session_net_stats"))
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(x, bar_bottom + 6.0))
             .movable(false)
@@ -732,6 +915,7 @@ impl App {
                         stats_row(ui, "采集方式", "xcap 显示器采集");
                     });
             });
+        self.stats_popup_rect = Some(area.response.rect);
     }
 }
 
@@ -755,8 +939,7 @@ fn fmt_clock(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-fn display_chip(ui: &mut Ui, resolution: &str) -> Response {
-    let label = "显示屏 1";
+fn display_chip(ui: &mut Ui, label: &str, resolution: &str) -> Response {
     let galley = ui.fonts(|f| {
         f.layout_no_wrap(
             label.to_string(),
@@ -1052,4 +1235,104 @@ fn stats_row(ui: &mut Ui, label: &str, value: &str) {
         );
         ui.add(Label::new(RichText::new(value).size(12.5).color(TEXT)).truncate());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(ctx: &Context, time: f64, events: Vec<egui::Event>, clicked: &mut bool, sub_clicked: &mut bool) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::Area::new(Id::new("test_menu"))
+                .order(Order::Foreground)
+                .fixed_pos(Pos2::new(100.0, 100.0))
+                .show(ctx, |ui| {
+                    ui.set_width(248.0);
+                    let row = control_menu_row(ui, Icon::Exit, "退出远控", "", false, true, true);
+                    if row.clicked() {
+                        *clicked = true;
+                    }
+                    let option = submenu_option_row(ui, "均衡", "最高 1920 px", true, true);
+                    if option.clicked() {
+                        *sub_clicked = true;
+                    }
+                });
+        });
+    }
+
+    #[test]
+    fn custom_menu_rows_receive_pointer_clicks() {
+        let ctx = Context::default();
+        let _ = crate::fonts::install(&ctx);
+        let mut clicked = false;
+        let mut sub_clicked = false;
+        // Let the Area complete its first-frame sizing pass before clicking.
+        run_frame(&ctx, 0.0, vec![], &mut clicked, &mut sub_clicked);
+        run_frame(&ctx, 0.05, vec![], &mut clicked, &mut sub_clicked);
+        // Exit row is 36px tall at the top of the Area (top-left 100,100).
+        let exit_pos = Pos2::new(200.0, 118.0);
+        run_frame(&ctx, 0.1, vec![egui::Event::PointerMoved(exit_pos)], &mut clicked, &mut sub_clicked);
+        run_frame(
+            &ctx,
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: exit_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut clicked,
+            &mut sub_clicked,
+        );
+        run_frame(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: exit_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut clicked,
+            &mut sub_clicked,
+        );
+        run_frame(&ctx, 0.25, vec![], &mut clicked, &mut sub_clicked);
+        assert!(clicked, "custom main menu row should register clicks");
+
+        // Submenu option row sits below the main row: click at y=160.
+        let option_pos = Pos2::new(200.0, 160.0);
+        run_frame(&ctx, 0.3, vec![egui::Event::PointerMoved(option_pos)], &mut clicked, &mut sub_clicked);
+        run_frame(
+            &ctx,
+            0.35,
+            vec![egui::Event::PointerButton {
+                pos: option_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut clicked,
+            &mut sub_clicked,
+        );
+        run_frame(
+            &ctx,
+            0.4,
+            vec![egui::Event::PointerButton {
+                pos: option_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut clicked,
+            &mut sub_clicked,
+        );
+        run_frame(&ctx, 0.45, vec![], &mut clicked, &mut sub_clicked);
+        assert!(sub_clicked, "custom submenu option row should register clicks");
+    }
 }

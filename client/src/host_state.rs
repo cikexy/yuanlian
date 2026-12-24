@@ -79,6 +79,9 @@ pub struct Runtime {
     pub frames_sent: u64,
     pub bytes_sent: u64,
     pub session_count: u64,
+    /// Per-session capture overrides requested by the viewer's 控制中心 (not persisted).
+    pub quality_override: Option<u8>,
+    pub max_width_override: Option<u32>,
 }
 
 impl Runtime {
@@ -94,6 +97,8 @@ impl Runtime {
             frames_sent: 0,
             bytes_sent: 0,
             session_count: 0,
+            quality_override: None,
+            max_width_override: None,
         }
     }
 }
@@ -119,6 +124,18 @@ pub struct HostState {
 impl HostState {
     pub fn config_snapshot(&self) -> Config {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Effective capture parameters for the active session: saved host settings
+    /// plus optional temporary overrides sent from the viewer's 控制中心.
+    /// Returns `(max_fps, max_width, jpeg_quality)`.
+    pub fn capture_params(&self) -> (u32, u32, u8) {
+        let cfg = self.config_snapshot();
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let fps = u32::from(cfg.max_fps.clamp(5, 120));
+        let max_width = rt.max_width_override.unwrap_or(cfg.max_width).clamp(640, 3840);
+        let quality = rt.quality_override.unwrap_or(cfg.quality).clamp(30, 95);
+        (fps, max_width, quality)
     }
 
     pub fn log(&self, level: &str, message: impl Into<String>) {

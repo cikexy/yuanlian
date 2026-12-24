@@ -139,6 +139,9 @@ pub struct App {
     show_control_center: bool,
     control_submenu: Option<ControlSubmenu>,
     show_net_stats: bool,
+    control_menu_rect: Option<Rect>,
+    control_submenu_rect: Option<Rect>,
+    stats_popup_rect: Option<Rect>,
     audio_error_shown: Option<String>,
 
     // Remote session
@@ -169,6 +172,8 @@ pub struct App {
     screenshot_open: Option<String>,
     screenshot_size: Option<Vec2>,
     screenshot_connected_applied: bool,
+    screenshot_control: Option<String>,
+    screenshot_control_applied: bool,
 }
 
 pub struct ScreenshotJob {
@@ -240,6 +245,9 @@ impl App {
             show_control_center: false,
             control_submenu: None,
             show_net_stats: false,
+            control_menu_rect: None,
+            control_submenu_rect: None,
+            stats_popup_rect: None,
             audio_error_shown: None,
             texture: None,
             frame_gen_seen: 0,
@@ -265,6 +273,8 @@ impl App {
                 Some(Vec2::new(w.trim().parse().ok()?, h.trim().parse().ok()?))
             }),
             screenshot_connected_applied: false,
+            screenshot_control: std::env::var("YUANLIAN_SCREENSHOT_CONTROL").ok(),
+            screenshot_control_applied: false,
         };
         app.refresh_monitors();
 
@@ -436,6 +446,9 @@ impl App {
         self.show_control_center = false;
         self.control_submenu = None;
         self.show_net_stats = false;
+        self.control_menu_rect = None;
+        self.control_submenu_rect = None;
+        self.stats_popup_rect = None;
         self.audio_error_shown = None;
         self.session_started = None;
         self.conn = None;
@@ -492,6 +505,9 @@ impl App {
         self.show_control_center = false;
         self.control_submenu = None;
         self.show_net_stats = false;
+        self.control_menu_rect = None;
+        self.control_submenu_rect = None;
+        self.stats_popup_rect = None;
         self.audio_error_shown = None;
         self.session_started = None;
         self.tab = HomeTab::Remote;
@@ -554,6 +570,20 @@ impl App {
             let _ = conn.tx.send(Command::Json(payload));
         }
         self.text_input.clear();
+    }
+
+    /// Sends a whitelisted 控制中心 command to the controlled host.
+    fn send_host_control(&self, action: &str, preset: Option<&str>) {
+        let mut payload = serde_json::json!({
+            "type": "control",
+            "action": action,
+        });
+        if let Some(preset) = preset {
+            payload["preset"] = serde_json::json!(preset);
+        }
+        if let Some(conn) = &self.conn {
+            let _ = conn.tx.send(Command::Json(payload.to_string()));
+        }
     }
 
     /// Switches the native window between the fixed home size (1080×690,

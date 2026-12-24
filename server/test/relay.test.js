@@ -402,6 +402,35 @@ test('forwards audio frames and clipboard text both ways with size limits', asyn
   }
 });
 
+test('forwards whitelisted control center commands and notices', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    const { ctrl } = await startSession(env, host);
+
+    ctrl.sendJson({ type: 'control', action: 'next_monitor' });
+    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'next_monitor' });
+
+    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'balanced' });
+    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'quality', preset: 'balanced' });
+
+    // Unknown actions and out-of-range presets are dropped without reaching the host.
+    ctrl.sendJson({ type: 'control', action: 'run_shell' });
+    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'ultra' });
+    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'auto', extra: 'ignored' });
+    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'quality', preset: 'auto' });
+
+    host.client.sendJson({ type: 'control_status', action: 'monitor', ok: true, message: '已切换到显示器 2', displayIndex: 1 });
+    const notice = await ctrl.nextJson('control_status');
+    assert.equal(notice.message, '已切换到显示器 2');
+    assert.equal(notice.displayIndex, 1);
+
+    host.client.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('health endpoint reports version and live counters', async () => {
   const env = await makeServer();
   try {

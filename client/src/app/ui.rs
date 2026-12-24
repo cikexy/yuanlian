@@ -119,6 +119,10 @@ pub(super) enum Icon {
     ChevronRight,
     SignalBars,
     Check,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 pub(super) fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32, bg: Option<Color32>) {
@@ -370,7 +374,70 @@ pub(super) fn paint_icon_at(
                 Stroke::new((2.0 * s).max(1.4), color),
             ));
         }
+        Icon::WindowMinimize => {
+            painter.line_segment(
+                [pt(-4.6, 0.0), pt(4.6, 0.0)],
+                Stroke::new((1.5 * s).max(1.2), color),
+            );
+        }
+        Icon::WindowMaximize => {
+            painter.rect_stroke(
+                rect(-4.7, -4.7, 4.7, 4.7),
+                radius(0.8),
+                Stroke::new((1.4 * s).max(1.1), color),
+                StrokeKind::Inside,
+            );
+        }
+        Icon::WindowRestore => {
+            let sw = Stroke::new((1.4 * s).max(1.1), color);
+            painter.rect_stroke(rect(-4.8, -1.6, 1.6, 4.8), radius(0.8), sw, StrokeKind::Inside);
+            painter.add(Shape::line(
+                vec![pt(-1.6, -4.8), pt(4.8, -4.8), pt(4.8, 1.6)],
+                sw,
+            ));
+        }
+        Icon::WindowClose => {
+            let sw = Stroke::new((1.45 * s).max(1.15), color);
+            painter.line_segment([pt(-4.4, -4.4), pt(4.4, 4.4)], sw);
+            painter.line_segment([pt(-4.4, 4.4), pt(4.4, -4.4)], sw);
+        }
     }
+}
+
+/// Custom frameless-window control (minimize / maximize / restore / close),
+/// painted in the same vector style as the rest of the UI.
+pub(super) fn window_control_button(ui: &mut Ui, icon: Icon, height: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, height), Sense::click());
+    let hovered = response.hovered();
+    let is_close = matches!(icon, Icon::WindowClose);
+    if hovered {
+        ui.painter().rect_filled(
+            rect,
+            8.0,
+            if is_close {
+                Color32::from_rgb(253, 230, 230)
+            } else {
+                Color32::from_rgb(224, 232, 244)
+            },
+        );
+    }
+    let color = if is_close && hovered {
+        DANGER
+    } else if hovered {
+        TEXT
+    } else {
+        Color32::from_rgb(66, 76, 92)
+    };
+    paint_icon_at(ui.painter(), icon, rect.center(), 14.0, color, None);
+    let tip = match icon {
+        Icon::WindowMinimize => "最小化",
+        Icon::WindowMaximize => "最大化",
+        Icon::WindowRestore => "还原",
+        _ => "关闭",
+    };
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
 }
 
 pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
@@ -471,19 +538,27 @@ fn run_screenshot_job(ctx: &Context, job: &mut ScreenshotJob) -> bool {
 impl App {
     /// Local-only keyboard shortcuts for the connected window (not forwarded to the peer).
     fn handle_local_shortcuts(&mut self, ctx: &Context) {
-        let toggle_fullscreen = ctx.input(|i| {
+        let (toggle_fullscreen, next_monitor) = ctx.input(|i| {
             let m = i.modifiers;
-            (m.ctrl || m.command) && m.alt && i.key_pressed(egui::Key::F)
+            let combo = (m.ctrl || m.command) && m.alt;
+            (
+                combo && i.key_pressed(egui::Key::F),
+                combo && i.key_pressed(egui::Key::ArrowRight),
+            )
         });
+        if next_monitor {
+            self.send_host_control("next_monitor", None);
+        }
         if toggle_fullscreen {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
         }
-        // Swallow the combo so the remote computer does not also receive F.
+        // Swallow the combos so the remote computer does not also receive them.
         ctx.input_mut(|i| {
             i.events.retain(|event| match event {
-                egui::Event::Key { key: egui::Key::F, modifiers, .. } => {
-                    !(modifiers.alt && (modifiers.ctrl || modifiers.command))
+                egui::Event::Key { key, modifiers, .. } => {
+                    let combo = modifiers.alt && (modifiers.ctrl || modifiers.command);
+                    !(combo && matches!(key, egui::Key::F | egui::Key::ArrowRight))
                 }
                 _ => true,
             });
@@ -716,6 +791,21 @@ impl eframe::App for App {
                     _ => {}
                 }
             }
+            if self.screenshot.is_some() && !self.screenshot_control_applied {
+                if self
+                    .session_started
+                    .is_some_and(|start| start.elapsed() >= Duration::from_millis(1500))
+                {
+                    self.screenshot_control_applied = true;
+                    match self.screenshot_control.as_deref() {
+                        Some("next_monitor") => self.send_host_control("next_monitor", None),
+                        Some(value) if value.starts_with("quality:") => {
+                            self.send_host_control("quality", Some(&value["quality:".len()..]));
+                        }
+                        _ => {}
+                    }
+                }
+            }
         } else {
             self.session_started = None;
         }
@@ -749,15 +839,19 @@ impl eframe::App for App {
                     self.handle_local_shortcuts(ctx);
                 }
                 self.handle_session_input(ctx, input_blocked, platform);
-                let (clipboard_error, audio_error, audio_remote_error) = {
+                let (clipboard_error, audio_error, audio_remote_error, session_notice) = {
                     let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         std::mem::take(&mut guard.clipboard_error),
                         guard.audio_error.clone(),
                         guard.audio_remote_error.clone(),
+                        guard.session_notice.take(),
                     )
                 };
                 if clipboard_error { self.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
+                if let Some((ok, message)) = session_notice {
+                    self.toast(message, !ok);
+                }
                 let audio_issue = if let Some(error) = audio_error {
                     Some(format!("无法播放远程声音：{error}"))
                 } else {

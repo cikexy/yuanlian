@@ -52,6 +52,12 @@ pub struct Shared {
     pub recv_bytes: u64,
     /// Time spent decoding the latest displayed video frame, in milliseconds.
     pub frame_latency_ms: Option<u32>,
+    /// Zero-based index of the display currently shared by the host.
+    pub monitor_index: u32,
+    /// Temporary capture-quality preset chosen in 控制中心 ("auto" by default).
+    pub quality_preset: String,
+    /// One-shot status message from the host (shown as a toast by the UI).
+    pub session_notice: Option<(bool, String)>,
 }
 
 pub fn new_state() -> State {
@@ -69,6 +75,9 @@ pub fn new_state() -> State {
         audio_remote_error: None,
         recv_bytes: 0,
         frame_latency_ms: None,
+        monitor_index: 0,
+        quality_preset: "auto".to_string(),
+        session_notice: None,
     }))
 }
 
@@ -140,6 +149,9 @@ pub fn connect(
         guard.audio_active = false;
         guard.recv_bytes = 0;
         guard.frame_latency_ms = None;
+        guard.monitor_index = 0;
+        guard.quality_preset = "auto".to_string();
+        guard.session_notice = None;
         guard.attempt
     };
     let shared_clone = shared.clone();
@@ -467,6 +479,9 @@ async fn run_attempt(
                                     s.audio_error = None;
                                     s.audio_remote_error = None;
                                     s.clipboard_enabled = clipboard_enabled;
+                                    s.monitor_index = 0;
+                                    s.quality_preset = "auto".to_string();
+                                    s.session_notice = None;
                                 });
                                 if clipboard_enabled {
                                     let (clip_tx, clip_rx) = std::sync::mpsc::channel();
@@ -498,6 +513,40 @@ async fn run_attempt(
                                 });
                             }
                             "clipboard_error" => update(&shared, attempt, |s| s.clipboard_error = true),
+                            "control_status" => {
+                                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                                let message: String = value
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .chars()
+                                    .filter(|ch| !ch.is_control())
+                                    .take(160)
+                                    .collect();
+                                let display_index = value
+                                    .get("displayIndex")
+                                    .and_then(Value::as_u64)
+                                    .map(|index| index.min(15) as u32);
+                                let preset = value
+                                    .get("preset")
+                                    .and_then(Value::as_str)
+                                    .filter(|preset| matches!(*preset, "auto" | "original" | "balanced" | "smooth"))
+                                    .map(str::to_string);
+                                if !message.is_empty() {
+                                    eprintln!("[control] {message}");
+                                }
+                                update(&shared, attempt, |s| {
+                                    if let Some(index) = display_index {
+                                        s.monitor_index = index;
+                                    }
+                                    if let Some(preset) = preset {
+                                        s.quality_preset = preset;
+                                    }
+                                    if !message.is_empty() {
+                                        s.session_notice = Some((ok, message));
+                                    }
+                                });
+                            }
                             "clipboard" => {
                                 if let Some(text) = value
                                     .get("text")

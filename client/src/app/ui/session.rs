@@ -19,6 +19,7 @@ impl App {
         host_cfg: &Config,
     ) {
         let connected = status.is_connected();
+        session_resize_handles(ctx, connected && !self.fullscreen);
         let resolution = self
             .texture
             .as_ref()
@@ -143,6 +144,73 @@ impl App {
             OverlayAction::Back => self.leave_session(ctx, false, true),
         }
     }
+}
+
+/// Frameless windows lose the native resize border, so thin invisible drag
+/// strips along the window edges/corners request resizes explicitly.
+fn session_resize_handles(ctx: &Context, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 12.0;
+    use egui::viewport::ResizeDirection as Dir;
+    let strips: [(Dir, Rect, egui::CursorIcon); 8] = [
+        (
+            Dir::North,
+            Rect::from_min_max(Pos2::new(screen.left() + CORNER, screen.top()), Pos2::new(screen.right() - CORNER, screen.top() + EDGE)),
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            Dir::South,
+            Rect::from_min_max(Pos2::new(screen.left() + CORNER, screen.bottom() - EDGE), Pos2::new(screen.right() - CORNER, screen.bottom())),
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            Dir::West,
+            Rect::from_min_max(Pos2::new(screen.left(), screen.top() + CORNER), Pos2::new(screen.left() + EDGE, screen.bottom() - CORNER)),
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (
+            Dir::East,
+            Rect::from_min_max(Pos2::new(screen.right() - EDGE, screen.top() + CORNER), Pos2::new(screen.right(), screen.bottom() - CORNER)),
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (
+            Dir::NorthWest,
+            Rect::from_min_max(screen.min, Pos2::new(screen.left() + CORNER, screen.top() + CORNER)),
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (
+            Dir::NorthEast,
+            Rect::from_min_max(Pos2::new(screen.right() - CORNER, screen.top()), Pos2::new(screen.right(), screen.top() + CORNER)),
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            Dir::SouthWest,
+            Rect::from_min_max(Pos2::new(screen.left(), screen.bottom() - CORNER), Pos2::new(screen.left() + CORNER, screen.bottom())),
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            Dir::SouthEast,
+            Rect::from_min_max(Pos2::new(screen.right() - CORNER, screen.bottom() - CORNER), screen.max),
+            egui::CursorIcon::ResizeNwSe,
+        ),
+    ];
+    egui::Area::new(Id::new("session_resize_handles"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .show(ctx, |ui| {
+            for (index, (direction, rect, cursor)) in strips.into_iter().enumerate() {
+                let response = ui.interact(rect, Id::new(("session_resize", index)), Sense::drag());
+                if response.dragged() {
+                    ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+                }
+                let _ = response.on_hover_cursor(cursor);
+            }
+        });
 }
 
 pub(super) enum OverlayKind {

@@ -176,6 +176,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Frameless window controls on the custom title bar.
+                        if window_control_button(ui, Icon::WindowClose, TOPBAR_CONTROL_HEIGHT).clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        if window_control_button(ui, Icon::WindowMinimize, TOPBAR_CONTROL_HEIGHT).clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(2.0);
                         // Menu button (icon-only, UU-style); same height as the status pill.
                         let menu = topbar_icon_button(ui, Icon::Menu).on_hover_text("菜单");
                         if menu.clicked() {
@@ -202,6 +210,17 @@ impl App {
                         topbar_status_pill(ui, status, color).on_hover_text(&cfg.server);
                         ui.add_space(4.0);
                         ui.label(RichText::new(&cfg.name).size(13.5).color(TEXT));
+                        // Empty title-bar space drags the frameless window.
+                        let drag_w = ui.available_width().max(0.0);
+                        if drag_w > 1.0 {
+                            let (_, drag) = ui.allocate_exact_size(
+                                Vec2::new(drag_w, TOPBAR_CONTROL_HEIGHT),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.dragged() {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                        }
                     });
                 });
             });
