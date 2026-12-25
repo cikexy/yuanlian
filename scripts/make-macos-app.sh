@@ -46,6 +46,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>远联需要录制系统音频，以便把本机正在播放的声音共享给远程控制端。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>远联需要录制屏幕画面，以便向远程控制端共享本机屏幕。</string>
   ${ICON_KEY}
 </dict>
 </plist>
