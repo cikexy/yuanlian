@@ -505,25 +505,31 @@ impl AudioPlayer {
         let spawned = std::thread::Builder::new()
             .name("yuanlian-audio-playback".to_string())
             .spawn(move || {
-                // Preferred path: WinMM waveOut with 48 kHz stereo 16-bit PCM.
-                let winmm_error = match winmm::run(queue_thread.clone(), stop_thread.clone(), ready_tx.clone()) {
-                    Ok(()) => return,
-                    Err(error) => error,
-                };
-                if stop_thread.load(Ordering::Relaxed) {
-                    return;
-                }
-                eprintln!("[audio] WinMM 播放不可用（{winmm_error}），尝试 WASAPI 播放");
-                match run_playback_thread(queue_thread, stop_thread.clone()) {
+                // Primary path on Windows: cpal/WASAPI, the same playback path
+                // used up to v0.4.x. v0.5.0 switched Windows to WinMM waveOut
+                // first, but waveOut can open successfully and then stay silent
+                // depending on the audio driver, so WASAPI must be tried first.
+                // WinMM remains as a fallback for machines where WASAPI cannot
+                // open at all.
+                let wasapi_error = match run_playback_thread(queue_thread.clone(), stop_thread.clone()) {
                     Ok(stream) => {
                         let _ = ready_tx.send(Ok(()));
                         while !stop_thread.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(60));
                         }
                         drop(stream);
+                        return;
                     }
-                    Err(wasapi_error) => {
-                        let _ = ready_tx.send(Err(format!("{winmm_error}；{wasapi_error}")));
+                    Err(error) => error,
+                };
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                eprintln!("[audio] WASAPI 播放不可用（{wasapi_error}），尝试 WinMM 播放");
+                match winmm::run(queue_thread, stop_thread.clone(), ready_tx.clone()) {
+                    Ok(()) => {}
+                    Err(winmm_error) => {
+                        let _ = ready_tx.send(Err(format!("{wasapi_error}；{winmm_error}")));
                     }
                 }
             });
@@ -581,10 +587,9 @@ impl Drop for AudioPlayer {
     }
 }
 
-/// Windows playback through WinMM `waveOut` instead of WASAPI. The PCM stream
-/// is always 48 kHz stereo 16-bit, which every Windows audio device accepts via
-/// the system format converter. This avoids silent WASAPI/COM failures on some
-/// Windows machines while still keeping cpal for capture and macOS/Linux playback.
+/// Windows fallback playback through WinMM `waveOut` when cpal/WASAPI cannot
+/// open the output device. The PCM stream is always 48 kHz stereo 16-bit,
+/// which Windows resamples through the system format converter.
 #[cfg(target_os = "windows")]
 mod winmm {
     use super::*;

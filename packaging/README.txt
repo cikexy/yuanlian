@@ -1,4 +1,4 @@
-﻿远联 YuanLian 桌面客户端使用说明（v0.9.1）
+﻿远联 YuanLian 桌面客户端使用说明（v0.9.2）
 ==========================================
 
 远联只需要一个统一的客户端：两台电脑安装同一个程序。
@@ -10,19 +10,19 @@
     docker compose up -d --build
   默认宿主机映射 18080 到容器 8080（本机 nginx 占用了 8080）；访问 http://127.0.0.1:18080/ 。
   公网使用请在 Caddy/Nginx 后启用 HTTPS/WSS。
-  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.9.1。
+  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.9.2。
 
 二、安装客户端
   Windows（x64）：
-    双击 YuanLian-Setup-0.9.1-x64.exe 运行安装向导。默认安装到当前用户的
+    双击 YuanLian-Setup-0.9.2-x64.exe 运行安装向导。默认安装到当前用户的
     %LOCALAPPDATA%\Programs\YuanLian，不需要管理员权限；可选择创建桌面快捷方式、
     随 Windows 自动启动；安装完成后可从开始菜单「远联 YuanLian」或桌面快捷方式启动。
     在「设置 → 应用 → 已安装的应用」中可卸载（卸载不会删除设置、设备列表与记住的验证码）。
     喜欢免安装可下载 yuanlian-windows-x64.zip 解压后直接运行 yuanlian.exe。
 
   macOS（Intel + Apple Silicon 通用）：
-    打开 YuanLian-0.9.1-macos-universal.dmg，把「远联 YuanLian」拖到 Applications 文件夹；
-    或双击 YuanLian-0.9.1-macos-universal.pkg 按安装器向导安装到「应用程序」。
+    打开 YuanLian-0.9.2-macos-universal.dmg，把「远联 YuanLian」拖到 Applications 文件夹；
+    或双击 YuanLian-0.9.2-macos-universal.pkg 按安装器向导安装到「应用程序」。
     首次打开若提示无法验证开发者，请右键点击 App 选择「打开」，或在
     「系统设置 → 隐私与安全性」中点击「仍要打开」。
     yuanlian-macos-universal.zip 是直接解压得到 YuanLian.app 的压缩包。
@@ -90,7 +90,7 @@
      图片限制：最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB；不支持传文件/文件夹。
   7. 系统声音：被控端默认输出设备正在播放的声音会传到控制端（macOS 14.2+ 用
      CoreAudio 进程 Tap，Windows 被控端用 WASAPI loopback）。Windows 控制端优先用
-     WinMM waveOut 播放，失败会自动回退 WASAPI；控制端播放设备打开失败会每 3 秒自动重试
+     WASAPI（cpal）播放，WASAPI 无法打开时才回退 WinMM waveOut；控制端播放设备打开失败会每 3 秒自动重试
      并在恢复时清除错误提示，被控端采集失败（如默认输出设备缺失、被切换或音频服务重启）
      会每 2 秒自动重试；被控端关闭系统声音共享时会发送原因，控制端 6 秒内未收到任何声音
      包也会提示确认被控端已开启共享且正在播放。本机播放失败时弹出「无法播放远程声音：
@@ -136,7 +136,7 @@
   安装向导或「设置」可以控制开机自动启动；软件界面为原生无边框窗口，不会弹出控制台黑框，
   最小化/最大化/关闭使用界面顶栏自带按钮。
   被协助方若要在管理员窗口上接受控制，请以管理员身份运行；Ctrl+Alt+Del、UAC 提权弹窗不支持
-  键鼠注入。系统声音使用 WASAPI loopback 采集默认输出设备，控制端优先 WinMM、失败回退 WASAPI。
+  键鼠注入。系统声音使用 WASAPI loopback 采集默认输出设备，控制端优先 WASAPI（cpal），无法打开时回退 WinMM。
   无声音时请先确认被控端有默认声音输出设备且正在播放、两端均未静音，并查看界面弹出的
   声音异常提示；Windows 真机上的安装向导与声音链路未由本机验证。
 

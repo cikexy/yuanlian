@@ -5,7 +5,7 @@
 ; 当前用户的 Windows 启动项（HKCU\...\Run\YuanLian，与客户端设置页同一位置）。
 ;
 ; 由 scripts/build-dist.sh 调用：
-;   makensis /DVERSION=0.9.1 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
+;   makensis /DVERSION=0.9.2 /DSOURCE_EXE=... /DICON_PATH=... /DREADME_PATH=... \
 ;            /DOUT_FILE=... scripts/windows-installer.nsi
 
 !include "MUI2.nsh"

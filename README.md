@@ -18,7 +18,7 @@
 - **统一客户端（原生桌面软件）**：Rust + egui/eframe 直接绘制窗口，不依赖浏览器或 WebView；Windows / macOS / Linux 编译为单个可执行文件。
 - **免注册免登录**：首次启动自动向中继注册并分配固定 9 位设备 ID；凭据（`id` + `secret`）保存在本机配置文件，服务端只保存 `secret` 的 SHA-256 哈希。
 - **随机临时密码 / 自定义密码**：默认启动时随机生成 8 位易读密码，仅存在内存，每次会话结束自动更换，也可在首页手动更换；在「设置」中填写 4–64 个字符即可改用固定的自定义密码（会话结束、连续 5 次错误都不再自动更换），清空后恢复随机临时密码。
-- **参考 OpenRemote 桌面版的界面重设计（v0.9.1）**：
+- **参考 OpenRemote 桌面版的界面重设计（v0.9.2）**：
   - **无边框圆角窗口与左上角窗口按钮**：整个客户端去掉系统标题栏，改用 OpenRemote 桌面版风格的无边框窗口与左上角红黄绿三点按钮（关闭/最小化/最大化）；macOS 保留系统原生圆角与阴影（首页与会话窗口四角均为适中圆角，不裁切控件），Windows/Linux 使用无边框窗口。首页未连接时固定 1080 × 690（绿色按钮置灰），会话连接后变为可自由拖拽缩放/最大化的窗口（最小 720 × 480，四边/四角均可拖动），断开后恢复固定的首页窗口。首页侧栏顶部与会话顶栏均可拖动窗口，会话顶栏空白处双击切换最大化。
   - **色彩与字体（OpenRemote 设计令牌）**：页面背景 `#F2F4F7`、冷灰侧栏 `#E8EAEE`、纯白主区域/卡片 `#FFFFFF`、发丝边框 `#E2E5EA`、分隔线 `#ECEEF1`、输入框底色 `#F6F7F9`、主色 `#3378F6`、危险色 `#E5484D`、在线绿 `#22C55E`、黑色状态胶囊 `#16181D`；正文 14px、标签 13px、说明 12px、页头 16px semibold、卡片标题 20px semibold、设备 ID/验证码 32px semibold；macOS 使用苹方 PingFang SC Regular / Semibold，Windows 使用微软雅黑 Regular / Bold，界面图标全部为本机手绘矢量图标。
   - **248px 左侧栏**：顶部为窗口三点按钮；分组「我的设备」直接列出已保存设备（圆角平台图标、备注/名称、收藏星标，点击即带入「远程协助」页并自动填入记住的验证码），下方为「全部设备」入口；分组「远程协助」包含「开始协助」与「收藏设备」；底部固定「设置」。选中项为圆角灰底 + 蓝色图标，无左侧蓝条与品牌文字。
@@ -33,11 +33,11 @@
 - **记住验证码（连接成功后自动保存）**：连接成功后按对方设备 ID 把已验证的验证码保存在本机 `history.json`（Unix 权限 `0600`，与 `config.json` 同级）；下次在「我的设备」点「连接」即直接连接，点选设备/粘贴分享信息/在首页填入该设备 ID 或命令行 `--id`（不传 `--password`）都会自动带入。连接失败不会新增设备或覆盖已记住的验证码；新验证码连接成功后会更新；在「我的设备」移除设备会同时删除其记住的验证码。验证码为**本机明文保存**，请勿把 `history.json` 或配置目录交给他人，公用电脑请及时移除设备。
 - **已移除的功能**：设置页的「运行日志」、侧栏与首页的「连接记录」「最近连接」、设备页说明文字以及左上角程序名称均已去掉；连接记录不再写入或展示，旧版 `history.json` 中的 `records` 会在下次保存时自动清除。
 - **被控能力内嵌**：同一个客户端后台运行本机服务，接收连接请求、校验连接密码、采集屏幕、编码 JPEG、采集系统声音、同步文本/截图剪贴板、注入键鼠与文本、统计流量。
-- **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发（控制端队列上限 1 秒，约 20 ms 一包）；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。**Windows 控制端优先使用 WinMM `waveOut`（48 kHz 立体声 16-bit PCM）**，打开或写入失败时自动回退到 cpal WASAPI 播放；控制端播放设备打开失败会每 3 秒自动重试（切换/热插拔输出设备后可恢复）并自动清除错误提示。Windows/macOS/Linux 被控端采集失败会每 2 秒自动重试（例如默认输出设备暂时缺失、切换设备或音频服务重启），并通过 `audio_status` 告知控制端具体原因；被控端关闭系统声音共享时会发送「对方已关闭系统声音共享」，控制端 6 秒内未收到任何声音包也会提示确认被控端已开启共享且正在播放。播放失败或对方无法采集时，控制端会弹出中文提示（如「无法播放远程声音：…」「对方未能共享系统声音：…」），控制中心也会显示「对方未共享系统声音」；点击会话顶栏扬声器图标或控制中心「静音远程声音」都会提示已静音/已恢复。
+- **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发（控制端队列上限 1 秒，约 20 ms 一包）；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。**Windows 控制端优先使用 cpal/WASAPI 播放（v0.4 及更早版本使用的播放路径，已恢复为默认）**，仅在 WASAPI 无法打开输出设备时才回退到 WinMM `waveOut`（48 kHz 立体声 16-bit PCM）；控制端播放设备打开失败会每 3 秒自动重试（切换/热插拔输出设备后可恢复）并自动清除错误提示。Windows/macOS/Linux 被控端采集失败会每 2 秒自动重试（例如默认输出设备暂时缺失、切换设备或音频服务重启），并通过 `audio_status` 告知控制端具体原因；被控端关闭系统声音共享时会发送「对方已关闭系统声音共享」，控制端 6 秒内未收到任何声音包也会提示确认被控端已开启共享且正在播放。播放失败或对方无法采集时，控制端会弹出中文提示（如「无法播放远程声音：…」「对方未能共享系统声音：…」），控制中心也会显示「对方未共享系统声音」；点击会话顶栏扬声器图标或控制中心「静音远程声音」都会提示已静音/已恢复。
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.9.1-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.9.1-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.9.1-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.9.2-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.9.2-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.9.2-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -93,7 +93,7 @@ yuanlian/
 │   │   ├── host_input.rs           # enigo 键鼠/滚轮/文本注入
 │   │   ├── host_ops.rs             # 设置、换密码、审批、断开、重连操作
 │   │   ├── host_protocol.rs        # YLF1 帧编码、输入事件定义
-│   │   ├── audio.rs                # YLA1 系统声音：cpal 回环采集（失败重试）+ 重采样 + WinMM/WASAPI 播放回退
+│   │   ├── audio.rs                # YLA1 系统声音：cpal 回环采集（失败重试）+ 重采样 + WASAPI 优先 / WinMM 回退
 │   │   ├── clipboard.rs            # arboard 纯文本/截图剪贴板轮询同步与去重
 │   │   ├── autostart.rs            # 开机自动启动：macOS LaunchAgent / Windows Run / Linux XDG
 │   │   ├── control.rs              # 远程协助：WebSocket、hello、认证、记住验证码、帧解码、音频播放
@@ -289,7 +289,7 @@ Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json
   - **屏幕录制**：本机作为被协助方时采集画面；授权后需重启客户端；
   - **辅助功能**：向本机注入对方的鼠标和键盘操作；未授权时仍能看画面，但本机日志会提示输入注入未就绪。
   - **系统声音**：macOS 14.2 及以上通过 CoreAudio 进程 Tap 采集默认输出设备的系统声音，不需要麦克风权限；低于 14.2 的系统会自动跳过声音共享并在日志中提示，同时在控制端弹出「对方未能共享系统声音：被控端系统版本过低…」（应用仍可正常使用画面与控制）。CoreAudio 采用弱链接，因此旧系统可以启动客户端并正常播放来自其他被控端的声音。
-- **Windows**：普通桌面会话一般无需额外授权；控制管理员窗口需客户端也以管理员身份运行。锁屏 / UAC 提权弹窗与 `Ctrl+Alt+Del` 不支持注入。控制端播放声音优先 WinMM `waveOut`，失败自动回退 WASAPI；被控端使用 WASAPI loopback 采集默认输出设备，失败每 2 秒自动重试。
+- **Windows**：普通桌面会话一般无需额外授权；控制管理员窗口需客户端也以管理员身份运行。锁屏 / UAC 提权弹窗与 `Ctrl+Alt+Del` 不支持注入。控制端播放声音优先 cpal/WASAPI，WASAPI 无法打开时回退 WinMM `waveOut`；被控端使用 WASAPI loopback 采集默认输出设备，失败每 2 秒自动重试。
 - **Linux**：需要在图形会话（建议 X11）运行并具备显示、输入设备权限；原生窗口需要 OpenGL（已启用 X11/Wayland 后端）。Wayland 下采集与输入注入受桌面环境限制。
 
 ---
@@ -421,10 +421,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.9.1-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.9.2-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（`yuanlian.exe` + `README.txt`） |
-| `dist/YuanLian-0.9.1-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`YuanLian.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.9.1-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.9.2-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`YuanLian.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.9.2-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/YuanLian.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -457,11 +457,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.9.1 \
+makensis -V2 -DVERSION=0.9.2 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/yuanlian.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.9.1-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.9.2-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -479,7 +479,7 @@ makensis -V2 -DVERSION=0.9.1 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.9.1 && git push origin v0.9.1
+git tag v0.9.2 && git push origin v0.9.2
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -490,7 +490,7 @@ git tag v0.9.1 && git push origin v0.9.1
 
 - **中继模型**：V1 不穿透 NAT 做 P2P，所有屏幕帧、系统声音、剪贴板和输入经服务端转发；默认 60 fps / 画质 62 / 最大宽度 1920，但实际帧率与带宽取决于本机 CPU（CPU 采屏 + JPEG 编码）、网络带宽和显示分辨率，4K / 120 fps 只是可配置的上限而非保证值。
 - **单显示器、单控制者**：一次会话同一时刻只显示一块显示器，不支持多屏拼接；被控端连接多块显示器时可用控制中心的「切换下一个屏幕」或 `Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）逐块切换（分辨率与输入坐标同步更新），只有一块时提示无法切换；外设重定向暂未支持；同一设备同一时刻只允许一个远程协助会话。
-- **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风、不是被控端麦克风输入）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap）；Windows 被控端使用 WASAPI loopback，macOS/Linux/Windows 被控端采集失败时每 2 秒自动重试，并把原因通过 `audio_status` 通知控制端（画面继续共享）。**Windows 控制端优先 WinMM `waveOut`，失败自动回退 cpal WASAPI；macOS/Linux 控制端使用 cpal**。若 Windows 真机没有声音，请先确认被控端有默认输出设备且正在播放、未被静音，控制端默认输出设备与音量正常，并查看界面弹出的声音异常提示与终端日志；受 DRM 保护的音视频可能采集到静音。同一台电脑同时运行被控端和控制端测试会形成回环回声，请在两台电脑间验证。Linux 音频依赖 cpal 后端，未做实测。
+- **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风、不是被控端麦克风输入）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap）；Windows 被控端使用 WASAPI loopback，macOS/Linux/Windows 被控端采集失败时每 2 秒自动重试，并把原因通过 `audio_status` 通知控制端（画面继续共享）。**Windows 控制端优先 cpal/WASAPI，WASAPI 打开失败时回退 WinMM `waveOut`；macOS/Linux 控制端使用 cpal**。v0.5.0–v0.9.2 曾把 Windows 控制端改为优先 WinMM，部分 Windows 机器上 waveOut 能打开却不出声（导致 Windows 远控本机无声）；v0.9.2 恢复为 WASAPI 优先。若 Windows 真机没有声音，请先确认被控端有默认输出设备且正在播放、未被静音，控制端默认输出设备与音量正常，并查看界面弹出的声音异常提示与终端日志；受 DRM 保护的音视频可能采集到静音。同一台电脑同时运行被控端和控制端测试会形成回环回声，请在两台电脑间验证。Linux 音频依赖 cpal 后端，未做实测。
 - **剪贴板限制**：支持纯文本（最多 32768 个字符）与截图/图片（PNG 经 `YLI1` 二进制帧，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB）；不支持文件/文件夹、富文本格式（Word、网页富格式粘贴为纯文本）或剪贴板历史；图片最多约 700 ms 检测一次，因此复制截图后立刻粘贴时依赖粘贴前补发；会话建立前已复制的内容不会自动补发（会话开始后复制一次才会同步）。
 - **开机自动启动限制**：macOS 通过当前用户的 GUI LaunchAgent、Windows 通过 `HKCU\...\Run`、Linux 通过 XDG autostart 在**用户登录后**自动启动远联（不是未登录前的系统级服务，也非 LaunchDaemon/Windows 服务）；未登录、锁屏或服务尚未启动时无法连接。移动程序后重新运行会自动刷新启动项路径（Windows 的 Run 值在每次启动时刷新）。
 - **设备列表与记住的验证码**：只保存在本机 `history.json`，不跨设备云同步；最多 100 台设备；**验证码为明文保存**（Unix `0600`），移除设备会删除对应验证码；旧版连接记录会被丢弃且不再产生新记录。Linux 开机自启动条目与其他平台的渲染有单元测试，但 Linux 桌面环境未做端到端实测。
@@ -499,8 +499,8 @@ git tag v0.9.1 && git push origin v0.9.1
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
 - **GPU / 画质**：CPU 采屏 + JPEG 编码（未使用硬件编码器），4K / 120 fps 时单帧约数 MB、每秒数据量很高，一般只在局域网/高带宽且 CPU 足够强时接近上限；适合办公协助与影音演示，不适合竞技游戏串流。控制中心的画质档位仅在本次会话内覆盖被控端的 `max_width` 与 JPEG 质量（清晰优先 3840 px/Q82、均衡 1920 px/Q70、省流 1280 px/Q55，或跟随被控端设置），不写回 `config.json`，断开后恢复；帧率上限仍由被控端设置决定。
 - **分发**：Windows 已提供 NSIS 安装向导、macOS 已提供 DMG 拖拽安装与 PKG 安装器，但均为未做代码签名/公证的本地与 CI 构建：macOS 首次打开可能需在系统设置中允许，Windows SmartScreen 可能提示未知发布者；客户端仍无系统托盘、自更新和自动升级；Linux 目前仅提供源码构建，未提供 deb/rpm/AppImage 安装包。
-- **界面参考说明**：v0.9.1 按 OpenRemote（github.com/pepedd864/open-remote）桌面版的布局与视觉规范重做并打磨界面：冷灰侧栏 + 白色主区域、OpenRemote 设计令牌的配色/字号/圆角/间距、首屏卡片、胶囊按钮、38px 输入框、黑色在线胶囊、左上角红黄绿窗口按钮、会话顶栏的设备/显示器标签与控制中心浮层菜单等；仅参考布局与视觉设计，不包含 OpenRemote 的源代码、品牌素材或完整功能。界面不是其 1:1 像素级复刻；macOS 首页与会话窗口均使用系统原生圆角与阴影（Windows/Linux 无边框窗口不显示原生标题栏阴影/圆角）；网络详情中丢包率按 TCP 显示 0.0%，被控端/控制端 IP 因经中继转发不暴露，帧延时为本地解码耗时，带宽按每秒接收字节估算。
-- **Windows 真机验证**：Windows 安装包由 macOS 交叉编译与 CI 生成，本机无法启动 Windows 真机验证安装向导与声音采集/播放；Windows 音频的 WinMM→WASAPI 回退、采集重试与 `audio_status` 提示已通过交叉编译检查，macOS 端到端声音链路已实测，Windows 真机结果请以实际运行为准。
+- **界面参考说明**：v0.9.2 按 OpenRemote（github.com/pepedd864/open-remote）桌面版的布局与视觉规范重做并打磨界面：冷灰侧栏 + 白色主区域、OpenRemote 设计令牌的配色/字号/圆角/间距、首屏卡片、胶囊按钮、38px 输入框、黑色在线胶囊、左上角红黄绿窗口按钮、会话顶栏的设备/显示器标签与控制中心浮层菜单等；仅参考布局与视觉设计，不包含 OpenRemote 的源代码、品牌素材或完整功能。界面不是其 1:1 像素级复刻；macOS 首页与会话窗口均使用系统原生圆角与阴影（Windows/Linux 无边框窗口不显示原生标题栏阴影/圆角）；网络详情中丢包率按 TCP 显示 0.0%，被控端/控制端 IP 因经中继转发不暴露，帧延时为本地解码耗时，带宽按每秒接收字节估算。
+- **Windows 真机验证**：Windows 安装包由 macOS 交叉编译与 CI 生成，本机无法启动 Windows 真机验证安装向导与声音采集/播放；Windows 音频的 WASAPI 优先 / WinMM 回退、采集重试与 `audio_status` 提示已通过交叉编译检查，macOS 端到端声音链路已实测，Windows 真机结果请以实际运行为准。
 - **中文字体**：依赖系统字体；缺失时设置 `YUANLIAN_CJK_FONT`。
 - **设备 ID 持久性**：`agents.json` 丢失后原客户端重新注册会获得新 ID；请备份服务端数据卷或本机配置中的 `id`/`secret`。
 - **非端到端加密**：中继可见转发内容（不落盘）；公网必须使用 HTTPS/WSS，本地 `127.0.0.1` 的明文 `ws://` 仅用于内网/调试。
