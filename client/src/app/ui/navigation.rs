@@ -193,7 +193,7 @@ impl App {
                 );
 
                 // Scrollable navigation sections.
-                let footer_h = 50.0;
+                let footer_h = 64.0;
                 let body_h = (ui.available_height() - footer_h).max(100.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), body_h),
@@ -266,7 +266,7 @@ impl App {
                     Vec2::new(ui.available_width(), footer_h),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         let width = ui.available_width();
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
@@ -278,7 +278,6 @@ impl App {
                             0.0,
                             BORDER_SOFT,
                         );
-                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(8.0);

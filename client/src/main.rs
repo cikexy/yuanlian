@@ -257,17 +257,33 @@ fn run(cli: Cli) -> Result<()> {
     // The home window is fixed at 1080x690 (no resize, no maximize button).
     // Once a remote session is connected it becomes freely resizable and the
     // remote picture scales with it; disconnecting restores the fixed size.
+    //
+    // Frameless title bar, while keeping native rounded window corners:
+    // on macOS we keep the titled NSWindow (for its rounded corners, shadow and
+    // native edge resizing) but hide the title bar, title and traffic lights and
+    // let the content fill the whole window; our own top bar draws the window
+    // controls. Windows/Linux use a plain undecorated window.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("远联 YuanLian")
+        .with_app_id("io.yuanlian.desktop")
+        .with_decorations(cfg!(target_os = "macos"))
+        .with_inner_size([1080.0, 690.0])
+        .with_min_inner_size([1080.0, 690.0])
+        .with_max_inner_size([1080.0, 690.0])
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_fullscreen(cli.fullscreen);
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_titlebar_buttons_shown(false)
+            .with_title_shown(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("远联 YuanLian")
-            .with_app_id("io.yuanlian.desktop")
-            .with_decorations(false)
-            .with_inner_size([1080.0, 690.0])
-            .with_min_inner_size([1080.0, 690.0])
-            .with_max_inner_size([1080.0, 690.0])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_fullscreen(cli.fullscreen),
+        viewport,
         ..Default::default()
     };
     let app_options = app::Options {

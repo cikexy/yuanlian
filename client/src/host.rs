@@ -820,6 +820,11 @@ impl Connection {
         let audio = if cfg.send_audio {
             Some(crate::audio::spawn_capture(self.state.clone(), self.audio_tx.clone()))
         } else {
+            crate::audio::announce_status(
+                &self.audio_tx,
+                false,
+                Some("对方已关闭系统声音共享"),
+            );
             None
         };
 

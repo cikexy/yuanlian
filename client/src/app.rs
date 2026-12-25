@@ -154,6 +154,7 @@ pub struct App {
     control_submenu_rect: Option<Rect>,
     stats_popup_rect: Option<Rect>,
     audio_error_shown: Option<String>,
+    audio_silent_warned: bool,
 
     // Remote session
     texture: Option<TextureHandle>,
@@ -260,6 +261,7 @@ impl App {
             control_submenu_rect: None,
             stats_popup_rect: None,
             audio_error_shown: None,
+            audio_silent_warned: false,
             texture: None,
             frame_gen_seen: 0,
             stage_rect: None,
@@ -467,6 +469,7 @@ impl App {
         self.control_submenu_rect = None;
         self.stats_popup_rect = None;
         self.audio_error_shown = None;
+        self.audio_silent_warned = false;
         self.session_started = None;
         self.conn = None;
         let mut stale = Vec::new();
@@ -526,6 +529,7 @@ impl App {
         self.control_submenu_rect = None;
         self.stats_popup_rect = None;
         self.audio_error_shown = None;
+        self.audio_silent_warned = false;
         self.session_started = None;
         self.tab = HomeTab::Remote;
         if self.fullscreen {

@@ -1118,6 +1118,18 @@ impl eframe::App for App {
                         self.toast(issue.clone(), true);
                         self.audio_error_shown = Some(issue);
                     }
+                } else if audio_active {
+                    self.audio_silent_warned = false;
+                } else if !self.audio_silent_warned
+                    && self
+                        .session_started
+                        .is_some_and(|start| start.elapsed() >= Duration::from_secs(6))
+                {
+                    self.audio_silent_warned = true;
+                    self.toast(
+                        "未收到对方系统声音：请确认被控端开启了「共享本机系统声音」且正在播放声音",
+                        true,
+                    );
                 }
             }
         }

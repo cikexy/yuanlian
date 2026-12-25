@@ -321,6 +321,8 @@ async fn run_attempt(
     let mut connected = false;
     let mut audio: Option<crate::audio::AudioPlayer> = None;
     let mut audio_failed = false;
+    let mut audio_retry_at: Option<std::time::Instant> = None;
+    let mut audio_last_error: Option<String> = None;
     let mut clipboard_tx: Option<std::sync::mpsc::Sender<crate::clipboard::Write>> = None;
     let mut ping_timer = tokio::time::interval(Duration::from_millis(2500));
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -384,20 +386,32 @@ async fn run_attempt(
                             }
                         });
                         if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
-                            if audio.is_none() && !audio_failed {
+                            // Retry opening the local output device every 3 s so
+                            // a missing/changed output device recovers mid-session.
+                            let may_retry = audio_retry_at
+                                .is_none_or(|at| at.elapsed() >= Duration::from_secs(3));
+                            if audio.is_none() && (!audio_failed || may_retry) {
                                 match crate::audio::AudioPlayer::start() {
                                     Ok(player) => {
+                                        audio_failed = false;
+                                        audio_retry_at = None;
+                                        audio_last_error = None;
                                         eprintln!("[audio] 已启动远程系统声音播放");
                                         audio = Some(player);
                                         update(&shared, attempt, |s| {
                                             if s.status.is_connected() {
                                                 s.audio_active = true;
+                                                s.audio_error = None;
                                             }
                                         });
                                     }
                                     Err(error) => {
                                         audio_failed = true;
-                                        eprintln!("[audio] 无法播放远程系统声音：{error}");
+                                        audio_retry_at = Some(std::time::Instant::now());
+                                        if audio_last_error.as_deref() != Some(error.as_str()) {
+                                            eprintln!("[audio] 无法播放远程系统声音：{error}");
+                                        }
+                                        audio_last_error = Some(error.clone());
                                         let message = error.clone();
                                         update(&shared, attempt, |s| s.audio_error = Some(message));
                                     }

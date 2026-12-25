@@ -200,8 +200,19 @@ impl App {
             self.send_host_control("next_monitor", None);
         }
         if toggle_mute {
-            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.audio_muted = !audio_muted;
+            let now_muted = {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.audio_muted = !audio_muted;
+                guard.audio_muted
+            };
+            self.toast(
+                if now_muted {
+                    "已静音远程声音，再点一次恢复"
+                } else {
+                    "已恢复远程声音"
+                },
+                false,
+            );
         }
         if !connected {
             self.close_session_popups(ctx);
@@ -683,11 +694,22 @@ impl App {
                                             )
                                             .clicked()
                                             {
-                                                let mut guard = self
-                                                    .shared
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                guard.audio_muted = !audio_muted;
+                                                let now_muted = {
+                                                    let mut guard = self
+                                                        .shared
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.audio_muted = !audio_muted;
+                                                    guard.audio_muted
+                                                };
+                                                self.toast(
+                                                    if now_muted {
+                                                        "已静音远程声音，再点一次恢复"
+                                                    } else {
+                                                        "已恢复远程声音"
+                                                    },
+                                                    false,
+                                                );
                                             }
                                             submenu_info_row(
                                                 ui,

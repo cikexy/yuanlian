@@ -421,9 +421,10 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(field_w);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(field_w, 20.0),
+                    Vec2::new(field_w, 22.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_min_height(22.0);
                         ui.label(RichText::new("伙伴的设备 ID").size(14.0).color(TEXT));
                     },
                 );
@@ -482,17 +483,19 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(field_w);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(field_w, 20.0),
+                    Vec2::new(field_w, 22.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_min_height(22.0);
                         ui.label(RichText::new("设备验证码").size(14.0).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let label = if self.show_password { "隐藏" } else { "显示" };
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(label).size(12.5).color(ACCENT))
-                                        .frame(false),
-                                )
+                            let link = ui.add(
+                                Label::new(RichText::new(label).size(12.5).color(ACCENT))
+                                    .sense(Sense::click()),
+                            );
+                            if link
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 toggle_show = true;

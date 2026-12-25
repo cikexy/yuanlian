@@ -272,6 +272,11 @@ fn loopback_supported_by_os() -> bool {
 /// Tells the controller whether this host can share system audio. The tiny
 /// JSON text rides the priority audio queue ahead of PCM packets, so the
 /// controller can explain "no sound" instead of silently staying silent.
+/// Public wrapper so the host session can announce e.g. "系统声音共享已关闭".
+pub fn announce_status(tx: &mpsc::Sender<Message>, available: bool, reason: Option<&str>) {
+    notify_audio_status(tx, available, reason);
+}
+
 fn notify_audio_status(tx: &mpsc::Sender<Message>, available: bool, reason: Option<&str>) {
     let payload = match reason {
         Some(reason) => serde_json::json!({
