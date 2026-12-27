@@ -25,19 +25,71 @@ pub struct Mods {
     pub meta: bool,
 }
 
-impl Mods {
-    pub fn for_peer(mut self, local_mac: bool, platform: &str) -> Self {
-        if (local_mac && matches!(platform, "windows" | "linux")) || (!local_mac && platform == "macos") {
-            std::mem::swap(&mut self.meta, &mut self.ctrl);
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModifierKey {
+    #[default]
+    Auto,
+    Ctrl,
+    Alt,
+    Meta,
+    Shift,
+}
+
+impl ModifierKey {
+    pub const OPTIONS: [Self; 5] = [Self::Auto, Self::Ctrl, Self::Alt, Self::Meta, Self::Shift];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Ctrl => "Control",
+            Self::Alt => "Option / Alt",
+            Self::Meta => "Command / Win",
+            Self::Shift => "Shift",
         }
-        self
     }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MacKeys {
+    pub ctrl: ModifierKey,
+    pub alt: ModifierKey,
+    pub meta: ModifierKey,
+    pub shift: ModifierKey,
+}
+
+impl MacKeys {
+    pub fn map(self, keys: Mods, local_mac: bool, platform: &str) -> Mods {
+        use ModifierKey::*;
+        if !local_mac && platform != "macos" { return keys; }
+        let swap = local_mac != (platform == "macos") && matches!(platform, "windows" | "linux" | "macos");
+        let mut result = Mods::default();
+        for (down, choice, fallback) in [
+            (keys.ctrl, self.ctrl, if swap { Meta } else { Ctrl }),
+            (keys.meta, self.meta, if swap { Ctrl } else { Meta }),
+            (keys.alt, self.alt, Alt),
+            (keys.shift, self.shift, Shift),
+        ] {
+            if !down { continue; }
+            match if choice == Auto { fallback } else { choice } {
+                Ctrl => result.ctrl = true,
+                Alt => result.alt = true,
+                Meta => result.meta = true,
+                Shift => result.shift = true,
+                Auto => unreachable!(),
+            }
+        }
+        result
+    }
+}
+
+impl Mods {
     pub fn from_egui(modifiers: &Modifiers) -> Self {
         Self {
             shift: modifiers.shift,
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
-            // `mac_cmd` is only set on macOS; on other platforms Command == Ctrl.
+            // The session viewport preserves Super separately from Ctrl.
             meta: modifiers.mac_cmd,
         }
     }
@@ -45,8 +97,8 @@ impl Mods {
 
 impl InputTracker {
     /// egui clipboard events can arrive without a corresponding key-up event.
-    pub fn clipboard_shortcut(&mut self, code: &'static str, mac: bool, out: &mut Vec<String>) {
-        self.sync_modifiers(Mods { meta: mac, ctrl: !mac, ..Mods::default() }, out);
+    pub fn clipboard_shortcut(&mut self, code: &'static str, primary: Mods, out: &mut Vec<String>) {
+        self.sync_modifiers(primary, out);
         self.key_down(code, out);
         self.key_up(code, out);
     }
@@ -200,10 +252,10 @@ mod tests {
         for (local_mac, peer, modifier) in [(true, "windows", "ControlLeft"), (false, "macos", "MetaLeft"), (true, "linux", "ControlLeft")] {
             let mut tracker = InputTracker::default();
             let mut out = Vec::new();
-            let mods = Mods { ctrl: !local_mac, meta: local_mac, ..Mods::default() }.for_peer(local_mac, peer);
+            let mods = MacKeys::default().map(Mods { ctrl: !local_mac, meta: local_mac, ..Mods::default() }, local_mac, peer);
             tracker.sync_modifiers(mods, &mut out);
             for code in ["KeyC", "KeyX", "KeyV", "KeyV"] {
-                tracker.clipboard_shortcut(code, peer == "macos", &mut out);
+                tracker.clipboard_shortcut(code, mods, &mut out);
             }
             tracker.sync_modifiers(Mods::default(), &mut out);
             assert!(tracker.is_empty());
@@ -213,6 +265,18 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn custom_mapping_only_applies_to_mac_sessions() {
+        let keys = MacKeys { ctrl: ModifierKey::Alt, meta: ModifierKey::Meta, ..Default::default() };
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let cmd = Mods { meta: true, ..Default::default() };
+        assert!(keys.map(ctrl, false, "macos").alt);
+        assert_eq!(keys.map(ctrl, false, "windows"), ctrl);
+        assert_eq!(keys.map(cmd, true, "windows"), cmd);
+        assert_eq!(keys.map(cmd, true, "macos"), cmd);
+        assert_eq!(keys.map(Mods::default(), true, "macos"), Mods::default());
+    }
 
     #[test]
     fn keys_and_modifiers_pair_up() {

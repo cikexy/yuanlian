@@ -51,7 +51,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSScreenCaptureUsageDescription</key>
   <string>远联需要录制屏幕画面，以便向远程控制端共享本机屏幕。</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>远联在连接验证通过后，尝试在局域网内直接传输远程画面，降低延迟。</string>
+  <string>远联在局域网配对页发现附近设备，并在连接验证通过后尝试直传画面。</string>
   ${ICON_KEY}
 </dict>
 </plist>

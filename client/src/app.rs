@@ -71,6 +71,7 @@ pub struct Options {
 pub enum HomeTab {
     Remote,
     Lan,
+    Ssh,
     Devices,
     Settings,
 }
@@ -105,11 +106,14 @@ struct WindowUi {
     host: Arc<HostState>,
     toast: Option<(String, bool, Instant)>,
     show_about: bool,
+    files_open: bool,
+    file_path: String,
+    file_picker: Option<std::sync::mpsc::Receiver<Option<String>>>,
 }
 
 impl WindowUi {
     fn new(host: Arc<HostState>) -> Self {
-        Self { host, toast: None, show_about: false }
+        Self { host, toast: None, show_about: false, files_open: false, file_path: String::new(), file_picker: None }
     }
     pub fn toast(&mut self, message: impl Into<String>, is_error: bool) {
         self.toast = Some((message.into(), is_error, Instant::now()));
@@ -159,8 +163,11 @@ pub struct App {
     show_custom_password: bool,
     send_audio: bool,
     sync_clipboard: bool,
+    mac_keys: input::MacKeys,
     autostart_enabled: bool,
     updater: crate::updater::Updater,
+    discovery: Option<crate::discovery::Discovery>,
+    ssh: crate::ssh::Tools,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     monitors: Vec<MonitorInfo>,
@@ -221,6 +228,7 @@ impl App {
         }
         let autostart_enabled = crate::autostart::is_enabled();
         let (initial_tab, initial_favorites) = match std::env::var("YUANLIAN_SCREENSHOT_TAB").as_deref() {
+            Ok("ssh") => (HomeTab::Ssh, false),
             Ok("lan") => (HomeTab::Lan, false),
             Ok("settings") => (HomeTab::Settings, false),
             Ok("devices") => (HomeTab::Devices, false),
@@ -244,8 +252,11 @@ impl App {
             show_custom_password: false,
             send_audio: cfg.send_audio,
             sync_clipboard: cfg.sync_clipboard,
+            mac_keys: cfg.mac_keys,
             autostart_enabled,
             updater: Default::default(),
+            discovery: None,
+            ssh: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
             tray,
             monitors: Vec::new(),
@@ -326,6 +337,7 @@ impl App {
         self.custom_password_input = cfg.custom_password.clone().unwrap_or_default();
         self.send_audio = cfg.send_audio;
         self.sync_clipboard = cfg.sync_clipboard;
+        self.mac_keys = cfg.mac_keys;
     }
 
     fn save_settings(&mut self) {
@@ -341,6 +353,7 @@ impl App {
             custom_password: self.custom_password_input.clone(),
             send_audio: self.send_audio,
             sync_clipboard: self.sync_clipboard,
+            mac_keys: self.mac_keys,
         };
         match host_ops::apply_settings(&self.ui.host, &payload) {
             Ok(reconnected) => {
@@ -411,7 +424,7 @@ impl App {
             sync_clipboard: host_cfg.sync_clipboard,
             viewer: Some(viewer),
         };
-        let viewport = egui::ViewportId::from_hash_of(("remote", &id));
+        let viewport = egui::ViewportId::from_hash_of(("remote", &id, rand::random::<u64>()));
         let fullscreen = std::mem::take(&mut self.initial_fullscreen);
         let mut builder = egui::ViewportBuilder::default()
             .with_app_id("io.yuanlian.desktop.session")

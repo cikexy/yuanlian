@@ -120,15 +120,15 @@ async function registerHost(env, overrides = {}) {
   return { client, id: registered.id, secret: registered.secret };
 }
 
-async function startSession(env, host, { password = 'secret-pass', name = 'Viewer' } = {}) {
+async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false } = {}) {
   const ctrl = await Client.connect(env.controlUrl(host.id));
   const requesting = await ctrl.nextJson('requesting');
   const incoming = await host.client.nextJson('incoming');
   assert.equal(incoming.requestId, requesting.requestId);
-  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password });
+  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files });
   const auth = await host.client.nextJson('auth');
   assert.equal(auth.password, password);
-  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true });
+  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files });
   const connected = await ctrl.nextJson('connected');
   const peerConnected = await host.client.nextJson('peer_connected');
   return { ctrl, requestId: requesting.requestId, connected, peerConnected };
@@ -546,5 +546,34 @@ test('forwards binary clipboard images both ways and respects clipboard off', as
         assert.ok(!ctrl.queue.some(({ isBinary }) => isBinary));
       }
     } finally { await env.cleanup(); }
+  }
+});
+
+test('file messages require a paired session, mutual support, current request and bounded chunks', async () => {
+  for (const files of [false, true]) {
+    const env = await makeServer();
+    try {
+      const host = await registerHost(env);
+      const { ctrl, requestId, connected, peerConnected } = await startSession(env, host, { files });
+      assert.equal(connected.files, files);
+      assert.equal(peerConnected.files, files);
+      const offer = { type: 'file', requestId, data: { op: 'offer', id: 42, name: '测试.txt', size: 10 } };
+      const chunk = { type: 'file', requestId, data: { op: 'chunk', id: 42, offset: 0, bytes: 'A'.repeat(131072) } };
+      for (const [sender, receiver] of [[ctrl, host.client], [host.client, ctrl]]) {
+        sender.sendJson({ ...offer, requestId: 'stale' });
+        sender.sendJson({ ...offer, data: { op: 'unknown', id: 42 } });
+        sender.sendJson({ ...chunk, data: { ...chunk.data, bytes: chunk.data.bytes + 'A' } });
+        sender.sendJson(offer);
+        if (files) {
+          assert.deepEqual(await receiver.nextJson('file'), offer);
+          sender.sendJson(chunk);
+          assert.deepEqual(await receiver.nextJson('file'), chunk);
+        } else {
+          await assert.rejects(receiver.nextJson('file', 80));
+        }
+      }
+    } finally {
+      await env.cleanup();
+    }
   }
 });

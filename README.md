@@ -1,6 +1,11 @@
 # 远联
 
-## v0.10.1 桌面功能
+## v0.11.0 桌面功能
+
+- **局域网配对**。两台电脑都打开「局域网配对」。允许协助且中继在线时，每 3 秒在本地网络广播设备 ID、名称和系统（IPv4 UDP 39741），不广播验证码。选择「配对」后核对设备 ID、输入验证码，仍通过原有中继验证。找不到时可直接输入 ID。请只在可信网络中打开该页。
+- **SSH 工具**。输入已开通 SSH 的主机地址、用户名和端口（默认 22），用系统终端登录并核对指纹。端口映射仅将本机 127.0.0.1 的 TCP 端口转到 SSH 主机的 127.0.0.1 端口，需要已信任的主机和默认密钥或 SSH 代理。映射独立运行，不加载自定义 SSH 配置，收起到托盘后继续，点击「停止」或退出远联后结束。
+- **文件传输**。两端客户端和中继都需升级到 0.11.0 或更新版本。连接后，从会话顶部或被控端的连接提示打开「文件传输」，选择、拖入文件或填写完整路径。每次发送一个普通文件（最大 8 GiB），接收方确认后分块传输，SHA-256 校验通过才写入下载目录下的「远联接收」。不覆盖同名文件，取消或断开会清理未完成的临时文件。文件通过中继传输，中继可读取内容，请使用可信中继和 WSS。
+- **Mac 键盘映射**。控制端打开「设置 → Mac 键盘映射」修改 Control、Command、Option、Shift，点击「保存并应用」。任意一端为 Mac 时生效，可恢复自动映射。
 
 - 关闭主窗口时，Windows 自动收起到托盘，macOS 自动收起到菜单栏。远联继续运行，已打开的远程窗口不受影响。要结束程序，请从 Windows 托盘右键菜单或 Mac 菜单栏图标中选择「退出远联」。Windows 登录自启默认关闭，启用后启动到托盘。
 - 正式 Windows 包附带「远联系统助手安装.exe」。用户单独确认管理员权限后才会安装为 LocalService 服务。它通过只读事件报告网络可用和系统唤醒，不读取账号、设备或验证码。客户端仍需运行，允许远程协助且没有活动会话或待确认请求时才会尝试重新连接中继。助手在 Windows 的已安装应用中单独卸载。
@@ -41,7 +46,7 @@
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.10.1-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.10.1-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.10.1-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.11.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.11.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.11.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -425,10 +430,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.10.1-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.11.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.10.1-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.10.1-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.11.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.11.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -461,11 +466,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.10.1 \
+makensis -V2 -DVERSION=0.11.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.10.1-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.11.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -483,7 +488,7 @@ makensis -V2 -DVERSION=0.10.1 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.10.1 && git push origin v0.10.1
+git tag v0.11.0 && git push origin v0.11.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -498,7 +503,7 @@ git tag v0.10.1 && git push origin v0.10.1
 - **剪贴板限制**：支持纯文本（最多 32768 个字符）与截图/图片（PNG 经 `YLI1` 二进制帧，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB）；不支持文件/文件夹、富文本格式（Word、网页富格式粘贴为纯文本）或剪贴板历史；图片最多约 700 ms 检测一次，因此复制截图后立刻粘贴时依赖粘贴前补发；会话建立前已复制的内容不会自动补发（会话开始后复制一次才会同步）。
 - **开机自动启动限制**：macOS 通过当前用户的 GUI LaunchAgent、Windows 通过 `HKCU\...\Run`、Linux 通过 XDG autostart 在**用户登录后**自动启动远联（不是未登录前的系统级服务，也非 LaunchDaemon/Windows 服务）；未登录、锁屏或服务尚未启动时无法连接。移动程序后重新运行会自动刷新启动项路径（Windows 的 Run 值在每次启动时刷新）。
 - **设备列表与记住的验证码**：只保存在本机 `history.json`，不跨设备云同步；最多 100 台设备；**验证码为明文保存**（Unix `0600`），移除设备会删除对应验证码；旧版连接记录会被丢弃且不再产生新记录。Linux 开机自启动条目与其他平台的渲染有单元测试，但 Linux 桌面环境未做端到端实测。
-- **尚未包含的 OpenRemote 功能**：本项目保留「免注册、一个自托管中继」的轻量架构；OpenRemote 的文件传输、远程终端、端口映射、局域网配对、多显示器/单应用窗口、远程麦克风、隐私黑屏/解锁、账号云同步等能力目前**尚未实现**，是后续继续参考 OpenRemote 完善的方向；自定义固定验证码已支持。
+- **尚未包含的 OpenRemote 功能**：本项目保留「免注册、一个自托管中继」的轻量架构；OpenRemote 的多显示器拼接/单应用窗口、远程麦克风、隐私黑屏/解锁、账号云同步等能力目前**尚未实现**，是后续继续参考 OpenRemote 完善的方向；自定义固定验证码已支持。
 - **快捷键限制**：控制端直接采集窗口内键盘，比浏览器少一层拦截；但操作系统/桌面保留的快捷键仍可能被本机先处理（`Ctrl+Alt+Del`、`Cmd+Tab`、`Cmd+Space`、`Win+L` 等）。`Ctrl+Alt+F`（macOS 也支持 `Cmd+Option+F`）为本地全屏切换，`Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）为切换被控端下一块显示屏，均不会转发给被控端；控制中心/网络详情打开时暂停转发键鼠与文字。中文等字符请用「控制中心 → 工具 → 发送文字到远程」。
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
 - **硬件加速**：直连时双方均需有可用的 FFmpeg。Windows 被控端使用 NVIDIA NVENC，控制端使用 D3D11VA。macOS 两端使用 VideoToolbox。把可信的 `ffmpeg.exe`（macOS 为 `ffmpeg`）放在客户端可执行文件同目录，或通过 `YUANLIAN_FFMPEG` 指定绝对路径。macOS 也会检查 `/opt/homebrew/bin/ffmpeg` 和 `/usr/local/bin/ffmpeg`。设为 `off` 可停用硬件路径。缺少加速组件时使用直连 JPEG，H.264 中断时尝试直连 JPEG，直连失败后自动恢复中继。画质或显示器尺寸变更会重新协商，单次会话最多发出 8 次邀请。4K / 120 fps 为设置上限。

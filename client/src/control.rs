@@ -32,6 +32,7 @@ pub struct FrameImage {
 }
 
 pub struct Shared {
+    pub files: Option<crate::transfer::Endpoint>,
     pub lan_video: bool,
     pub status: Status,
     pub attempt: u64,
@@ -65,6 +66,7 @@ pub struct Shared {
 
 pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
+        files: None,
         lan_video: false,
         status: Status::Idle,
         attempt: 0,
@@ -147,6 +149,7 @@ pub fn connect(
             title: "正在连接…".to_string(),
             detail: "正在通过中继联系对方设备".to_string(),
         };
+        guard.files = None;
         guard.frame = None;
         guard.frame_gen = 0;
         guard.clipboard_enabled = false;
@@ -197,6 +200,7 @@ fn fail(shared: &State, attempt: u64, title: &str, detail: String) {
                 detail,
             };
         }
+        s.files = None;
         s.frame = None;
         s.audio_active = false;
         s.audio_remote_error = None;
@@ -309,6 +313,7 @@ async fn run_attempt(
     });
 
     let local_ip = ws.get_ref().get_ref().local_addr().map(|a| a.ip()).ok();
+    let mut files: Option<crate::transfer::Session> = None;
     let mut request_id = None;
     let mut lan_task: Option<AbortOnDrop<()>> = None;
     let mut offers = 0;
@@ -394,9 +399,7 @@ async fn run_attempt(
                     }
                     _ => {
                         // User cancelled or disconnected.
-                        if connected {
-                        } else {
-                        }
+                        drop(files.take());
                         let _ = out_tx.send(Message::Close(None));
                         drop(out_tx);
                         let _ = tokio::time::timeout(Duration::from_millis(600), writer).await;
@@ -404,6 +407,7 @@ async fn run_attempt(
                             if !matches!(s.status, Status::Error { .. }) {
                                 s.status = Status::Idle;
                             }
+                            s.files = None;
                             s.frame = None;
                             s.rtt_ms = None;
                             s.audio_active = false;
@@ -497,14 +501,14 @@ async fn run_attempt(
                         }
                     }
                     Ok(Message::Text(text)) => {
-                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue; };
+                        let Ok(mut value) = serde_json::from_str::<Value>(text.as_str()) else { continue; };
                         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                         match kind {
                             "requesting" => {
                                 if !auth_sent {
                                     if let Some(request_id) = value.get("requestId").and_then(Value::as_str) {
                                         auth_sent = true;
-                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password});
+                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true});
                                         let _ = out_tx.send(Message::Text(auth.to_string().into()));
                                         update(&shared, attempt, |s| {
                                             if matches!(s.status, Status::Connecting { .. }) {
@@ -520,6 +524,12 @@ async fn run_attempt(
                             "connected" if !connected => {
                                 connected = true;
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                                if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
+                                    let tx = out_tx.downgrade();
+                                    files = Some(crate::transfer::Session::start(id, move |msg| {
+                                        tx.upgrade().is_some_and(|tx| tx.send(msg).is_ok())
+                                    }));
+                                }
                                 let clipboard_enabled = sync_clipboard && value["clipboard"] != false;
                                 let host = value.get("host");
                                 let peer_name = host
@@ -545,6 +555,7 @@ async fn run_attempt(
                                     store.remember_password(&host_id, &password);
                                 }
                                 update(&shared, attempt, |s| {
+                                    s.files = files.as_ref().map(|f| f.0.clone());
                                     s.status = Status::Connected { peer_name, platform };
                                     s.rtt_ms = None;
                                     s.audio_active = false;
@@ -567,6 +578,10 @@ async fn run_attempt(
                                 let _ = out_tx.send(Message::Text(
                                     json!({"type": "ping", "t": now_ms()}).to_string().into(),
                                 ));
+                            }
+                            "file" if connected && request_id.is_some()
+                                && request_id.as_deref() == value["requestId"].as_str() => {
+                                if let Some(channel) = &files { channel.receive(&mut value); }
                             }
                             "lan_video" if connected && offers < 8 && request_id.is_some()
                                 && request_id.as_deref() == value["requestId"].as_str() => {
@@ -746,6 +761,7 @@ fn finish_closed(shared: &State, attempt: u64, close: Option<(u16, String)>, tra
         title: title.to_string(),
         detail,
     };
+    guard.files = None;
     guard.frame = None;
     guard.audio_active = false;
     guard.audio_remote_error = None;
@@ -870,6 +886,40 @@ mod tests {
             None,
         );
         (state, conn)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_current_session_can_offer_a_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type":"requesting","requestId":"new"}).to_string().into())).await.unwrap();
+            let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(auth["files"], true);
+            for msg in [
+                json!({"type":"connected","requestId":"new","files":true}),
+                json!({"type":"file","requestId":"old","data":{"op":"offer","id":1,"name":"old.txt","size":1}}),
+                json!({"type":"file","requestId":"new","data":{"op":"offer","id":2,"name":"new.txt","size":1}}),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+            loop {
+                let msg: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+                if msg["type"]=="ping" {continue;}
+                assert_eq!(msg,json!({"type":"file","requestId":"new","data":{"op":"cancel","id":2}}));
+                break;
+            }
+            ws.close(None).await.unwrap();
+        });
+        let (state, _conn) = connect_test(addr, "pw").await;
+        wait_until(&state, "current file offer", |s| {
+            s.files.as_ref().is_some_and(|f|f.status().pending == Some(2))
+        }).await;
+        lock(&state).files.as_ref().unwrap().cancel();
+        server.await.unwrap();
+        wait_until(&state, "release closed file channel", |s|s.files.is_none()).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

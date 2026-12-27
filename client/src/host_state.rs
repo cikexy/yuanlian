@@ -75,6 +75,8 @@ pub struct Runtime {
     pub password: String,
     pub connected: Option<ConnectedInfo>,
     pub pending_approval: Option<PendingApprovalInfo>,
+    #[serde(skip)]
+    pub files: Option<crate::transfer::Endpoint>,
     pub logs: VecDeque<LogEntry>,
     pub frames_sent: u64,
     pub bytes_sent: u64,
@@ -93,6 +95,7 @@ impl Runtime {
             password,
             connected: None,
             pending_approval: None,
+            files: None,
             logs: VecDeque::new(),
             frames_sent: 0,
             bytes_sent: 0,

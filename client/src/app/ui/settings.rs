@@ -342,6 +342,30 @@ impl App {
             );
         });
 
+        settings_card(ui, "Mac 键盘映射", |ui| {
+            hint(ui, "本机或对方为 Mac 时生效。自动模式下，跨系统连接会交换 Control 和 Command。");
+            hint(ui, "被本机系统截获的快捷键无法转发。修改后请点击「保存并应用」。");
+            ui.add_space(8.0);
+            Grid::new("mac_keys").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                for (name, key) in [
+                    ("本机 Control", &mut self.mac_keys.ctrl),
+                    ("本机 Command / Win", &mut self.mac_keys.meta),
+                    ("本机 Option / Alt", &mut self.mac_keys.alt),
+                    ("本机 Shift", &mut self.mac_keys.shift),
+                ] {
+                    ui.label(name);
+                    ComboBox::from_id_salt(name).width(172.0).selected_text(key.label())
+                        .show_ui(ui, |ui| {
+                            for target in input::ModifierKey::OPTIONS {
+                                ui.selectable_value(key, target, target.label());
+                            }
+                        });
+                    ui.end_row();
+                }
+            });
+            if ui.button("恢复自动映射").clicked() { self.mac_keys = Default::default(); }
+        });
+
         // --------------------------------------------------------- 系统与启动
         if crate::autostart::supported() {
             settings_card(ui, "系统与启动", |ui| {
@@ -435,6 +459,7 @@ impl App {
         self.require_approval = defaults.require_approval;
         self.send_audio = defaults.send_audio;
         self.sync_clipboard = defaults.sync_clipboard;
+        self.mac_keys = defaults.mac_keys;
     }
 
     fn ui_settings_actions(&mut self, ui: &mut Ui, cfg: &Config) {

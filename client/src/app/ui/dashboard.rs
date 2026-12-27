@@ -141,6 +141,46 @@ impl App {
         main_panel(ctx, |ui| {
             page_body(ui, "局域网配对", |ui| {
                 self.ui_host_alerts(ui, rt, cfg);
+                let discovery = self.discovery.get_or_insert_with(Default::default);
+                discovery.poll(cfg, rt.online);
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(title(&format!("附近的设备  {}",discovery.peers.len()),19.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                            if link_button(ui, "重新搜索").clicked() {
+                                *discovery = Default::default();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("两台电脑打开此页即可互相发现。允许协助且中继在线时，本机会广播名称、系统和设备 ID。离开此页即停止。").color(MUTED));
+                    if let Some(message) = &discovery.error {
+                        ui.colored_label(WARN,message);
+                    } else if discovery.peers.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("正在搜索… 若路由器隔离设备或拦截广播，可在下方手动连接。").color(DIM));
+                    }
+                    for (peer,_) in discovery.peers.values() {
+                        ui.add_space(10.0);
+                        card_rule(ui);
+                        ui.horizontal(|ui| {
+                            status_dot(ui,OK);
+                            ui.add_sized([ui.available_width()*0.4,36.0],Label::new(title(&peer.name,16.)).truncate());
+                            ui.label(protocol::platform_label(&peer.platform));
+                            ui.label(protocol::format_device_id(&peer.id));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_primary(ui,"配对").clicked() {
+                                    self.device_id = protocol::format_device_id(&peer.id);
+                                    self.password.clear();
+                                    self.show_password = false;
+                                    self.form_error = None;
+                                    ctx.memory_mut(|m| m.request_focus(password_id()));
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(16.0);
                 card(ui, |ui| {
                     ui.label(title("连接同一局域网的设备", 19.0));
                     ui.label(RichText::new("输入对方的设备 ID 和验证码。通过中继验证后，远联会自动尝试直传画面，无法直连时继续使用中继。").color(MUTED));
@@ -752,6 +792,9 @@ impl App {
                         }
                     });
                 });
+                if rt.files.is_some() && small_secondary(ui, "文件传输").clicked() {
+                    self.ui.files_open = true;
+                }
             },
         );
         if disconnect {

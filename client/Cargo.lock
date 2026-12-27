@@ -4749,13 +4749,14 @@ dependencies = [
 
 [[package]]
 name = "yuanlian"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "arboard",
  "cc",
  "chrono",
  "cpal",
+ "data-encoding",
  "directories",
  "eframe",
  "egui",

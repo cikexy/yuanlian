@@ -28,6 +28,7 @@ pub struct Config {
     pub send_audio: bool,
     /// Synchronize plain-text clipboard contents both ways during a session.
     pub sync_clipboard: bool,
+    pub mac_keys: crate::input::MacKeys,
 }
 
 impl Default for Config {
@@ -47,6 +48,7 @@ impl Default for Config {
             custom_password: None,
             send_audio: true,
             sync_clipboard: true,
+            mac_keys: Default::default(),
         }
     }
 }

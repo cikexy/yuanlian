@@ -43,7 +43,7 @@ impl SessionWindow {
             "—".to_string()
         };
 
-        if self.ui_session_bar(
+        let closing = self.ui_session_bar(
             ctx,
             status,
             rtt,
@@ -51,11 +51,9 @@ impl SessionWindow {
             &resolution,
             &fps_text,
             host_cfg,
-        ) {
-            self.close(ctx);
-            return;
-        }
+        );
 
+        // Paint the last complete frame before the compositor hides the window.
         let mut overlay_action = OverlayAction::None;
 
         CentralPanel::default()
@@ -162,6 +160,7 @@ impl SessionWindow {
         // An incoming request for THIS computer can arrive while we are controlling another one.
         self.ui.ui_pending_overlay(ctx, host_rt);
 
+        if closing { self.close(ctx); return; }
         match overlay_action {
             OverlayAction::None => {}
             OverlayAction::Cancel => self.close(ctx),

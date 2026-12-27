@@ -461,7 +461,10 @@ impl State {
                 self.egui_input.modifiers.alt = alt;
                 self.egui_input.modifiers.ctrl = ctrl;
                 self.egui_input.modifiers.shift = shift;
-                self.egui_input.modifiers.mac_cmd = cfg!(target_os = "macos") && super_;
+                // Remote desktop viewports need the physical Super key for
+                // Command mapping. Keep the root and local command shortcuts unchanged.
+                self.egui_input.modifiers.mac_cmd =
+                    (cfg!(target_os = "macos") || self.viewport_id != ViewportId::ROOT) && super_;
                 self.egui_input.modifiers.command = if cfg!(target_os = "macos") {
                     super_
                 } else {

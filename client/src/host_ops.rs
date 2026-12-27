@@ -38,6 +38,7 @@ pub struct HostSettings {
     pub custom_password: String,
     pub send_audio: bool,
     pub sync_clipboard: bool,
+    pub mac_keys: crate::input::MacKeys,
 }
 
 /// Validates, persists and applies settings. Returns `true` when the relay connection must reconnect.
@@ -98,6 +99,7 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         cfg.custom_password = custom_password.clone();
         cfg.send_audio = payload.send_audio;
         cfg.sync_clipboard = payload.sync_clipboard;
+        cfg.mac_keys = payload.mac_keys;
     }
     if let Err(error) = app.save_config() {
         *app.config.lock().unwrap_or_else(|e| e.into_inner()) = previous;
@@ -226,6 +228,7 @@ mod tests {
             custom_password: cfg.custom_password.clone().unwrap_or_default(),
             send_audio: cfg.send_audio,
             sync_clipboard: cfg.sync_clipboard,
+            mac_keys: cfg.mac_keys,
         }
     }
 
@@ -249,7 +252,9 @@ mod tests {
         p.quality = 90;
         p.send_audio = false;
         p.sync_clipboard = false;
+        p.mac_keys.meta = crate::input::ModifierKey::Ctrl;
         assert_eq!(apply_settings(&host, &p).unwrap(), false);
+        assert_eq!(config::load_config(&host.config_path).mac_keys, p.mac_keys);
         let cfg = host.config_snapshot();
         assert_eq!(cfg.max_fps, 120);
         assert_eq!(cfg.max_width, 3840);

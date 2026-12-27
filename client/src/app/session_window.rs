@@ -146,6 +146,10 @@ impl SessionWindow {
     }
 
     pub(super) fn close(&mut self, ctx: &Context) {
+        // A hidden root may not repaint for seconds. Hide this native viewport
+        // now rather than waiting for the root to drop its deferred callback.
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if self.closed { return; }
         self.disconnect();
         self.closed = true;
         ctx.request_repaint_of(egui::ViewportId::ROOT);

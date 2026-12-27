@@ -13,6 +13,8 @@ mod devices;
 mod session;
 mod session_bar;
 mod settings;
+mod ssh_tools;
+mod files;
 
 use crate::control::Status as ControlStatus;
 use crate::host_config::Config;
@@ -103,6 +105,7 @@ pub(super) fn brand_mark(ui: &mut Ui, size: f32) {
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Network,
+    Terminal,
     Bell,
     Help,
     Profile,
@@ -158,6 +161,12 @@ pub(super) fn paint_icon_at(
     let stroke = Stroke::new((1.7 * s).max(1.2), color);
     let radius = |r: f32| CornerRadius::same((r * s).round().max(1.0) as u8);
     match icon {
+        Icon::Terminal => {
+            painter.rect_stroke(rect(-9.0,-7.0,9.0,7.0), radius(2.), stroke, StrokeKind::Inside);
+            painter.line_segment([pt(-5.,-2.5),pt(-2.,0.)],stroke);
+            painter.line_segment([pt(-2.,0.),pt(-5.,2.5)],stroke);
+            painter.line_segment([pt(0.,3.),pt(5.,3.)],stroke);
+        }
         Icon::Network => {
             for x in [-6.0,6.0] {
                 painter.line_segment([pt(0.0,-4.0),pt(x,5.0)],stroke);
@@ -788,7 +797,7 @@ impl SessionWindow {
         });
     }
 
-    pub(super) fn handle_session_input(&mut self, ctx: &Context, blocked: bool, platform: &str) {
+    pub(super) fn handle_session_input(&mut self, ctx: &Context, blocked: bool, platform: &str, keys: input::MacKeys) {
         if blocked {
             if !self.input.is_empty() {
                 let mut out = Vec::new();
@@ -797,10 +806,13 @@ impl SessionWindow {
             }
             return;
         }
+        let local_mac = cfg!(target_os = "macos");
+        let mapped = |m: &egui::Modifiers| keys.map(Mods::from_egui(m), local_mac, platform);
+        let primary = keys.map(Mods { meta: local_mac, ctrl: !local_mac, ..Mods::default() }, local_mac, platform);
         let (events, current_mods, current_focus, hover_pos) = ctx.input(|i| {
             (
                 i.events.clone(),
-                Mods::from_egui(&i.modifiers).for_peer(cfg!(target_os = "macos"), platform),
+                mapped(&i.modifiers),
                 i.focused,
                 i.pointer.hover_pos(),
             )
@@ -876,7 +888,7 @@ impl SessionWindow {
                         continue;
                     }
                     // Modifier changes arrive as their own events; mirror them before the key itself.
-                    self.input.sync_modifiers(Mods::from_egui(modifiers).for_peer(cfg!(target_os = "macos"), platform), &mut out);
+                    self.input.sync_modifiers(mapped(modifiers), &mut out);
                     if *repeat {
                         continue;
                     }
@@ -905,7 +917,7 @@ impl SessionWindow {
                 }
                 egui::Event::Copy | egui::Event::Cut if !self.text_focus => {
                     let code = if matches!(event, egui::Event::Cut) { "KeyX" } else { "KeyC" };
-                    self.input.clipboard_shortcut(code, platform == "macos", &mut out);
+                    self.input.clipboard_shortcut(code, primary, &mut out);
                     self.remote_copy = Some(Instant::now());
                 }
                 egui::Event::Paste(text) if !self.text_focus => {
@@ -918,7 +930,7 @@ impl SessionWindow {
                         }
                         out.push(crate::clipboard::clipboard_message(text));
                     }
-                    self.input.clipboard_shortcut("KeyV", platform == "macos", &mut out);
+                    self.input.clipboard_shortcut("KeyV", primary, &mut out);
                 }
                 _ => {}
             }
@@ -986,12 +998,16 @@ impl eframe::App for App {
         }
         self.poll_monitors();
         self.ui_top_bar(ctx, &rt, &cfg);
+        if self.tab != HomeTab::Lan { self.discovery = None; }
+        self.ssh.poll();
         match self.tab {
+            HomeTab::Ssh => self.ui_ssh(ctx, &rt, &cfg),
             HomeTab::Lan => self.ui_lan(ctx, &rt, &cfg),
             HomeTab::Remote => self.ui_dashboard(ctx, &rt, &cfg),
             HomeTab::Devices => self.ui_devices_tab(ctx, &rt, &cfg),
             HomeTab::Settings => self.ui_settings_tab(ctx, &rt, &cfg),
         }
+        self.ui.ui_files(ctx, rt.files.as_ref(), true);
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
         // winit positions the native IME popup in unscaled window coordinates.
@@ -1020,17 +1036,15 @@ impl eframe::App for App {
 
 impl SessionWindow {
     fn update_window(&mut self, ctx: &Context) {
-        if self.closed || ctx.input(|i| i.viewport().close_requested()) {
-            self.close(ctx);
-            return;
-        }
+        let closing = self.closed || ctx.input(|i| i.viewport().close_requested());
+        if closing { self.close(ctx); }
         let focused = ctx.input(|i| i.focused);
         if let Some(conn) = &self.conn {
             conn.set_foreground(focused);
         }
-        let (status, frame_gen, rtt, audio_active) = {
+        let (status, frame_gen, rtt, audio_active, files) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active)
+            (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active, guard.files.clone())
         };
         let connected = status.is_connected();
 
@@ -1127,14 +1141,15 @@ impl SessionWindow {
             self.update_fps();
             self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
-                let input_blocked = !focused || host_pending
+                let input_blocked = closing || !focused || host_pending
+                    || self.ui.files_open || files.as_ref().is_some_and(|f| f.status().pending.is_some())
                     || self.view_only
                     || self.show_control_center
                     || self.show_net_stats;
                 if !input_blocked {
                     self.handle_local_shortcuts(ctx);
                 }
-                self.handle_session_input(ctx, input_blocked, platform);
+                self.handle_session_input(ctx, input_blocked, platform, host_cfg.mac_keys);
                 let (clipboard_error, audio_error, audio_remote_error, session_notice) = {
                     let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     (
@@ -1181,6 +1196,7 @@ impl SessionWindow {
         }
 
         self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg);
+        self.ui.ui_files(ctx, files.as_ref().filter(|_| connected && !closing), !self.view_only);
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
 

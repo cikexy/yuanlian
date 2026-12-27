@@ -120,6 +120,7 @@ impl App {
                     ("全部设备", Icon::Devices, HomeTab::Devices, false),
                     ("局域网配对", Icon::Network, HomeTab::Lan, false),
                     ("收藏设备", Icon::Star, HomeTab::Devices, true),
+                    ("SSH 工具", Icon::Terminal, HomeTab::Ssh, false),
                 ] {
                     let active = self.tab == tab
                         && (tab != HomeTab::Devices || favorites == self.favorites_only);
@@ -151,6 +152,7 @@ impl App {
                         ui.add_space(24.0);
                         let heading = match self.tab {
                             HomeTab::Remote => "远程协助",
+                            HomeTab::Ssh => "SSH 工具",
                             HomeTab::Lan => "局域网配对",
                             HomeTab::Devices if self.favorites_only => "收藏设备",
                             HomeTab::Devices => "全部设备",

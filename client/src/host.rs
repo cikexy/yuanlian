@@ -41,6 +41,7 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    files: Option<crate::transfer::Session>,
     visible: Arc<std::sync::atomic::AtomicBool>,
     request_id: String,
     started_at_ms: u64,
@@ -447,7 +448,7 @@ impl Connection {
         rt.pending_approval = None;
     }
 
-    async fn handle_message(&mut self, value: Value) {
+    async fn handle_message(&mut self, mut value: Value) {
         let msg_type = value.get("type").and_then(Value::as_str).unwrap_or("").to_string();
         match msg_type.as_str() {
             "incoming" => {
@@ -489,7 +490,7 @@ impl Connection {
                 if ready && self.session.is_none() {
                     let viewer = self.pending.take().and_then(|pending| pending.viewer);
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id, viewer, value["clipboard"] != false);
+                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true);
                 }
             }
             "peer_disconnected" => {
@@ -519,8 +520,21 @@ impl Connection {
                 let t = value.get("t").cloned().unwrap_or(Value::Null);
                 self.send_json(json!({ "type": "pong", "t": t }));
             }
+            "file" => {
+                if let Some(session) = &self.session {
+                    if value["requestId"] == session.request_id {
+                        let Some(files) = &session.files else { return; };
+                        if value["data"]["op"] == "offer" {
+                            let _ = self.input_tx.send(InputCmd::ReleaseAll);
+                        }
+                        files.receive(&mut value);
+                    }
+                }
+            }
             "input" => {
                 let Some(session) = self.session.as_mut() else { return; };
+                // A remote click must not accept its own transfer request.
+                if session.files.as_ref().is_some_and(|f| f.blocks_input()) { return; }
                 if session.clipboard_failed && value["code"] == "KeyV" && value["action"] == "down" {
                     session.clipboard_failed = false;
                     return;
@@ -756,7 +770,7 @@ impl Connection {
                 }
             }
             Decision::Grant => {
-                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
+                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
                 self.state.log("info", "连接密码验证通过，已允许对方连接");
             }
         }
@@ -782,7 +796,7 @@ impl Connection {
         }
         self.clear_pending_runtime();
         if allow {
-            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
+            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
             self.state.log("info", "已允许对方连接");
         } else {
             self.send_json(json!({
@@ -823,14 +837,19 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool) {
+    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool) {
         if self.session.is_some() {
             return;
         }
+        let tx = self.ctrl_tx.downgrade();
+        let files = allow_files.then(|| crate::transfer::Session::start(request_id, move |msg| {
+            tx.upgrade().is_some_and(|tx| tx.try_send(msg).is_ok())
+        }));
         let started_at_ms = now_ms();
         let (frames_at_start, bytes_at_start) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.pending_approval = None;
+            rt.files = files.as_ref().map(|files| files.0.clone());
             rt.connected = Some(ConnectedInfo {
                 request_id: request_id.to_string(),
                 connected_at_ms: started_at_ms,
@@ -887,6 +906,7 @@ impl Connection {
         };
 
         self.session = Some(ActiveSession {
+            files,
             visible,
             request_id: request_id.to_string(),
             started_at_ms,
@@ -929,6 +949,7 @@ impl Connection {
         let (frames_sent, bytes_sent) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.connected = None;
+            rt.files = None;
             rt.pending_approval = None;
             rt.quality_override = None;
             rt.max_width_override = None;

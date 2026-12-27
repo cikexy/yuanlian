@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -9,6 +9,7 @@ name = "yuanlian"
 path = "src/main.rs"
 
 [dependencies]
+data-encoding = "2.11"
 anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 cpal = "0.18.2"
@@ -37,7 +38,7 @@ raw-window-handle = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

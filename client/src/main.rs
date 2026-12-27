@@ -25,6 +25,9 @@ mod host_state;
 mod input;
 mod keys;
 mod lan;
+mod discovery;
+mod ssh;
+mod transfer;
 mod video;
 mod protocol;
 

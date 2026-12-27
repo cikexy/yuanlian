@@ -8,6 +8,14 @@ const MAX_BUFFERED_FRAMES = 8 * 1024 * 1024;
 // Generous ceiling for host -> viewer JSON (clipboard, pong, status). Input
 // text is still capped separately at 4096 characters.
 const MAX_CONTROL_TEXT = 256 * 1024;
+const FILE_OPS = new Set(['offer', 'accept', 'chunk', 'ack', 'finish', 'saved', 'cancel']);
+function fileMessage(msg, ctrl) {
+  const data = msg.data;
+  if (!ctrl.files || msg.requestId !== ctrl.id || !FILE_OPS.has(data?.op)
+      || !Number.isInteger(data.id) || data.id < 0 || data.id > 0xffffffff) return false;
+  if (data.op === 'chunk') return typeof data.bytes === 'string' && data.bytes.length <= 131072;
+  return JSON.stringify(data).length <= 1024;
+}
 const MAX_INPUT_TEXT = 4096;
 // 32768 Unicode characters can be up to 65536 UTF-16 code units in JS.
 const MAX_CLIPBOARD_CHARS = 64 * 1024;
@@ -289,6 +297,7 @@ export class Hub {
     if (!host.controller) return;
     const ctrl = host.controller;
     if (msg.type === 'lan_video' && msg.requestId !== ctrl.id) return;
+    if (msg.type === 'file' && !fileMessage(msg, ctrl)) return;
     if (msg.type === 'clipboard' && (!ctrl.clipboard || typeof msg.text !== 'string'
       || !msg.text.length || msg.text.length > MAX_CLIPBOARD_CHARS)) return;
     if (msg.type === 'pong') {
@@ -337,14 +346,16 @@ export class Hub {
       host.controller = ctrl;
       ctrl.host = host;
       ctrl.state = 'paired';
+      ctrl.files = ctrl.files && msg.files === true;
       ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
         type: 'connected',
+        files: ctrl.files,
         clipboard: ctrl.clipboard,
         requestId: ctrl.id,
         host: { id: host.id, name: host.name, platform: host.platform },
       });
-      sendJson(host.ws, { type: 'peer_connected', requestId: ctrl.id, clipboard: ctrl.clipboard });
+      sendJson(host.ws, { type: 'peer_connected', files: ctrl.files, requestId: ctrl.id, clipboard: ctrl.clipboard });
       this.logger.info?.(`[hub] session start host=${host.id} controller=${ctrl.id}`);
       return;
     }
@@ -502,6 +513,7 @@ export class Hub {
         return;
       }
       ctrl.authInFlight = true;
+      ctrl.files = msg.files === true;
       sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password, viewer: ctrl.viewer });
       return;
     }
@@ -510,7 +522,9 @@ export class Hub {
     const host = ctrl.host;
     if (!host || host.controller !== ctrl || host.ws.readyState !== WebSocket.OPEN) return;
 
-    if (msg.type === 'input') {
+    if (msg.type === 'file') {
+      if (fileMessage(msg, ctrl)) sendJson(host.ws, { type: 'file', requestId: ctrl.id, data: msg.data });
+    } else if (msg.type === 'input') {
       if (!INPUT_KINDS.has(msg.kind)) return;
       if (msg.kind === 'text' && (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_INPUT_TEXT)) return;
       sendJson(host.ws, msg);
