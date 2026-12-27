@@ -32,6 +32,7 @@ pub struct FrameImage {
 }
 
 pub struct Shared {
+    pub lan_video: bool,
     pub status: Status,
     pub attempt: u64,
     pub frame: Option<Arc<FrameImage>>,
@@ -50,6 +51,8 @@ pub struct Shared {
     pub audio_remote_error: Option<String>,
     /// Total binary bytes (video + audio) received during this attempt, for the stats panel.
     pub recv_bytes: u64,
+    pub video_packets: u64,
+    pub video_error: Option<String>,
     /// Time spent decoding the latest displayed video frame, in milliseconds.
     pub frame_latency_ms: Option<u32>,
     /// Zero-based index of the display currently shared by the host.
@@ -62,6 +65,7 @@ pub struct Shared {
 
 pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
+        lan_video: false,
         status: Status::Idle,
         attempt: 0,
         frame: None,
@@ -74,6 +78,8 @@ pub fn new_state() -> State {
         audio_error: None,
         audio_remote_error: None,
         recv_bytes: 0,
+        video_packets: 0,
+        video_error: None,
         frame_latency_ms: None,
         monitor_index: 0,
         quality_preset: "auto".to_string(),
@@ -84,11 +90,24 @@ pub fn new_state() -> State {
 pub enum Command {
     Json(String),
     Binary(Vec<u8>),
+    ForegroundChanged,
+    Visible(bool),
     Disconnect,
 }
 
 pub struct ConnHandle {
+    focus: Arc<std::sync::RwLock<u64>>,
     pub tx: mpsc::UnboundedSender<Command>,
+}
+
+impl ConnHandle {
+    pub fn set_foreground(&self, active: bool) {
+        let mut revision = self.focus.write().unwrap_or_else(|e| e.into_inner());
+        if (*revision % 2 == 0) != active {
+            *revision = revision.wrapping_add(1);
+            let _ = self.tx.send(Command::ForegroundChanged);
+        }
+    }
 }
 
 fn lock(shared: &State) -> MutexGuard<'_, Shared> {
@@ -102,19 +121,8 @@ fn update<F: FnOnce(&mut Shared)>(shared: &State, attempt: u64, f: F) {
     }
 }
 
-/// Drops the current connection back to the landing page without waiting for the network task.
-pub fn set_idle_if_current(shared: &State, attempt: u64) {
-    update(shared, attempt, |s| {
-        s.status = Status::Idle;
-        s.frame = None;
-        s.rtt_ms = None;
-        s.audio_active = false;
-        s.audio_remote_error = None;
-        s.frame_latency_ms = None;
-    });
-}
-
 /// Everything needed to start one outgoing connection attempt.
+#[derive(Clone)]
 pub struct ConnectRequest {
     pub server: String,
     pub id: String,
@@ -148,17 +156,30 @@ pub fn connect(
         guard.rtt_ms = None;
         guard.audio_active = false;
         guard.recv_bytes = 0;
+        guard.video_packets = 0;
+        guard.lan_video = false;
+        guard.video_error = None;
         guard.frame_latency_ms = None;
         guard.monitor_index = 0;
         guard.quality_preset = "auto".to_string();
         guard.session_notice = None;
         guard.attempt
     };
+    let focus = Arc::new(std::sync::RwLock::new(0));
+    let worker_focus = focus.clone();
     let shared_clone = shared.clone();
     rt.spawn(async move {
-        run_attempt(shared_clone, attempt, request, history, &mut rx).await;
+        run_attempt(
+            shared_clone,
+            attempt,
+            request,
+            history,
+            &mut rx,
+            worker_focus,
+        )
+        .await;
     });
-    ConnHandle { tx }
+    ConnHandle { tx, focus }
 }
 
 fn now_ms() -> f64 {
@@ -184,6 +205,42 @@ fn fail(shared: &State, attempt: u64, title: &str, detail: String) {
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
+fn decode_video(bytes: Arc<Vec<u8>>) -> Option<image::RgbaImage> {
+    let (_, _, _, jpeg) = protocol::parse_frame(&bytes)?;
+    image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+        .ok().map(|image| image.to_rgba8())
+}
+
+async fn decode_frames<F>(shared: State, attempt: u64,
+    mut frames: tokio::sync::watch::Receiver<Option<Arc<Vec<u8>>>>, decode: F)
+where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
+    let decode = Arc::new(decode);
+    while frames.changed().await.is_ok() {
+        let Some(bytes) = frames.borrow_and_update().clone() else { continue; };
+        let started = std::time::Instant::now();
+        let decode = decode.clone();
+        let decoded = tokio::task::spawn_blocking(move || decode(bytes)).await;
+        let Ok(Some(rgba)) = decoded else {
+            update(&shared, attempt, |s| s.video_error = Some("收到画面数据，但解码失败".into()));
+            continue;
+        };
+        let (width, height) = rgba.dimensions();
+        if width == 0 || height == 0 { continue; }
+        // Always publish completed work. Discarding it whenever a newer frame
+        // arrives starves the display if decoding is slower than the sender.
+        // The watch channel already drops queued frames before the next decode.
+        let frame = Arc::new(FrameImage { width, height, rgba: rgba.into_raw() });
+        update(&shared, attempt, |s| {
+            if s.status.is_connected() && !s.lan_video {
+                s.frame = Some(frame);
+                s.frame_gen = s.frame_gen.wrapping_add(1);
+                s.frame_latency_ms = Some(started.elapsed().as_millis().min(999) as u32);
+                s.video_error = None;
+            }
+        });
+    }
+}
+
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
@@ -196,6 +253,7 @@ async fn run_attempt(
     request: ConnectRequest,
     history_store: Option<Arc<HistoryStore>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+    focus: Arc<std::sync::RwLock<u64>>,
 ) {
     let ConnectRequest { server, id, password, sync_clipboard, viewer } = request;
     let url = match protocol::control_ws_url(&server, &id) {
@@ -214,7 +272,7 @@ async fn run_attempt(
         };
     });
 
-    let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async(url.as_str())).await {
+    let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)).await {
         Err(_) => {
             let detail = "连接中继服务器超时，请检查网络或服务器地址。".to_string();
             fail(&shared, attempt, "无法建立连接", detail);
@@ -250,6 +308,10 @@ async fn run_attempt(
         }
     });
 
+    let local_ip = ws.get_ref().get_ref().local_addr().map(|a| a.ip()).ok();
+    let mut request_id = None;
+    let mut lan_task: Option<AbortOnDrop<()>> = None;
+    let mut offers = 0;
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {
@@ -276,46 +338,10 @@ async fn run_attempt(
     // Video decoding runs on its own task and always picks up the newest
     // frame, so JPEG decoding at 4K / high frame rates never blocks incoming
     // audio packets or clipboard messages on the WebSocket reader.
-    let (frame_tx, mut frame_rx) = tokio::sync::watch::channel::<Option<Arc<Vec<u8>>>>(None);
-    let decoder_shared = shared.clone();
-    let _decoder = AbortOnDrop(tokio::spawn(async move {
-        loop {
-            if frame_rx.changed().await.is_err() {
-                break;
-            }
-            let bytes = frame_rx.borrow_and_update().clone();
-            let Some(bytes) = bytes else { continue; };
-            let decode_started = std::time::Instant::now();
-            let decoded = tokio::task::spawn_blocking(move || {
-                let (_w, _h, _seq, jpeg) = protocol::parse_frame(&bytes)?;
-                let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
-                Some(image.to_rgba8())
-            })
-            .await;
-            let decode_ms = decode_started.elapsed().as_millis().min(999) as u32;
-            let Ok(Some(rgba)) = decoded else { continue; };
-            // Skip stale decodes when a newer frame is already waiting.
-            if frame_rx.has_changed().unwrap_or(false) {
-                continue;
-            }
-            let (width, height) = (rgba.width(), rgba.height());
-            if width == 0 || height == 0 {
-                continue;
-            }
-            let frame = Arc::new(FrameImage {
-                width,
-                height,
-                rgba: rgba.into_raw(),
-            });
-            update(&decoder_shared, attempt, |s| {
-                if s.status.is_connected() {
-                    s.frame = Some(frame);
-                    s.frame_gen = s.frame_gen.wrapping_add(1);
-                    s.frame_latency_ms = Some(decode_ms);
-                }
-            });
-        }
-    }));
+    let (frame_tx, frame_rx) = tokio::sync::watch::channel(None);
+    let _decoder = AbortOnDrop(tokio::spawn(decode_frames(
+        shared.clone(), attempt, frame_rx, decode_video,
+    )));
 
     let mut auth_sent = false;
     let mut connected = false;
@@ -323,6 +349,13 @@ async fn run_attempt(
     let mut audio_failed = false;
     let mut audio_retry_at: Option<std::time::Instant> = None;
     let mut audio_last_error: Option<String> = None;
+    let mut visible = true;
+    let focus_revision = || *focus.read().unwrap_or_else(|e| e.into_inner());
+    let start_clipboard = |revision| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::clipboard::spawn_control_worker(out_tx.clone(), rx, (focus.clone(), revision));
+        tx
+    };
     let mut clipboard_tx: Option<std::sync::mpsc::Sender<crate::clipboard::Write>> = None;
     let mut ping_timer = tokio::time::interval(Duration::from_millis(2500));
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -332,6 +365,27 @@ async fn run_attempt(
         tokio::select! {
             command = cmd_rx.recv() => {
                 match command {
+                    Some(Command::ForegroundChanged) => {
+                        let revision = focus_revision();
+                        let active = revision % 2 == 0;
+                        clipboard_tx = None;
+                        if !active {
+                            audio = None;
+                            update(&shared, attempt, |s| s.audio_active = false);
+                        }
+                        if connected {
+                            if active && lock(&shared).clipboard_enabled {
+                                clipboard_tx = Some(start_clipboard(revision));
+                            }
+                        }
+                    }
+                    Some(Command::Visible(active)) => {
+                        visible = active;
+                        if connected {
+                            let msg = json!({"type":"control","action":"visibility","active":active});
+                            let _ = out_tx.send(Message::Text(msg.to_string().into()));
+                        }
+                    }
                     Some(Command::Json(text)) => {
                         let _ = out_tx.send(Message::Text(text.into()));
                     }
@@ -379,6 +433,7 @@ async fn run_attempt(
                         if !connected {
                             continue;
                         }
+                        if !visible { continue; }
                         let len = bytes.len() as u64;
                         update(&shared, attempt, |s| {
                             if s.status.is_connected() {
@@ -386,6 +441,7 @@ async fn run_attempt(
                             }
                         });
                         if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
+                            if focus_revision() % 2 != 0 { continue; }
                             // Retry opening the local output device every 3 s so
                             // a missing/changed output device recovers mid-session.
                             let may_retry = audio_retry_at
@@ -435,6 +491,8 @@ async fn run_attempt(
                             }
                         } else {
                             // Keep only the newest pending frame for the decoder.
+                            if lock(&shared).lan_video {continue;}
+                            update(&shared, attempt, |s| s.video_packets = s.video_packets.saturating_add(1));
                             let _ = frame_tx.send(Some(Arc::new(bytes.to_vec())));
                         }
                     }
@@ -461,6 +519,7 @@ async fn run_attempt(
                             }
                             "connected" if !connected => {
                                 connected = true;
+                                request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 let clipboard_enabled = sync_clipboard && value["clipboard"] != false;
                                 let host = value.get("host");
                                 let peer_name = host
@@ -497,14 +556,46 @@ async fn run_attempt(
                                     s.quality_preset = "auto".to_string();
                                     s.session_notice = None;
                                 });
-                                if clipboard_enabled {
-                                    let (clip_tx, clip_rx) = std::sync::mpsc::channel();
-                                    let _ = crate::clipboard::spawn_control_worker(out_tx.clone(), clip_rx);
-                                    clipboard_tx = Some(clip_tx);
+                                let revision = focus_revision();
+                                if revision % 2 == 0 {
+                                    if clipboard_enabled { clipboard_tx = Some(start_clipboard(revision)); }
+                                }
+                                if !visible {
+                                    let msg = json!({"type":"control","action":"visibility","active":false});
+                                    let _ = out_tx.send(Message::Text(msg.to_string().into()));
                                 }
                                 let _ = out_tx.send(Message::Text(
                                     json!({"type": "ping", "t": now_ms()}).to_string().into(),
                                 ));
+                            }
+                            "lan_video" if connected && offers < 8 && request_id.is_some()
+                                && request_id.as_deref() == value["requestId"].as_str() => {
+                                let Some(ip) = local_ip else {continue;};
+                                offers += 1;
+                                if let Some(mut previous) = lan_task.take() {
+                                    previous.0.abort();
+                                    let _ = (&mut previous.0).await;
+                                    update(&shared, attempt, |s| s.lan_video = false);
+                                }
+                                let session = shared.clone();
+                                let offer = value["offer"].clone();
+                                lan_task = Some(AbortOnDrop(tokio::spawn(async move {
+                                    let _ = crate::lan::receive(ip, offer, |decoded| {
+                                        let (width, height) = decoded.image.dimensions();
+                                        let image = Arc::new(FrameImage {width, height, rgba: decoded.image.into_raw()});
+                                        update(&session, attempt, |s| {
+                                            if !s.status.is_connected() {return;}
+                                            s.lan_video = true;
+                                            s.frame = Some(image);
+                                            s.frame_gen = s.frame_gen.wrapping_add(1);
+                                            s.frame_latency_ms = decoded.decode_ms;
+                                            s.video_packets = s.video_packets.saturating_add(1);
+                                            s.recv_bytes = s.recv_bytes.saturating_add(decoded.bytes as u64);
+                                            s.video_error = None;
+                                        });
+                                    }).await;
+                                    update(&session, attempt, |s| s.lan_video = false);
+                                })));
                             }
                             "pong" => {
                                 if let Some(t) = value.get("t").and_then(Value::as_f64) {
@@ -779,6 +870,111 @@ mod tests {
             None,
         );
         (state, conn)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continuous_frames_during_decode_do_not_starve_display() {
+        let state = new_state();
+        lock(&state).status = Status::Connected { peer_name: "test".into(), platform: "".into() };
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let frame = Arc::new(crate::host_protocol::build_frame(
+            32, 24, 1, include_bytes!("testdata/sample.jpg"),
+        ));
+        tx.send(Some(frame.clone())).unwrap();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let task = AbortOnDrop(tokio::spawn(decode_frames(state.clone(), 0, rx, move |bytes| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 32 { return None; }
+            let decoded = decode_video(bytes);
+            // Deterministically place a newer frame in the queue before each
+            // completed decode is published (a fast sender / slow decoder).
+            tx.send(Some(frame.clone())).unwrap();
+            decoded
+        })));
+        wait_until(&state, "frames displayed while newer frames keep arriving", |s| s.frame_gen == 32).await;
+        assert_eq!(lock(&state).frame.as_ref().unwrap().width, 32);
+        drop(task);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn minimizing_one_window_pauses_only_its_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = listener.local_addr().unwrap();
+        let open = |id: &str| {
+            let state = new_state();
+            let connection = connect(
+                &tokio::runtime::Handle::current(),
+                state.clone(),
+                ConnectRequest {
+                    server: format!("http://{relay}"),
+                    id: id.to_owned(),
+                    password: "test-only".into(),
+                    sync_clipboard: false,
+                    viewer: None,
+                },
+                None,
+            );
+            (state, connection)
+        };
+        let (first, a) = open("123456789");
+        let mut peer_a = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let paired = Message::Text(json!({"type":"connected"}).to_string().into());
+        peer_a.send(paired.clone()).await.unwrap();
+        let _: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
+        a.set_foreground(false);
+        // Switching OS focus leaves an unminimized desktop drawing live frames.
+        let frame = crate::host_protocol::build_frame(32, 24, 1, include_bytes!("testdata/sample.jpg"));
+        peer_a.send(Message::Binary(frame.clone().into())).await.unwrap();
+        wait_until(&first, "visible unfocused desktop", |s| s.frame_gen == 1).await;
+        a.tx.send(Command::Visible(false)).unwrap();
+        let pause: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
+        assert_eq!(
+            pause,
+            json!({"type":"control","action":"visibility","active":false})
+        );
+
+        let (second, b) = open("987654321");
+        let mut peer_b = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        peer_b.send(paired).await.unwrap();
+        wait_until(&second, "second session", |s| s.status.is_connected()).await;
+        peer_a
+            .send(Message::Binary(frame.clone().into()))
+            .await
+            .unwrap();
+        peer_a
+            .send(Message::Text(
+                json!({"type":"pong","t":now_ms()}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        wait_until(&first, "background socket remains live", |s| {
+            s.rtt_ms.is_some()
+        })
+        .await;
+        assert_eq!(lock(&first).frame_gen, 1);
+        peer_b
+            .send(Message::Binary(frame.clone().into()))
+            .await
+            .unwrap();
+        wait_until(&second, "foreground frame", |s| s.frame_gen > 0).await;
+
+        b.tx.send(Command::Disconnect).unwrap();
+        wait_until(&second, "closed second session", |s| {
+            matches!(s.status, Status::Idle)
+        })
+        .await;
+        a.set_foreground(true);
+        a.tx.send(Command::Visible(true)).unwrap();
+        let resume: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
+        assert_eq!(resume["active"], true);
+        peer_a.send(Message::Binary(frame.into())).await.unwrap();
+        wait_until(&first, "resumed first session", |s| {
+            s.frame_gen > 1 && s.status.is_connected()
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

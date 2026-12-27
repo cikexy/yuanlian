@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::host_config::platform_name;
 use crate::host_input::InputCmd;
@@ -41,6 +41,7 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    visible: Arc<std::sync::atomic::AtomicBool>,
     request_id: String,
     started_at_ms: u64,
     viewer: Option<PeerInfo>,
@@ -66,6 +67,7 @@ struct PendingAuth {
 }
 
 struct Connection {
+    local_ip: std::net::IpAddr,
     state: Arc<HostState>,
     input_tx: mpsc::UnboundedSender<InputCmd>,
     ctrl_tx: mpsc::Sender<Message>,
@@ -160,7 +162,7 @@ async fn run_connection(
         }
     };
 
-    let mut ws: Ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url.as_str())).await {
+    let mut ws: Ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(url.as_str(), None, true)).await {
         Ok(Ok((ws, _response))) => ws,
         Ok(Err(error)) => {
             end.message = format!("无法连接中继服务器（{url}）：{}", describe_ws_error(&error));
@@ -280,6 +282,7 @@ async fn run_connection(
     state.log("info", format!("已连接中继服务器，设备 ID：{registered_id}（{}）", cfg.server));
 
     // ------------------------------------------------------- writer + reader loop
+    let local_ip = ws.get_ref().get_ref().local_addr().map(|a| a.ip()).unwrap_or([0; 4].into());
     let (mut sink, mut stream) = ws.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(FRAME_QUEUE);
@@ -304,7 +307,7 @@ async fn run_connection(
                     None => { audio_open = false; continue; }
                 },
                 msg = frame_rx.recv(), if frame_open => match msg {
-                    Some(msg) => msg,
+                    Some(msg) => newest_queued_frame(msg, &mut frame_rx),
                     None => { frame_open = false; continue; }
                 },
                 else => break None,
@@ -318,6 +321,7 @@ async fn run_connection(
     });
 
     let mut conn = Connection {
+        local_ip,
         state: state.clone(),
         input_tx: state.input_tx.clone(),
         ctrl_tx,
@@ -397,6 +401,33 @@ async fn run_connection(
     drop(conn);
     writer.abort();
     end
+}
+
+// Bound the drain so a busy capture thread cannot starve input/control/audio.
+fn newest_queued_frame(mut frame: Message, queue: &mut mpsc::Receiver<Message>) -> Message {
+    for _ in 1..FRAME_QUEUE {
+        match queue.try_recv() {
+            Ok(next) => frame = next,
+            Err(_) => break,
+        }
+    }
+    frame
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn slow_socket_sends_newest_waiting_frame() {
+        let (tx, mut rx) = mpsc::channel(FRAME_QUEUE);
+        for sequence in 0..FRAME_QUEUE {
+            tx.try_send(Message::Binary(vec![sequence as u8].into())).unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        assert_eq!(newest_queued_frame(first, &mut rx), Message::Binary(vec![(FRAME_QUEUE - 1) as u8].into()));
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 impl Connection {
@@ -522,6 +553,15 @@ impl Connection {
                     return;
                 }
                 match value.get("action").and_then(Value::as_str).unwrap_or("") {
+                    "visibility" => {
+                        if let (Some(session), Some(active)) =
+                            (&self.session, value["active"].as_bool())
+                        {
+                            session
+                                .visible
+                                .store(active, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     "next_monitor" => self.handle_next_monitor().await,
                     "quality" => {
                         let preset = value.get("preset").and_then(Value::as_str).unwrap_or("").to_string();
@@ -811,8 +851,16 @@ impl Connection {
         let capture_state = self.state.clone();
         let frame_tx = self.frame_tx.clone();
         let (monitor_tx, monitor_rx) = tokio::sync::watch::channel(cfg.monitor);
+        let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let capture_visible = visible.clone();
+        let offer = crate::lan::Host {
+            local_ip: self.local_ip,
+            request: request_id.to_owned(),
+            control: self.ctrl_tx.clone(),
+        };
         let capture_task = tokio::spawn(async move {
-            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx).await;
+            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer)
+                .await;
         });
 
         // System audio (loopback) is sent on its own queue so backpressure on
@@ -839,6 +887,7 @@ impl Connection {
         };
 
         self.session = Some(ActiveSession {
+            visible,
             request_id: request_id.to_string(),
             started_at_ms,
             viewer,

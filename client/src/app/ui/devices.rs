@@ -31,22 +31,16 @@ impl App {
 
         match action {
             Some(DeviceAction::Connect(id)) => {
-                self.prefill_device(ctx, &id);
-                if !self.password.is_empty() {
-                    // Password remembered from a previous successful connection:
-                    // connect straight away without asking for it again.
-                    self.toast("正在使用已记住的验证码连接…", false);
-                    self.begin_connect(ctx);
-                }
+                self.connect_saved_device(ctx, &id);
             }
             Some(DeviceAction::ToggleFavorite(id)) => {
-                if let Some(favorite) = self.host.history.toggle_favorite(&id) {
-                    self.toast(if favorite { "已收藏该设备" } else { "已取消收藏" }, false);
+                if let Some(favorite) = self.ui.host.history.toggle_favorite(&id) {
+                    self.ui.toast(if favorite { "已收藏该设备" } else { "已取消收藏" }, false);
                 }
             }
             Some(DeviceAction::Remove(id)) => {
-                if self.host.history.remove_device(&id) {
-                    self.toast("已从设备列表移除", false);
+                if self.ui.host.history.remove_device(&id) {
+                    self.ui.toast("已从设备列表移除", false);
                 }
             }
             None => {}
@@ -55,7 +49,7 @@ impl App {
 
     fn ui_device_list(&mut self, ui: &mut Ui) -> Option<DeviceAction> {
         let mut action = None;
-        let all = self.host.history.devices();
+        let all = self.ui.host.history.devices();
         let query = self.device_search.trim().to_lowercase();
         let favorites_only = self.favorites_only;
         let visible_total = all.iter().filter(|device| !favorites_only || device.favorite).count();
@@ -254,7 +248,7 @@ impl App {
                         self.device_form_error = None;
                     }
                     if let Some(existing) = protocol::valid_device_id(&self.device_add_id)
-                        .and_then(|id| self.host.history.device(&id))
+                        .and_then(|id| self.ui.host.history.device(&id))
                     {
                         let hint = if existing.alias.trim().is_empty() {
                             format!(
@@ -332,7 +326,7 @@ impl App {
             self.device_form_error = Some("备注名不能超过 32 个字符。".to_string());
             return;
         }
-        let device = self.host.history.add_device(&id, &alias);
+        let device = self.ui.host.history.add_device(&id, &alias);
         self.device_add_id.clear();
         self.device_add_alias.clear();
         self.device_form_error = None;
@@ -341,6 +335,6 @@ impl App {
         } else {
             format!("「{alias}」")
         };
-        self.toast(format!("已保存{label}到设备列表"), false);
+        self.ui.toast(format!("已保存{label}到设备列表"), false);
     }
 }

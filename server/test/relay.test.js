@@ -177,6 +177,11 @@ test('complete session: auth, frames, input, ping, busy rejection and host kick'
     assert.equal(peerConnected.requestId, requestId);
     assert.equal(env.app.hub.stats().activeSessions, 1);
 
+    host.client.sendJson({ type: 'lan_video', requestId: 'old-session' });
+    const offer = { type: 'lan_video', requestId, offer: { address: '192.168.1.9:50001' } };
+    host.client.sendJson(offer);
+    assert.deepEqual(await ctrl.nextJson('lan_video'), offer);
+
     const frame = Buffer.concat([Buffer.from('YLF1'), Buffer.from([0, 0, 0, 1]), Buffer.from([0xff, 0xd8, 0xff, 0xd9])]);
     host.client.sendBinary(frame);
     assert.deepEqual(await ctrl.nextBinary(), frame);
@@ -413,6 +418,12 @@ test('forwards whitelisted control center commands and notices', async () => {
 
     ctrl.sendJson({ type: 'control', action: 'quality', preset: 'balanced' });
     assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'quality', preset: 'balanced' });
+
+    ctrl.sendJson({ type: 'control', action: 'visibility', active: 'no' });
+    for (const active of [false, true]) {
+      ctrl.sendJson({ type: 'control', action: 'visibility', active });
+      assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'visibility', active });
+    }
 
     // Unknown actions and out-of-range presets are dropped without reaching the host.
     ctrl.sendJson({ type: 'control', action: 'run_shell' });

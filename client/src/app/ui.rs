@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 mod dashboard;
+mod cards;
 mod navigation;
 mod devices;
 mod session;
@@ -82,29 +83,36 @@ pub fn host_status(rt: &Runtime) -> (&'static str, Color32) {
 
 pub(super) fn brand_mark(ui: &mut Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter();
-    painter.circle_filled(rect.center(), size * 0.5, ACCENT);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "远",
-        FontId::proportional(size * 0.5),
-        ON_ACCENT,
-    );
+    ui.painter().rect_filled(rect, size * 0.25, ACCENT);
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x+y, y-x) * (size / 45.25);
+    let ink = Stroke::new(size * 0.076, Color32::WHITE);
+    for sign in [-1.0, 1.0] {
+        let mut points = vec![at(sign * 2.0,-4.0)];
+        for i in 0..=16 {
+            let a = std::f32::consts::PI * (i as f32 / 16.0 - 0.5);
+            points.push(at(sign * (7.0 + 4.0 * a.cos()), 4.0 * a.sin()));
+        }
+        points.push(at(sign * 2.0,4.0));
+        ui.painter().add(Shape::line(points, ink));
+    }
+    ui.painter().line_segment([at(-5.0,0.0),at(5.0,0.0)], ink);
 }
 
 /// Vector icons painted by hand so the navigation never depends on glyphs that
 /// the system CJK font may lack (egui would otherwise draw tofu boxes).
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
+    Network,
+    Bell,
+    Help,
+    Profile,
+    Lock,
+    Share,
+    More,
+    Copy,
     Devices,
-    Assist,
-    Start,
     Star,
     Settings,
-    ChevronUp,
-    ChevronDown,
-    Menu,
     Monitor,
     ControlCenter,
     SwitchScreen,
@@ -123,8 +131,6 @@ pub(super) enum Icon {
     WindowMaximize,
     WindowRestore,
     WindowClose,
-    Folder,
-    Info,
     Shield,
     VolumeOff,
     Eye,
@@ -152,6 +158,50 @@ pub(super) fn paint_icon_at(
     let stroke = Stroke::new((1.7 * s).max(1.2), color);
     let radius = |r: f32| CornerRadius::same((r * s).round().max(1.0) as u8);
     match icon {
+        Icon::Network => {
+            for x in [-6.0,6.0] {
+                painter.line_segment([pt(0.0,-4.0),pt(x,5.0)],stroke);
+                painter.circle(pt(x,5.0),3.0*s, bg.unwrap_or(SIDEBAR_BG),stroke);
+            }
+            painter.circle(pt(0.0,-5.5),3.0*s,bg.unwrap_or(SIDEBAR_BG),stroke);
+        }
+        Icon::Bell => {
+            painter.add(Shape::closed_line(vec![pt(-7.0,5.0),pt(-5.0,1.8),pt(-5.0,-2.7),pt(-4.0,-5.0),pt(-2.0,-6.6),pt(0.0,-7.0),pt(2.0,-6.6),pt(4.0,-5.0),pt(5.0,-2.7),pt(5.0,1.8),pt(7.0,5.0)],stroke));
+            painter.line_segment([pt(-1.9,7.8),pt(1.9,7.8)],stroke);
+        }
+        Icon::Help => {
+            painter.circle_stroke(center,8.3*s,stroke);
+            painter.text(center,Align2::CENTER_CENTER,"?", FontId::proportional(14.0*s),color);
+        }
+        Icon::Profile => {
+            painter.circle_stroke(pt(0.0,-4.7),3.6*s,stroke);
+            painter.add(Shape::closed_line(vec![pt(-7.0,7.5),pt(-6.3,4.0),pt(-4.0,2.0),pt(0.0,1.5),pt(4.0,2.0),pt(6.3,4.0),pt(7.0,7.5)],stroke));
+        }
+        Icon::Lock => {
+            painter.rect_stroke(rect(-4.0,-8.0,4.0,3.0),radius(4.0),stroke,StrokeKind::Inside);
+            painter.rect(rect(-6.0,-1.5,6.0,8.0),radius(2.0),CARD,stroke,StrokeKind::Inside);
+        }
+        Icon::Share => {
+            painter.add(Shape::line(vec![pt(-4.0,-2.0),pt(-7.0,-2.0),pt(-7.0,8.0),pt(7.0,8.0),pt(7.0,-2.0),pt(4.0,-2.0)],stroke));
+            painter.line_segment([pt(0.0,2.5),pt(0.0,-8.0)],stroke);
+            painter.add(Shape::line(vec![pt(-3.6,-4.4),pt(0.0,-8.0),pt(3.6,-4.4)],stroke));
+        }
+        Icon::More => {
+            for x in [-6.0,0.0,6.0] {painter.circle_filled(pt(x,0.0),1.65*s,color);}
+        }
+        Icon::Copy => {
+            let size = Vec2::splat(size * 0.58);
+            for offset in [-0.12, 0.12] {
+                let r = Rect::from_center_size(center + Vec2::splat(offset * size.x), size);
+                painter.rect_filled(r, 2.0, bg.unwrap_or(CARD));
+                painter.rect_stroke(
+                    r,
+                    2.0,
+                    Stroke::new(1.5_f32, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
         Icon::Devices => {
             // Two overlapping displays, like the UU "我的设备" icon.
             painter.rect_stroke(rect(-8.2, -7.2, 3.8, 2.0), radius(2.2), stroke, StrokeKind::Inside);
@@ -160,40 +210,6 @@ pub(super) fn paint_icon_at(
             }
             painter.rect_stroke(rect(-3.8, -2.8, 9.8, 7.4), radius(2.2), stroke, StrokeKind::Inside);
         }
-        Icon::Assist => {
-            // Headset: support / assistance.
-            let arc: Vec<Pos2> = (0..=18)
-                .map(|i| {
-                    let a = std::f32::consts::PI + (i as f32 / 18.0) * std::f32::consts::PI;
-                    pt(a.cos() * 6.4, 0.8 + a.sin() * 6.4)
-                })
-                .collect();
-            painter.add(Shape::line(arc, stroke));
-            painter.rect_filled(rect(-8.8, 0.6, -5.2, 6.2), radius(1.8), color);
-            painter.rect_filled(rect(5.2, 0.6, 8.8, 6.2), radius(1.8), color);
-            let boom = vec![pt(7.0, 6.0), pt(7.0, 7.6), pt(3.2, 8.8), pt(0.6, 8.8)];
-            painter.add(Shape::line(boom, Stroke::new((1.5 * s).max(1.1), color)));
-            painter.circle_filled(pt(0.2, 8.8), 1.35 * s, color);
-        }
-        Icon::Start => {
-            // Play symbol in a rounded square ("开始协助").
-            let body = rect(-7.8, -7.8, 7.8, 7.8);
-            if let Some(bg) = bg {
-                painter.rect_filled(body, radius(4.2), color);
-                painter.add(Shape::convex_polygon(
-                    vec![pt(-2.2, -3.4), pt(3.8, 0.0), pt(-2.2, 3.4)],
-                    bg,
-                    Stroke::NONE,
-                ));
-            } else {
-                painter.rect_stroke(body, radius(4.2), stroke, StrokeKind::Inside);
-                painter.add(Shape::convex_polygon(
-                    vec![pt(-2.2, -3.4), pt(3.8, 0.0), pt(-2.2, 3.4)],
-                    color,
-                    Stroke::NONE,
-                ));
-            }
-        }
         Icon::Star => {
             let mut points = Vec::with_capacity(10);
             for i in 0..10 {
@@ -201,13 +217,7 @@ pub(super) fn paint_icon_at(
                 let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
                 points.push(pt(a.cos() * r, a.sin() * r));
             }
-            for i in 0..10 {
-                painter.add(Shape::convex_polygon(
-                    vec![center, points[i], points[(i + 1) % 10]],
-                    color,
-                    Stroke::NONE,
-                ));
-            }
+            painter.add(Shape::closed_line(points, stroke));
         }
         Icon::Settings => {
             // Gear: ring plus eight teeth.
@@ -219,24 +229,6 @@ pub(super) fn paint_icon_at(
                     [pt(cos * 5.5, sin * 5.5), pt(cos * 8.5, sin * 8.5)],
                     Stroke::new((2.4 * s).max(1.5), color),
                 );
-            }
-        }
-        Icon::ChevronUp => {
-            painter.add(Shape::line(
-                vec![pt(-4.2, 1.8), pt(0.0, -2.2), pt(4.2, 1.8)],
-                Stroke::new((1.6 * s).max(1.1), color),
-            ));
-        }
-        Icon::ChevronDown => {
-            painter.add(Shape::line(
-                vec![pt(-4.2, -1.8), pt(0.0, 2.2), pt(4.2, -1.8)],
-                Stroke::new((1.6 * s).max(1.1), color),
-            ));
-        }
-        Icon::Menu => {
-            let menu_stroke = Stroke::new((1.7 * s).max(1.2), color);
-            for y in [-5.2, 0.0, 5.2] {
-                painter.line_segment([pt(-7.2, y), pt(7.2, y)], menu_stroke);
             }
         }
         Icon::Monitor => {
@@ -408,28 +400,6 @@ pub(super) fn paint_icon_at(
             painter.line_segment([pt(-4.4, -4.4), pt(4.4, 4.4)], sw);
             painter.line_segment([pt(-4.4, 4.4), pt(4.4, -4.4)], sw);
         }
-        Icon::Folder => {
-            let sw = Stroke::new((1.55 * s).max(1.15), color);
-            painter.add(Shape::line(
-                vec![
-                    pt(-8.0, -6.2),
-                    pt(-3.0, -6.2),
-                    pt(-0.9, -3.9),
-                    pt(8.0, -3.9),
-                    pt(8.0, 6.4),
-                    pt(-8.0, 6.4),
-                    pt(-8.0, -6.2),
-                ],
-                sw,
-            ));
-            painter.line_segment([pt(-8.0, -0.4), pt(8.0, -0.4)], sw);
-        }
-        Icon::Info => {
-            let sw = Stroke::new((1.55 * s).max(1.15), color);
-            painter.circle_stroke(center, 7.8 * s, sw);
-            painter.line_segment([pt(0.0, -1.2), pt(0.0, 4.6)], Stroke::new((1.8 * s).max(1.2), color));
-            painter.circle_filled(pt(0.0, -4.4), 1.25 * s, color);
-        }
         Icon::Shield => {
             let sw = Stroke::new((1.55 * s).max(1.15), color);
             painter.add(Shape::line(
@@ -536,12 +506,15 @@ pub(super) fn platform_badge_at(
         ACCENT
     };
     painter.rect_filled(tile, (size * 0.25).max(3.0), fill);
+    platform_symbol(painter,platform,center,size,fill,Color32::WHITE);
+}
+
+fn platform_symbol(painter:&Painter,platform:&str,center:Pos2,size:f32,fill:Color32,paper:Color32){
     let s = size / 24.0;
     let pt = |x: f32, y: f32| Pos2::new(center.x + x * s, center.y + y * s);
     let r = |x0: f32, y0: f32, x1: f32, y1: f32| {
         Rect::from_min_max(pt(x0, y0), pt(x1, y1))
     };
-    let paper = Color32::WHITE;
     match platform {
         "windows" => {
             for (x0, y0, x1, y1) in [
@@ -550,7 +523,7 @@ pub(super) fn platform_badge_at(
                 (-7.2, 0.8, -0.8, 7.2),
                 (0.8, 0.8, 7.2, 7.2),
             ] {
-                painter.rect_filled(r(x0, y0, x1, y1), (1.2 * s).max(1.0), paper);
+                painter.rect_filled(r(x0, y0, x1, y1), 0.5, paper);
             }
         }
         "macos" => {
@@ -785,7 +758,7 @@ fn run_screenshot_job(ctx: &Context, job: &mut ScreenshotJob) -> bool {
     false
 }
 
-impl App {
+impl SessionWindow {
     /// Local-only keyboard shortcuts for the connected window (not forwarded to the peer).
     fn handle_local_shortcuts(&mut self, ctx: &Context) {
         let (toggle_fullscreen, next_monitor) = ctx.input(|i| {
@@ -940,7 +913,7 @@ impl App {
                     let just_copied = self.remote_copy.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
                     if !just_copied && self.shared.lock().unwrap_or_else(|e| e.into_inner()).clipboard_enabled {
                         if crate::clipboard::sanitize_clipboard_text(text).is_none() {
-                            self.toast("仅支持粘贴最多 32768 个字符的纯文本", true);
+                            self.ui.toast("仅支持粘贴最多 32768 个字符的纯文本", true);
                             continue;
                         }
                         out.push(crate::clipboard::clipboard_message(text));
@@ -960,24 +933,100 @@ impl App {
     }
 }
 
+/// Keep the render scale and hit testing in the same coordinate space. Only
+/// the home viewport uses the compact layout, even when sessions are open.
+#[cfg(windows)]
+fn scale_home_input(input: &mut egui::RawInput) {
+    if input.viewport_id != egui::ViewportId::ROOT {
+        return;
+    }
+    let Some(view) = input.viewports.get_mut(&input.viewport_id) else {
+        return;
+    };
+    view.native_pixels_per_point = Some(view.native_pixels_per_point.unwrap_or(1.0) * HOME_SCALE);
+    view.monitor_size = view.monitor_size.map(|s| s / HOME_SCALE);
+    view.inner_rect = view.inner_rect.map(|r| r / HOME_SCALE);
+    view.outer_rect = view.outer_rect.map(|r| r / HOME_SCALE);
+    input.screen_rect = input.screen_rect.map(|r| r / HOME_SCALE);
+    for event in &mut input.events {
+        match event {
+            egui::Event::PointerMoved(pos)
+            | egui::Event::PointerButton { pos, .. }
+            | egui::Event::Touch { pos, .. } => *pos = *pos / HOME_SCALE,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => {
+                *delta /= HOME_SCALE;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
+        scale_home_input(input);
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let rt = self.ui.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = self.ui.host.config_snapshot();
+        #[cfg(windows)]
+        if self.tray.as_mut().is_some_and(|t| t.poll()) {
+            self.tab = HomeTab::Settings;
+        }
+        self.poll_monitors();
+        self.ui_top_bar(ctx, &rt, &cfg);
+        match self.tab {
+            HomeTab::Lan => self.ui_lan(ctx, &rt, &cfg),
+            HomeTab::Remote => self.ui_dashboard(ctx, &rt, &cfg),
+            HomeTab::Devices => self.ui_devices_tab(ctx, &rt, &cfg),
+            HomeTab::Settings => self.ui_settings_tab(ctx, &rt, &cfg),
+        }
+        self.ui.ui_about_window(ctx);
+        self.ui.ui_toast_overlay(ctx);
+        // winit positions the native IME popup in unscaled window coordinates.
+        #[cfg(windows)]
+        ctx.output_mut(|output| {
+            if let Some(ime) = &mut output.ime {
+                ime.rect = ime.rect * HOME_SCALE;
+                ime.cursor_rect = ime.cursor_rect * HOME_SCALE;
+            }
+        });
+        self.windows.retain(|window| !window.session.lock().unwrap_or_else(|e| e.into_inner()).closed);
+        for window in &self.windows {
+            let session = window.session.clone();
+            ctx.show_viewport_deferred(window.viewport, window.builder.clone(), move |ctx, _| {
+                session.lock().unwrap_or_else(|e| e.into_inner()).update_window(ctx);
+            });
+        }
+        if let Some(job) = &mut self.screenshot {
+            if run_screenshot_job(ctx, job) { ctx.send_viewport_cmd(ViewportCommand::Close); }
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
+}
+
+impl SessionWindow {
+    fn update_window(&mut self, ctx: &Context) {
+        if self.closed || ctx.input(|i| i.viewport().close_requested()) {
+            self.close(ctx);
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        if let Some(conn) = &self.conn {
+            conn.set_foreground(focused);
+        }
         let (status, frame_gen, rtt, audio_active) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active)
         };
         let connected = status.is_connected();
 
-        let host_rt = self.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let host_cfg = self.host.config_snapshot();
+        let host_rt = self.ui.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let host_cfg = self.ui.host.config_snapshot();
         let host_pending = host_rt.pending_approval.is_some();
-
-        self.poll_monitors();
-        if let Some((_, _, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(4) {
-                self.toast = None;
-            }
-        }
 
         if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = fullscreen;
@@ -999,19 +1048,6 @@ impl eframe::App for App {
             }
         }
         self.was_connected = connected;
-
-        // Connected sessions may be freely resized/maximized and the remote
-        // picture scales with the window; home pages return to the fixed sheet.
-        let viewport_fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
-        if connected != self.window_session_mode {
-            if connected {
-                self.window_session_mode = true;
-                Self::apply_session_window_mode(ctx, true);
-            } else if !self.fullscreen && !viewport_fullscreen {
-                self.window_session_mode = false;
-                Self::apply_session_window_mode(ctx, false);
-            }
-        }
 
         if connected {
             if self.session_started.is_none() {
@@ -1081,7 +1117,7 @@ impl eframe::App for App {
             self.update_fps();
             self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
-                let input_blocked = host_pending
+                let input_blocked = !focused || host_pending
                     || self.view_only
                     || self.show_control_center
                     || self.show_net_stats;
@@ -1098,9 +1134,9 @@ impl eframe::App for App {
                         guard.session_notice.take(),
                     )
                 };
-                if clipboard_error { self.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
+                if clipboard_error { self.ui.toast("剪贴板写入失败，请关闭占用剪贴板的程序后重试", true); }
                 if let Some((ok, message)) = session_notice {
-                    self.toast(message, !ok);
+                    self.ui.toast(message, !ok);
                 }
                 let audio_issue = if let Some(error) = audio_error {
                     Some(format!("无法播放远程声音：{error}"))
@@ -1115,18 +1151,18 @@ impl eframe::App for App {
                 };
                 if let Some(issue) = audio_issue {
                     if self.audio_error_shown.as_deref() != Some(issue.as_str()) {
-                        self.toast(issue.clone(), true);
+                        self.ui.toast(issue.clone(), true);
                         self.audio_error_shown = Some(issue);
                     }
                 } else if audio_active {
                     self.audio_silent_warned = false;
-                } else if !self.audio_silent_warned
+                } else if focused && !self.audio_silent_warned
                     && self
                         .session_started
                         .is_some_and(|start| start.elapsed() >= Duration::from_secs(6))
                 {
                     self.audio_silent_warned = true;
-                    self.toast(
+                    self.ui.toast(
                         "未收到对方系统声音：请确认被控端开启了「共享本机系统声音」且正在播放声音",
                         true,
                     );
@@ -1134,19 +1170,9 @@ impl eframe::App for App {
             }
         }
 
-        match &status {
-            ControlStatus::Idle => {
-                self.ui_top_bar(ctx, &host_rt, &host_cfg);
-                match self.tab {
-                    HomeTab::Remote => self.ui_dashboard(ctx, &host_rt, &host_cfg),
-                    HomeTab::Devices => self.ui_devices_tab(ctx, &host_rt, &host_cfg),
-                    HomeTab::Settings => self.ui_settings_tab(ctx, &host_rt, &host_cfg),
-                }
-            }
-            _ => self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg),
-        }
-        self.ui_about_window(ctx);
-        self.ui_toast_overlay(ctx);
+        self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg);
+        self.ui.ui_about_window(ctx);
+        self.ui.ui_toast_overlay(ctx);
 
         if matches!(status, ControlStatus::Idle) {
             // Poll the host runtime (online state, approvals, logs) a few times per second.
@@ -1157,13 +1183,13 @@ impl eframe::App for App {
 
         if let Some(job) = &mut self.screenshot {
             if run_screenshot_job(ctx, job) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
             }
         }
     }
 }
 
-impl App {
+impl WindowUi {
     pub(super) fn ui_toast_overlay(&mut self, ctx: &Context) {
         let Some((text, is_error, at)) = &self.toast else { return; };
         if at.elapsed() > Duration::from_secs(4) {
@@ -1202,14 +1228,14 @@ impl App {
     }
 }
 
-impl App {
+impl WindowUi {
     fn ui_about_window(&mut self, ctx: &Context) {
         if !self.show_about {
             return;
         }
         let cfg = self.host.config_snapshot();
         let mut open = true;
-        egui::Window::new("关于远联 YuanLian")
+        egui::Window::new("关于远联")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1219,7 +1245,7 @@ impl App {
                 ui.horizontal(|ui| {
                     brand_mark(ui, 38.0);
                     ui.vertical(|ui| {
-                        ui.label(title("远联 YuanLian", 18.0));
+                        ui.label(title("远联", 18.0));
                         ui.label(
                             RichText::new(format!("版本 v{} · {}", env!("CARGO_PKG_VERSION"), crate::host_config::platform_name()))
                                 .size(11.5)
@@ -1291,6 +1317,35 @@ mod tests {
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compact_home_keeps_clicks_aligned_and_sessions_unscaled() {
+        let mut input = egui::RawInput::default();
+        let size = Vec2::new(1080.0, 690.0);
+        let click = Pos2::new(958.0, 614.0);
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size * HOME_SCALE));
+        input.events.push(egui::Event::PointerButton {
+            pos: click * HOME_SCALE,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.viewports.get_mut(&input.viewport_id).unwrap().native_pixels_per_point = Some(2.0);
+        let mut remote = input.clone();
+        remote.viewport_id = egui::ViewportId::from_hash_of("session");
+        remote.viewports.insert(remote.viewport_id, input.viewport().clone());
+        scale_home_input(&mut input);
+        assert!(approx(input.screen_rect.unwrap().width(), size.x));
+        assert!(matches!(input.events[0], egui::Event::PointerButton { pos, .. }
+            if pos.distance(click) < 0.001));
+        assert!(approx(input.viewport().native_pixels_per_point.unwrap(), 2.0 * HOME_SCALE));
+        scale_home_input(&mut remote);
+        assert_eq!(remote.screen_rect.unwrap().size(), size * HOME_SCALE);
+        assert_eq!(remote.viewport().native_pixels_per_point, Some(2.0));
+        assert!(matches!(remote.events[0], egui::Event::PointerButton { pos, .. }
+            if pos == click * HOME_SCALE));
     }
 
     #[test]

@@ -288,6 +288,7 @@ export class Hub {
 
     if (!host.controller) return;
     const ctrl = host.controller;
+    if (msg.type === 'lan_video' && msg.requestId !== ctrl.id) return;
     if (msg.type === 'clipboard' && (!ctrl.clipboard || typeof msg.text !== 'string'
       || !msg.text.length || msg.text.length > MAX_CLIPBOARD_CHARS)) return;
     if (msg.type === 'pong') {
@@ -519,7 +520,9 @@ export class Hub {
       sendJson(host.ws, { type: 'clipboard', text: msg.text });
     } else if (msg.type === 'control') {
       // Whitelisted 控制中心 commands from the paired viewer to the host.
-      if (msg.action === 'next_monitor') {
+      if (msg.action === 'visibility' && typeof msg.active === 'boolean') {
+        sendJson(host.ws, { type: 'control', action: 'visibility', active: msg.active });
+      } else if (msg.action === 'next_monitor') {
         sendJson(host.ws, { type: 'control', action: 'next_monitor' });
       } else if (msg.action === 'quality' && ['auto', 'original', 'balanced', 'smooth'].includes(msg.preset)) {
         sendJson(host.ws, { type: 'control', action: 'quality', preset: msg.preset });

@@ -139,8 +139,8 @@ pub fn render_linux_desktop(exe: &Path) -> String {
         "[Desktop Entry]\n\
 Type=Application\n\
 Version=1.0\n\
-Name=远联 YuanLian\n\
-Name[en]=YuanLian\n\
+Name=远联\n\
+Name[en]=远联\n\
 Comment=Remote desktop assistance\n\
 Exec={exec}\n\
 Terminal=false\n\
@@ -179,7 +179,7 @@ pub fn linux_desktop_path() -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 fn windows_reg(arguments: &str) -> Result<std::process::Output, String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
+    std::process::Command::new(std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32/reg.exe"))
         .raw_arg(arguments)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
@@ -200,7 +200,7 @@ fn windows_current_value() -> Result<String, String> {
     if text.contains('"') {
         return Err("程序路径包含引号，无法写入启动项".to_string());
     }
-    Ok(format!("\"{text}\""))
+    Ok(format!("\"{text}\" --tray"))
 }
 
 /// Whether the platform login-start entry is currently installed for this user.
@@ -484,7 +484,7 @@ mod tests {
     fn renders_linux_desktop_entry_with_quoted_exec() {
         let entry = render_linux_desktop(Path::new("/opt/远联 YuanLian/yuanlian"));
         assert!(entry.contains("[Desktop Entry]"));
-        assert!(entry.contains("Name=远联 YuanLian"));
+        assert!(entry.contains("Name=远联"));
         assert!(entry.contains("Exec=\"/opt/远联 YuanLian/yuanlian\""));
         assert!(entry.contains("Terminal=false"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));

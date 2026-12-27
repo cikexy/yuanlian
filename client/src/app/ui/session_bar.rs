@@ -16,7 +16,7 @@ const BAR_CONTROL_H: f32 = 32.0;
 const MENU_ROW_H: f32 = 34.0;
 const SUB_ROW_H: f32 = 34.0;
 
-impl App {
+impl SessionWindow {
     /// Draws the session top bar (and its dropdowns). Returns `true` when the
     /// user chose "退出远控" / disconnected from the control center.
     pub(super) fn ui_session_bar(
@@ -66,12 +66,13 @@ impl App {
             .frame(
                 Frame::NONE
                     .fill(SESSION_BAR_BG)
+                    .corner_radius(super::session::session_corners(ctx, true))
                     .stroke(Stroke::new(0.85_f32, BORDER_SOFT))
                     .inner_margin(Margin {
                         left: 12,
                         right: 14,
-                        top: 6,
-                        bottom: 6,
+                        top: 2,
+                        bottom: 2,
                     }),
             )
             .show(ctx, |ui| {
@@ -187,8 +188,7 @@ impl App {
         let bar_bottom = bar.response.rect.bottom();
 
         if close_clicked {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return false;
+            return true;
         }
         if minimize_clicked {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -205,7 +205,7 @@ impl App {
                 guard.audio_muted = !audio_muted;
                 guard.audio_muted
             };
-            self.toast(
+            self.ui.toast(
                 if now_muted {
                     "已静音远程声音，再点一次恢复"
                 } else {
@@ -636,7 +636,7 @@ impl App {
                                         submenu_hint(
                                             ui,
                                             &format!(
-                                                "当前流 {} · {fps_text} fps。此处仅临时调整本次会话的画面宽度上限与 JPEG 质量，不改写被控端保存的设置，断开后恢复。",
+                                                "当前画面 {} · {fps_text} fps。画质调整仅对本次连接有效，断开后恢复。",
                                                 resolution
                                             ),
                                         );
@@ -702,7 +702,7 @@ impl App {
                                                     guard.audio_muted = !audio_muted;
                                                     guard.audio_muted
                                                 };
-                                                self.toast(
+                                                self.ui.toast(
                                                     if now_muted {
                                                         "已静音远程声音，再点一次恢复"
                                                     } else {
@@ -807,7 +807,7 @@ impl App {
                                         )
                                         .clicked()
                                         {
-                                            self.open_config_dir();
+                                            self.ui.open_config_dir();
                                             close_menu = true;
                                         }
                                         submenu_hint(
@@ -839,14 +839,14 @@ impl App {
                                         )
                                         .clicked()
                                         {
-                                            self.show_about = true;
+                                            self.ui.show_about = true;
                                             close_menu = true;
                                         }
                                         submenu_divider(ui);
                                         submenu_hint(
                                             ui,
                                             &format!(
-                                                "远联 v{} · 经中继服务器转发连接",
+                                                "远联 v{} · 连接详情请点击信号图标",
                                                 env!("CARGO_PKG_VERSION")
                                             ),
                                         );
@@ -875,15 +875,15 @@ impl App {
         bar_bottom: f32,
         anchor: Rect,
         rtt: Option<u32>,
-        _resolution: &str,
+        resolution: &str,
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let decode_ms = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frame_latency_ms;
+        let (decode_ms, direct) = {
+            let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (s.frame_latency_ms, s.lan_video)
+        };
+        let hardware = direct && decode_ms.is_none();
         let rtt_text = rtt.map(|v| format!("{v} ms")).unwrap_or_else(|| "—".to_string());
         let screen = ctx.screen_rect();
         let x = if anchor == Rect::NOTHING {
@@ -913,31 +913,30 @@ impl App {
                                 ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
                             paint_icon(ui, Icon::SignalBars, rect.center(), 17.0, OK, None);
                             ui.add_space(2.0);
-                            ui.label(title(format!("网络延时：{rtt_text}"), 15.5));
+                            ui.label(title(format!("控制通道延时：{rtt_text}"), 15.5));
                         });
                         stats_divider(ui);
                         stats_row(
                             ui,
-                            "帧延时",
+                            "解码耗时",
                             &decode_ms
                                 .map(|ms| format!("{ms} ms"))
                                 .unwrap_or_else(|| "—".to_string()),
                         );
                         stats_row(ui, "帧率", &format!("{fps_text} fps"));
                         stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
-                        stats_row(ui, "丢包率", "0.0%（TCP）");
+                        stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
                         stats_row(
                             ui,
-                            "加密通道",
+                            "控制通道",
                             if secure {
                                 "WSS 中继转发（TLS）"
                             } else {
                                 "WS 中继转发（未加密）"
                             },
                         );
-                        stats_row(ui, "被控端 IP", "经中继转发（已隐藏）");
-                        stats_row(ui, "控制端 IP", "本机（经中继转发）");
+                        stats_row(ui, "画面通道", if direct { "局域网直连（TLS）" } else { "中继转发" });
                         stats_row(
                             ui,
                             "客户端版本",
@@ -945,8 +944,7 @@ impl App {
                         );
                         stats_row(ui, "客户端系统", crate::host_config::platform_name());
                         stats_divider(ui);
-                        stats_row(ui, "编解码器", "JPEG（软件编/解码）");
-                        stats_row(ui, "编码模式", "整帧 JPEG");
+                        stats_row(ui, "编解码器", if hardware { "H.264（硬件加速）" } else { "JPEG" });
                         stats_row(ui, "采集方式", "xcap 显示器采集");
                     });
             });

@@ -140,7 +140,7 @@ impl App {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "远联 YuanLian v{} · 设置保存在本机，修改中继地址或名称后本机服务会自动重连",
+                                    "远联 v{} · 设置保存在本机，修改中继地址或名称后本机服务会自动重连",
                                     env!("CARGO_PKG_VERSION")
                                 ))
                                 .size(12.0)
@@ -357,21 +357,59 @@ impl App {
                         Ok(()) => {
                             self.autostart_enabled = crate::autostart::is_enabled();
                             if want {
-                                self.toast(format!("已开启开机自动启动：{}", crate::autostart::status_text()), false);
+                                self.ui.toast(format!("已开启开机自动启动：{}", crate::autostart::status_text()), false);
                             } else {
-                                self.toast("已取消开机自动启动并移除启动项", false);
+                                self.ui.toast("已取消开机自动启动并移除启动项", false);
                             }
                         }
                         Err(error) => {
                             self.autostart_enabled = crate::autostart::is_enabled();
-                            self.toast(format!("设置开机自动启动失败：{error}"), true);
+                            self.ui.toast(format!("设置开机自动启动失败：{error}"), true);
                         }
                     }
                 }
                 ui.add_space(4.0);
-                hint(ui, &format!("当前状态：{}。{}", crate::autostart::status_text(), autostart_hint()));
+                hint(ui, autostart_hint());
+                #[cfg(windows)]
+                {
+                    let previous = self.ui.host.config_snapshot().close_to_tray;
+                    let mut hide = previous;
+                    if self.tray.is_some() {
+                        if switch_row(ui, &mut hide, "关闭主窗口时收起到托盘", "点击托盘图标恢复，右键菜单可完全退出。来访请求会重新显示窗口。") {
+                            let host = &self.ui.host;
+                            host.config.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray = hide;
+                            if let Err(error) = host.save_config() {
+                                host.config.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray = previous;
+                                self.ui.toast(error, true);
+                            }
+                        }
+                    } else {
+                        hint(ui, "托盘暂不可用，关闭窗口将退出远联。");
+                    }
+                    ui.add_space(10.0);
+                    ui.label(title("Windows 系统助手", 15.0));
+                    hint(ui, match crate::windows_desktop::helper_online() {
+                        Some(true) => "服务运行中 · 网络可用",
+                        Some(false) => "服务运行中 · 等待网络恢复",
+                        None => "可选服务尚未运行。打开安装目录中的「远联系统助手安装.exe」安装，可在系统的已安装应用中单独卸载。",
+                    });
+                    if let Ok(path) = std::env::current_exe() {
+                        let setup=path.with_file_name("远联系统助手安装.exe");
+                        if setup.is_file() && ui.button("在文件夹中查看助手安装包").clicked() {
+                            let _=std::process::Command::new("explorer.exe").arg("/select,").arg(setup).spawn();
+                        }
+                    }
+                }
             });
         }
+
+        #[cfg(any(windows, target_os="macos"))]
+        settings_card(ui, "应用更新", |ui| {
+            let rt=self.ui.host.runtime.lock().unwrap_or_else(|e|e.into_inner());
+            let busy=rt.connected.is_some() || rt.pending_approval.is_some() || !self.windows.is_empty();
+            drop(rt);
+            self.updater.ui(ui,busy);
+        });
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -380,7 +418,7 @@ impl App {
                 .clicked()
             {
                 self.fill_default_options();
-                self.toast("已填入默认选项（尚未保存），点击「保存并应用」后生效", false);
+                self.ui.toast("已填入默认选项（尚未保存），点击「保存并应用」后生效", false);
             }
             ui.label(
                 RichText::new("恢复默认的画质、帧率、权限、声音和剪贴板设置，保留服务器地址、设备名称和连接密码")
@@ -412,7 +450,7 @@ impl App {
                 .clicked()
             {
                 self.load_settings_form(cfg);
-                self.toast("已还原为当前生效的配置", false);
+                self.ui.toast("已还原为当前生效的配置", false);
             }
             ui.add_space(8.0);
             if ui
@@ -427,8 +465,8 @@ impl App {
                 )
                 .clicked()
             {
-                crate::host_ops::reconnect(&self.host);
-                self.toast("已触发本机重新连接中继服务器", false);
+                crate::host_ops::reconnect(&self.ui.host);
+                self.ui.toast("已触发本机重新连接中继服务器", false);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -457,7 +495,7 @@ fn autostart_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "通过 LaunchAgent（~/Library/LaunchAgents/io.yuanlian.desktop.plist）注册，登录后由 launchd 在后台启动，无需手动打开；关闭即注销并删除服务。移动 .app 后再次打开远联会自动更新服务路径。"
     } else if cfg!(target_os = "windows") {
-        "写入当前用户的启动项（注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run，值名 YuanLian）；Windows 安装包勾选「随 Windows 启动」时也会写入同一项。程序更新或移动位置后再次打开远联会自动刷新路径。"
+        "登录 Windows 后自动启动到托盘。关闭此开关即可移除当前用户的启动项。"
     } else {
         "写入当前用户的 XDG 自启动项（~/.config/autostart/io.yuanlian.desktop）；下次登录桌面时自动启动。关闭开关即删除该文件。"
     }

@@ -8,7 +8,16 @@ use eframe::egui::{
 use crate::host_config::Config;
 use crate::host_state::Runtime;
 
-impl App {
+// On Linux the transparent viewport supplies the shape. Windows and macOS
+// use compositor-managed corners, including native maximize transitions.
+pub(super) fn session_corners(ctx: &Context, top: bool) -> egui::CornerRadius {
+    let square = ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
+    let radius = if cfg!(target_os = "linux") && !square { 10 } else { 0 };
+    let (upper, lower) = if top { (radius, 0) } else { (0, radius) };
+    egui::CornerRadius { nw: upper, ne: upper, sw: lower, se: lower }
+}
+
+impl SessionWindow {
     pub(super) fn ui_session(
         &mut self,
         ctx: &Context,
@@ -43,14 +52,14 @@ impl App {
             &fps_text,
             host_cfg,
         ) {
-            self.leave_session(ctx, true, true);
+            self.close(ctx);
             return;
         }
 
         let mut overlay_action = OverlayAction::None;
 
         CentralPanel::default()
-            .frame(Frame::NONE.fill(BG))
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
                 let stage = ui.available_rect_before_wrap();
                 if stage.width() <= 1.0 || stage.height() <= 1.0 {
@@ -58,7 +67,7 @@ impl App {
                     return;
                 }
                 ui.allocate_rect(stage, Sense::hover());
-                ui.painter().rect_filled(stage, 0.0, STAGE_BG);
+                ui.painter().rect_filled(stage, session_corners(ctx, false), STAGE_BG);
 
                 // Paint the remote frame, letterboxed ("contain") inside the stage.
                 let image = if connected {
@@ -74,8 +83,10 @@ impl App {
                 };
 
                 if let Some((texture_id, rect)) = image {
-                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                    ui.painter().image(texture_id, rect, uv, Color32::WHITE);
+                    let radius = if rect.bottom() >= stage.bottom() - 0.5 {
+                        session_corners(ctx, false)
+                    } else { egui::CornerRadius::ZERO };
+                    egui::Image::new((texture_id, rect.size())).corner_radius(radius).paint_at(ui, rect);
                     self.stage_rect = Some(rect);
                 } else {
                     self.stage_rect = None;
@@ -93,11 +104,25 @@ impl App {
                     }
                     Status::Connected { .. } if self.texture.is_none() => {
                         dim_stage(ui, stage);
+                        let elapsed = self.session_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                        let (title, detail) = if elapsed >= 6 {
+                            let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                            let detail = if let Some(error) = &shared.video_error {
+                                format!("{error}（已收到 {} 个画面包）。可取消后重新连接。", shared.video_packets)
+                            } else if shared.video_packets == 0 {
+                                "会话已建立，但尚未收到画面。请查看对方客户端的屏幕共享状态和日志。".into()
+                            } else {
+                                format!("已收到 {} 个画面包，正在解码。已等待 {elapsed} 秒。", shared.video_packets)
+                            };
+                            ("画面尚未就绪", detail)
+                        } else {
+                            ("正在接收远程画面…", "已建立会话，正在等待对方的第一帧画面".into())
+                        };
                         overlay_action = overlay(
                             ctx,
                             OverlayKind::Connecting,
-                            "正在接收远程画面…",
-                            "已建立会话，正在等待对方的第一帧画面",
+                            title,
+                            &detail,
                             false,
                         );
                     }
@@ -135,16 +160,15 @@ impl App {
         }
 
         // An incoming request for THIS computer can arrive while we are controlling another one.
-        self.ui_pending_overlay(ctx, host_rt);
+        self.ui.ui_pending_overlay(ctx, host_rt);
 
         match overlay_action {
             OverlayAction::None => {}
-            OverlayAction::Cancel => self.leave_session(ctx, false, true),
+            OverlayAction::Cancel => self.close(ctx),
             OverlayAction::Retry => {
-                let view_only = self.view_only;
-                self.begin_connect_with(ctx, view_only);
+                self.reconnect();
             }
-            OverlayAction::Back => self.leave_session(ctx, false, true),
+            OverlayAction::Back => self.close(ctx),
         }
     }
 }
@@ -223,7 +247,7 @@ pub(super) enum OverlayKind {
 
 pub(super) fn dim_stage(ui: &Ui, stage: Rect) {
     ui.painter()
-        .rect_filled(stage, 0.0, Color32::from_rgba_unmultiplied(4, 8, 16, 185));
+        .rect_filled(stage, session_corners(ui.ctx(), false), Color32::from_rgba_unmultiplied(4, 8, 16, 185));
 }
 
 pub(super) fn overlay(

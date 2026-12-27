@@ -1,4 +1,4 @@
-﻿远联 YuanLian 桌面客户端使用说明（v0.9.3）
+远联 桌面客户端使用说明（v0.10.0）
 ==========================================
 
 远联只需要一个统一的客户端：两台电脑安装同一个程序。
@@ -10,22 +10,32 @@
     docker compose up -d --build
   默认宿主机映射 18080 到容器 8080（本机 nginx 占用了 8080）；访问 http://127.0.0.1:18080/ 。
   公网使用请在 Caddy/Nginx 后启用 HTTPS/WSS。
-  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.9.3。
+  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.10.0。
 
 二、安装客户端
   Windows（x64）：
-    双击 YuanLian-Setup-0.9.3-x64.exe 运行安装向导。默认安装到当前用户的
+    双击 YuanLian-Setup-0.10.0-x64.exe 运行安装向导。默认安装到当前用户的
     %LOCALAPPDATA%\Programs\YuanLian，不需要管理员权限；可选择创建桌面快捷方式、
-    随 Windows 自动启动；安装完成后可从开始菜单「远联 YuanLian」或桌面快捷方式启动。
+    随 Windows 自动启动；安装完成后可从开始菜单「远联」或桌面快捷方式启动。
     在「设置 → 应用 → 已安装的应用」中可卸载（卸载不会删除设置、设备列表与记住的验证码）。
-    喜欢免安装可下载 yuanlian-windows-x64.zip 解压后直接运行 yuanlian.exe。
+    喜欢免安装可下载 yuanlian-windows-x64.zip 解压后直接运行 远联.exe。
+    登录自启默认关闭，开启后启动到托盘。可在设置中开启「关闭主窗口时隐藏到托盘」。
+    点击托盘图标恢复主窗口，右键可打开设置或彻底退出。
+    可选的「远联系统助手安装.exe」需要管理员确认。仅通知客户端网络恢复与睡眠唤醒，
+    帮助已允许远程协助的客户端重新连接中继。它不代替客户端，不会自动批准远程请求。
+    如不再需要，在 Windows 的「已安装的应用」中单独卸载「远联系统助手」。
 
   macOS（Intel + Apple Silicon 通用）：
-    打开 YuanLian-0.9.3-macos-universal.dmg，把「远联 YuanLian」拖到 Applications 文件夹；
-    或双击 YuanLian-0.9.3-macos-universal.pkg 按安装器向导安装到「应用程序」。
+    打开 YuanLian-0.10.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
+    或双击 YuanLian-0.10.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
     首次打开若提示无法验证开发者，请右键点击 App 选择「打开」，或在
     「系统设置 → 隐私与安全性」中点击「仍要打开」。
-    yuanlian-macos-universal.zip 是直接解压得到 YuanLian.app 的压缩包。
+    yuanlian-macos-universal.zip 是直接解压得到 远联.app 的压缩包。
+
+  私有版更新（Windows / macOS）
+    在设置中点击「检查更新」。需要本机安装 GitHub CLI 并用有仓库权限的账号执行 gh auth login。
+    选择下载后，远联会核对安装包大小和 SHA-256。结束会话后点「退出并安装更新」，
+    再按系统安装向导操作。免安装版使用此功能会打开安装向导。
 
 三、首次运行与连接
   首次启动会自动连接中继并注册 9 位设备 ID；默认服务器是 ws://127.0.0.1:18080。

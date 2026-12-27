@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod updater;
+#[cfg(windows)]
+mod windows_desktop;
 mod audio;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod autostart;
@@ -17,6 +20,8 @@ mod host_protocol;
 mod host_state;
 mod input;
 mod keys;
+mod lan;
+mod video;
 mod protocol;
 
 use std::process::ExitCode;
@@ -37,6 +42,7 @@ struct Cli {
     password: String,
     fullscreen: bool,
     reset_id: bool,
+    tray: bool,
 }
 
 enum Parsed {
@@ -52,7 +58,7 @@ fn version() -> String {
 fn help() -> String {
     format!(
         "{}\n\
-远联 YuanLian 原生客户端 — 同一个程序：既能接受别人远程协助本机，也能连接并控制另一台电脑。\n\
+远联 原生客户端 — 同一个程序：既能接受别人远程协助本机，也能连接并控制另一台电脑。\n\
 无需注册或登录；两台电脑安装同一客户端，输入对方显示的 9 位设备 ID 和连接密码即可连接。\n\
 \n\
 用法:\n\
@@ -90,6 +96,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
     let mut password = String::new();
     let mut fullscreen = false;
     let mut reset_id = false;
+    let mut tray = false;
 
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -108,6 +115,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
         match flag.as_str() {
             "-h" | "--help" => return Parsed::Print(help()),
             "-V" | "--version" => return Parsed::Print(version()),
+            "--tray" if inline_value.is_none() && cfg!(windows) => tray = true,
             "--fullscreen" => {
                 if inline_value.is_some() {
                     return Parsed::Error("选项 --fullscreen 不接受参数".to_string());
@@ -151,6 +159,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
         password,
         fullscreen,
         reset_id,
+        tray,
     })
 }
 
@@ -222,7 +231,7 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
         save_lock: Mutex::new(()),
     });
 
-    println!("远联 YuanLian 客户端 v{}（{}）", env!("CARGO_PKG_VERSION"), config::platform_name());
+    println!("远联 客户端 v{}（{}）", env!("CARGO_PKG_VERSION"), config::platform_name());
     println!("中继服务器：{}", cfg.server);
     println!("本机名称：{}", cfg.name);
     println!(
@@ -243,7 +252,24 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     Ok(HostStart { state, shutdown_tx })
 }
 
+fn window_icon() -> Arc<egui::IconData> {
+    static ICON: std::sync::OnceLock<Arc<egui::IconData>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let image = image::load_from_memory(include_bytes!("../assets/window.png"))
+            .expect("bundled window icon").into_rgba8();
+        Arc::new(egui::IconData {
+            width: image.width(), height: image.height(), rgba: image.into_raw(),
+        })
+    }).clone()
+}
+
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(windows)]
+    if (std::env::args_os().len() == 1 || cli.tray)
+        && std::env::var_os("YUANLIAN_CONFIG_DIR").is_none()
+        && windows_desktop::activate_existing(cli.tray) {
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("yuanlian-core")
@@ -251,29 +277,24 @@ fn run(cli: Cli) -> Result<()> {
         .build()?;
     let rt = runtime.handle().clone();
     let started = start_host(&cli, &rt)?;
+    #[cfg(windows)]
+    rt.spawn(windows_desktop::watch_helper(started.state.clone()));
     let host_state = started.state.clone();
     let shutdown_tx = started.shutdown_tx.clone();
 
-    // The home window is fixed at 1080x690 (no resize, no maximize button).
-    // Once a remote session is connected it becomes freely resizable and the
-    // remote picture scales with it; disconnecting restores the fixed size.
-    //
-    // Frameless title bar, while keeping native rounded window corners:
-    // on macOS we keep the titled NSWindow (for its rounded corners, shadow and
-    // native edge resizing) but hide the title bar, title and traffic lights and
-    // let the content fill the whole window; our own top bar draws the window
-    // controls. Windows/Linux use a plain undecorated window.
+    // Session windows have their own viewport and sizing constraints.
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("远联 YuanLian")
+        .with_title("远联")
+        .with_icon(window_icon())
         .with_app_id("io.yuanlian.desktop")
         .with_decorations(cfg!(target_os = "macos"))
-        .with_inner_size([1080.0, 690.0])
-        .with_min_inner_size([1080.0, 690.0])
-        .with_max_inner_size([1080.0, 690.0])
-        .with_resizable(false)
-        .with_maximize_button(false)
-        .with_fullscreen(cli.fullscreen);
+        .with_inner_size(egui::vec2(1080.0, 690.0) * app::HOME_SCALE)
+        .with_min_inner_size(egui::vec2(940.0, 580.0) * app::HOME_SCALE)
+        .with_resizable(true)
+        .with_maximize_button(true)
+        .with_transparent(cfg!(target_os = "linux"))
+        .with_fullscreen(cli.fullscreen && cli.id.is_empty());
     #[cfg(target_os = "macos")]
     {
         viewport = viewport
@@ -290,10 +311,11 @@ fn run(cli: Cli) -> Result<()> {
         id: cli.id,
         password: cli.password,
         fullscreen: cli.fullscreen,
+        tray: cli.tray,
     };
 
     let result = eframe::run_native(
-        "远联 YuanLian",
+        "远联",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, rt, host_state, app_options)))),
     );

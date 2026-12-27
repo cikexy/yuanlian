@@ -16,11 +16,12 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/AppIcon.ico");
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/AppIcon.ico");
-        res.set("ProductName", "YuanLian");
-        res.set("FileDescription", "YuanLian Remote Desktop");
+        res.set_language(0x0804);
+        res.set("ProductName", "远联");
+        res.set("FileDescription", "远联");
         res.set("CompanyName", "YuanLian");
-        res.set("InternalName", "yuanlian");
-        res.set("OriginalFilename", "yuanlian.exe");
+        res.set("InternalName", "远联");
+        res.set("OriginalFilename", "远联.exe");
         res.set("LegalCopyright", "Copyright (c) YuanLian");
         if let Err(error) = res.compile() {
             panic!("failed to compile Windows resources (AppIcon.ico): {error}");

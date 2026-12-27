@@ -20,6 +20,7 @@ pub struct Config {
     pub monitor: Option<usize>,
     pub allow_input: bool,
     pub allow_assistance: bool,
+    pub close_to_tray: bool,
     pub require_approval: bool,
     /// Fixed connection password. When None a random password is generated and
     /// rotated automatically after every session.
@@ -43,6 +44,7 @@ impl Default for Config {
             monitor: None,
             allow_input: true,
             allow_assistance: true,
+            close_to_tray: false,
             require_approval: false,
             custom_password: None,
             send_audio: true,
@@ -92,6 +94,9 @@ pub fn normalize_custom_password(input: &str) -> std::result::Result<String, Str
 }
 
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("YUANLIAN_CONFIG_DIR").filter(|p| !p.is_empty()) {
+        return PathBuf::from(dir);
+    }
     directories::ProjectDirs::from("io", "yuanlian", "remote")
         .map(|dirs| dirs.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".yuanlian"))

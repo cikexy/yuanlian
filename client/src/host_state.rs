@@ -188,6 +188,14 @@ impl HostState {
         rt.bytes_sent += bytes as u64;
     }
 
+    // H.264 stdout reads do not correspond to frame boundaries. Count bytes
+    // here, separately from the raw frames accepted for processing.
+    pub fn record_video_chunk(&self, frames: u64, bytes: usize) {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.frames_sent += frames;
+        rt.bytes_sent += bytes as u64;
+    }
+
     pub fn save_config(&self) -> Result<(), String> {
         let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let config = self.config_snapshot();

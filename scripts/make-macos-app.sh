@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds YuanLian.app from a compiled unified client binary.
+# Builds 远联.app from a compiled unified client binary.
 # Usage: make-macos-app.sh <binary> <output-app-dir>
 set -euo pipefail
 
@@ -31,7 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key>
   <string>远联</string>
   <key>CFBundleName</key>
-  <string>YuanLian</string>
+  <string>远联</string>
   <key>CFBundleExecutable</key>
   <string>yuanlian</string>
   <key>CFBundleIdentifier</key>
@@ -50,6 +50,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>远联需要录制系统音频，以便把本机正在播放的声音共享给远程控制端。</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>远联需要录制屏幕画面，以便向远程控制端共享本机屏幕。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>远联在连接验证通过后，尝试在局域网内直接传输远程画面，降低延迟。</string>
   ${ICON_KEY}
 </dict>
 </plist>

@@ -1666,6 +1666,17 @@ pub fn create_winit_window_attributes(
         })
         .with_active(active.unwrap_or(true));
 
+    #[cfg(target_os = "windows")]
+    if matches!(
+        _app_id.as_deref(),
+        Some("io.yuanlian.desktop" | "io.yuanlian.desktop.session")
+    ) {
+        use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+        window_attributes = window_attributes
+            .with_undecorated_shadow(true)
+            .with_corner_preference(CornerPreference::Round);
+    }
+
     #[cfg(not(target_os = "ios"))]
     if let Some(size) = inner_size {
         window_attributes = window_attributes.with_inner_size(PhysicalSize::new(

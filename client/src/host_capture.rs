@@ -80,8 +80,7 @@ pub fn resolve_geometry(selected: Option<usize>) -> std::result::Result<MonitorR
     resolve_monitor(selected).map(|(_, rect)| rect).map_err(|e| e.to_string())
 }
 
-pub fn capture_frame(monitor: &Monitor, max_width: u32, quality: u8) -> Result<CapturedFrame> {
-    let rgba = monitor.capture_image().map_err(|e| anyhow!("{e}"))?;
+pub(crate) fn encode_capture(rgba: &image::RgbaImage, max_width: u32, quality: u8) -> Result<CapturedFrame> {
     let (src_w, src_h) = rgba.dimensions();
     if src_w == 0 || src_h == 0 {
         bail!("屏幕捕获返回了空图像");
@@ -92,18 +91,49 @@ pub fn capture_frame(monitor: &Monitor, max_width: u32, quality: u8) -> Result<C
     let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
     let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
 
-    let rgb = if dst_w != src_w || dst_h != src_h {
-        let resized = image::imageops::resize(&rgba, dst_w, dst_h, FilterType::Triangle);
-        image::DynamicImage::ImageRgba8(resized).to_rgb8()
+    let resized;
+    let pixels = if dst_w != src_w || dst_h != src_h {
+        resized = image::imageops::resize(rgba, dst_w, dst_h, FilterType::Triangle);
+        &resized
     } else {
-        image::DynamicImage::ImageRgba8(rgba).to_rgb8()
+        rgba
     };
 
     let mut jpeg = Vec::with_capacity((dst_w as usize * dst_h as usize / 8).max(4096));
     let encoder = Encoder::new(&mut jpeg, quality.clamp(30, 95));
-    encoder.encode(rgb.as_raw(), dst_w as u16, dst_h as u16, ColorType::Rgb)?;
+    encoder.encode(pixels.as_raw(), dst_w as u16, dst_h as u16, ColorType::Rgba)?;
 
     Ok(CapturedFrame { width: dst_w, height: dst_h, jpeg })
+}
+
+#[cfg(test)]
+mod performance_checks {
+    use super::*;
+
+    #[test]
+    #[ignore = "manual codec timing comparison; excludes capture and network"]
+    fn codec_timing() {
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            let pixels = image::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([(x % 251) as u8, (y % 251) as u8, ((x ^ y) % 251) as u8, 255])
+            });
+            let mut encode_ms = 0.0;
+            let mut decode_ms = 0.0;
+            let mut size = 0;
+            for _ in 0..3 {
+                let input = pixels.clone();
+                let start = Instant::now();
+                let frame = encode_capture(&input, width, 82).unwrap();
+                encode_ms += start.elapsed().as_secs_f64() * 1000.0;
+                size = frame.jpeg.len();
+                let start = Instant::now();
+                let decoded = image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg).unwrap().to_rgba8();
+                decode_ms += start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(decoded.dimensions(), (width, height));
+            }
+            println!("{width}x{height}: encode {:.1} ms, decode {:.1} ms, JPEG {size} bytes (3-frame mean)", encode_ms / 3.0, decode_ms / 3.0);
+        }
+    }
 }
 
 /// Continuously captures the selected display, encodes JPEG frames and pushes
@@ -113,6 +143,8 @@ pub async fn run_capture(
     state: Arc<HostState>,
     tx: mpsc::Sender<Message>,
     monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
+    visible: Arc<AtomicBool>,
+    offer: crate::lan::Host,
 ) {
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
@@ -125,7 +157,13 @@ pub async fn run_capture(
     let _guard = StopOnDrop(stop.clone());
     // A single long-lived blocking thread owns xcap::Monitor (not Send on
     // Windows) and avoids per-frame spawn_blocking overhead at 60–120 fps.
-    let _ = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx)).await;
+    let direct = tokio::sync::watch::Sender::new(None);
+    let connection = offer.serve(direct.clone(), state.clone());
+    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct));
+    tokio::select! {
+        _ = &mut capture => {}
+        _ = connection => { let _ = capture.await; }
+    }
 }
 
 fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
@@ -149,6 +187,8 @@ fn capture_loop(
     tx: mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
     mut monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
+    visible: Arc<AtomicBool>,
+    direct: crate::lan::Frames,
 ) {
     let selected = state.config_snapshot().monitor;
     let mut monitor = match resolve_monitor(selected) {
@@ -164,6 +204,10 @@ fn capture_loop(
     let mut consecutive_failures: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+        if !visible.load(Ordering::Relaxed) {
+            sleep_interruptible(Duration::from_millis(80), &stop);
+            continue;
+        }
         // The viewer's 控制中心 can ask the host to switch to the next display.
         if monitor_rx.has_changed().unwrap_or(false) {
             let selection = *monitor_rx.borrow_and_update();
@@ -179,19 +223,31 @@ fn capture_loop(
         let (fps, max_width, quality) = state.capture_params();
         let frame_started = Instant::now();
 
-        match capture_frame(&monitor, max_width, quality) {
+        let captured = monitor.capture_image().map_err(|e| anyhow!("{e}")).and_then(|pixels| {
+            // A subscriber exists only after the authenticated connection is ready.
+            // Dropping it immediately returns capture to the normal relay path.
+            if !direct.is_closed() {
+                let raw = crate::lan::Raw { pixels, max_width, quality, fps };
+                let _ = direct.send(Some(Arc::new(raw)));
+                return Ok(None);
+            }
+            encode_capture(&pixels, max_width, quality).map(Some)
+        });
+        match captured {
             Ok(frame) => {
                 if consecutive_failures > 0 {
                     state.log("info", "屏幕捕获已恢复");
                 }
                 consecutive_failures = 0;
-                let bytes = build_frame(frame.width, frame.height, seq, &frame.jpeg);
-                seq = seq.wrapping_add(1);
-                let len = bytes.len();
-                match tx.try_send(Message::Binary(bytes.into())) {
-                    Ok(()) => state.record_frame(len),
-                    Err(TrySendError::Full(_)) => { /* drop frame under backpressure */ }
-                    Err(TrySendError::Closed(_)) => break,
+                if let Some(frame) = frame {
+                    let bytes = build_frame(frame.width, frame.height, seq, &frame.jpeg);
+                    seq = seq.wrapping_add(1);
+                    let len = bytes.len();
+                    match tx.try_send(Message::Binary(bytes.into())) {
+                        Ok(()) => state.record_frame(len),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Closed(_)) => break,
+                    }
                 }
                 let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
                 let elapsed = frame_started.elapsed();

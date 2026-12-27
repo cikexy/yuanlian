@@ -234,8 +234,11 @@ pub fn local_image_frame() -> Option<Vec<u8>> {
 /// * `on_local_change` is called whenever the local clipboard changes to new
 ///   content that did not originate from `commands`.
 /// * Dropping the command sender ends the worker (at the next timeout tick).
+pub type ClipboardLease = (std::sync::Arc<std::sync::RwLock<u64>>, u64);
+
 pub fn spawn_worker<F, E>(
     commands: Receiver<Write>,
+    lease: Option<ClipboardLease>,
     mut on_local_change: F,
     mut on_error: E,
 ) -> Option<std::thread::JoinHandle<()>>
@@ -261,7 +264,17 @@ where
             };
             let mut next_image_poll = Instant::now() + IMAGE_POLL_INTERVAL;
             loop {
-                match commands.recv_timeout(POLL_INTERVAL) {
+                let event = commands.recv_timeout(POLL_INTERVAL);
+                // A focus change waits for an in-progress clipboard operation to finish.
+                let revision = lease
+                    .as_ref()
+                    .map(|(focus, _)| focus.read().unwrap_or_else(|e| e.into_inner()));
+                if let (Some(current), Some((_, expected))) = (&revision, &lease) {
+                    if **current != *expected {
+                        break;
+                    }
+                }
+                match event {
                     Ok(Write { payload, completed }) => {
                         let label = match &payload {
                             ClipboardPayload::Text(_) => "文本",
@@ -339,6 +352,7 @@ pub fn spawn_host_worker(
     let state_thread = state.clone();
     spawn_worker(
         commands,
+        None,
         move |payload| {
             if !state_thread.config.lock().unwrap_or_else(|e| e.into_inner()).sync_clipboard {
                 return;
@@ -359,11 +373,13 @@ pub fn spawn_host_worker(
 pub fn spawn_control_worker(
     out_tx: tokio_mpsc::UnboundedSender<Message>,
     commands: Receiver<Write>,
+    lease: ClipboardLease,
 ) -> Option<std::thread::JoinHandle<()>> {
     // A worker must never keep the WebSocket writer alive after a remote close.
     let out_tx = out_tx.downgrade();
     spawn_worker(
         commands,
+        Some(lease),
         move |payload| match payload_to_message(payload) {
             Ok(message) => {
                 if let Some(tx) = out_tx.upgrade() {
@@ -430,6 +446,7 @@ mod tests {
         let (out_tx, out_rx) = std::sync::mpsc::channel::<ClipboardPayload>();
         let worker = spawn_worker(
             cmd_rx,
+            None,
             move |payload| {
                 let _ = out_tx.send(payload);
             },
