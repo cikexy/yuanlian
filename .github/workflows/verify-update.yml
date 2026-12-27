@@ -1,0 +1,54 @@
+name: Verify Windows release upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: Previous stable version
+        required: true
+        default: v0.10.0
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify and upgrade the previous installation on a disposable runner
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_TAG: ${{ inputs.from_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:FROM_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid tag" }
+          $repo = $env:GITHUB_REPOSITORY
+          $stable = gh api "repos/$repo/releases/latest" | ConvertFrom-Json
+          $base = gh api "repos/$repo/releases/tags/$env:FROM_TAG" | ConvertFrom-Json
+          if (!$base -or !$stable -or $base.draft -or $base.prerelease -or
+              [version]$base.tag_name.Substring(1) -ge [version]$stable.tag_name.Substring(1)) { throw "Expected an older stable release" }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\YuanLian'
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $shell = New-Object -ComObject WScript.Shell
+          $firstPath = $null
+          foreach ($release in @($base, $stable)) {
+            $version = $release.tag_name.Substring(1)
+            $file = "YuanLian-Setup-$version-x64.exe"
+            $asset = $release.assets | Where-Object name -eq $file
+            if (!$asset) { throw "Missing $file" }
+            gh release download $release.tag_name --repo $repo --pattern $file
+            if ($LASTEXITCODE -or (Get-Item $file).Length -ne $asset.size -or
+                "sha256:$((Get-FileHash $file -Algorithm SHA256).Hash)" -ne $asset.digest) { throw "Invalid $file" }
+            $installer = Start-Process -FilePath (Resolve-Path $file) -ArgumentList /S -WindowStyle Hidden -Wait -PassThru
+            if ($installer.ExitCode) { throw "Setup failed for $file" }
+            $app = Get-ItemProperty $key
+            $exe = Join-Path $app.InstallLocation '远联.exe'
+            $shortcut = $shell.CreateShortcut((Join-Path $desktop '远联.lnk'))
+            if ($app.DisplayVersion -ne $version -or (Get-Item $exe).VersionInfo.ProductVersion -ne $version -or
+                $shortcut.TargetPath -ne $exe -or ($firstPath -and $firstPath -ne $exe)) { throw "Installation mismatch for $version" }
+            if (Get-Service YuanLianNetwork -ErrorAction SilentlyContinue) { throw "Optional service installed unexpectedly" }
+            $firstPath = $exe
+            Write-Output "Verified installer, installed version and desktop shortcut for $version"
+          }

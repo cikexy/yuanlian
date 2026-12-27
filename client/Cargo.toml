@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -31,8 +31,10 @@ xcap = "0.11.0"
 
 ring = "0.17"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
@@ -43,6 +45,7 @@ strip = true
 lto = "thin"
 
 [build-dependencies]
+cc = "1"
 winresource = "0.1.23"
 
 [patch.crates-io]

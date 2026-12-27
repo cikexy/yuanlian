@@ -161,8 +161,8 @@ pub struct App {
     sync_clipboard: bool,
     autostart_enabled: bool,
     updater: crate::updater::Updater,
-    #[cfg(windows)]
-    tray: Option<crate::windows_desktop::Tray>,
+    #[cfg(any(windows, target_os = "macos"))]
+    tray: Option<crate::tray::Tray>,
     monitors: Vec<MonitorInfo>,
     monitors_status: MonitorStatus,
     monitors_rx: Option<Receiver<Result<Vec<MonitorInfo>, String>>>,
@@ -227,8 +227,8 @@ impl App {
             Ok("favorites") => (HomeTab::Devices, true),
             _ => (HomeTab::Remote, false),
         };
-        #[cfg(windows)]
-        let tray = crate::windows_desktop::Tray::install(cc, options.tray, host.clone(), &rt);
+        #[cfg(any(windows, target_os = "macos"))]
+        let tray = crate::tray::Tray::install(cc, options.tray, host.clone(), &rt);
         let mut app = Self {
             rt,
             ui: WindowUi::new(host),
@@ -246,7 +246,7 @@ impl App {
             sync_clipboard: cfg.sync_clipboard,
             autostart_enabled,
             updater: Default::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray,
             monitors: Vec::new(),
             monitors_status: MonitorStatus::Loading,

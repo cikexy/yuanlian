@@ -30,13 +30,16 @@ jobs:
         run: docker build -t yuanlian-server:ci ./server
 
   macos:
-    needs: test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Test macOS status item and menu commands
+        run: |
+          clang -fobjc-arc -fblocks -framework AppKit scripts/test-macos-tray.m -o "$RUNNER_TEMP/tray-test"
+          "$RUNNER_TEMP/tray-test"
       - name: Build universal macOS binary
         run: |
           cargo build --locked --release --manifest-path client/Cargo.toml --target aarch64-apple-darwin
@@ -64,7 +67,6 @@ jobs:
           if-no-files-found: error
 
   windows:
-    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +90,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows]
+    needs: [test, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

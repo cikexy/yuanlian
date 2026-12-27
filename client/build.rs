@@ -2,6 +2,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=src/macos_tray.m");
+        cc::Build::new()
+            .file("src/macos_tray.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("yuanlian_tray");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         // cpal's macOS system-audio loopback uses CoreAudio process taps, which
         // only exist on macOS 14.2+. Weak-linking CoreAudio keeps the desktop
         // app launchable on older macOS versions; `audio.rs` checks the OS

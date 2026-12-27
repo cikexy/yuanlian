@@ -4,6 +4,10 @@ mod app;
 mod updater;
 #[cfg(windows)]
 mod windows_desktop;
+#[cfg(target_os = "macos")]
+mod macos_desktop;
+#[cfg(any(windows, target_os = "macos"))]
+mod tray;
 mod audio;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod autostart;

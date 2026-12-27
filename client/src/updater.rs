@@ -27,6 +27,7 @@ enum Stage {
     Current,
     Available(Release),
     Ready(Release, PathBuf),
+    Installing,
     Error(String),
 }
 
@@ -181,6 +182,10 @@ fn launch(release: &Release, path: &Path) -> Result<()> {
 }
 
 impl Updater {
+    pub fn installing(&self) -> bool {
+        matches!(self.stage, Stage::Installing)
+    }
+
     fn start(
         &mut self,
         label: &'static str,
@@ -221,6 +226,7 @@ impl Updater {
                     self.start("正在检查更新…", check);
                 }
             }
+            Stage::Installing => {}
             Stage::Busy(msg) => {
                 ui.label(*msg);
                 ui.ctx()
@@ -254,7 +260,10 @@ impl Updater {
                     .clicked()
                 {
                     match launch(r, path) {
-                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(()) => {
+                            self.stage = Stage::Installing;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         Err(e) => self.stage = Stage::Error(e.to_string()),
                     }
                 }

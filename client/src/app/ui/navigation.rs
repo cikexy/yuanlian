@@ -190,12 +190,6 @@ impl App {
                                     (Icon::WindowMinimize, "最小化", TrafficAction::Minimize),
                                 ] {
                                     if icon_button(ui, icon, 36.0, tip).clicked() {
-                                        #[cfg(windows)]
-                                        if action == TrafficAction::Close && cfg.close_to_tray
-                                            && rt.connected.is_none() && rt.pending_approval.is_none()
-                                            && self.tray.as_ref().is_some_and(|tray| tray.hide()) {
-                                            continue;
-                                        }
                                         window_action(ctx, action, maximized);
                                     }
                                 }
@@ -258,7 +252,13 @@ fn menu_items(app: &mut App, ctx: &Context, ui: &mut Ui) {
         app.ui.show_about = true;
     }
     ui.separator();
-    if ui.button("退出远联").clicked() {
+    #[cfg(any(windows, target_os = "macos"))]
+    let label = if app.tray.is_some() {
+        if cfg!(windows) { "收起到托盘" } else { "收起到菜单栏" }
+    } else { "退出远联" };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let label = "退出远联";
+    if ui.button(label).clicked() {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 }

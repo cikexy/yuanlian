@@ -1,8 +1,8 @@
 # 远联
 
-## v0.10.0 桌面功能
+## v0.10.1 桌面功能
 
-- Windows 登录自启默认关闭，启用后启动到托盘。设置中可选择关闭主窗口时隐藏。点击托盘图标重新打开，右键可进入设置或退出。
+- 关闭主窗口时，Windows 自动收起到托盘，macOS 自动收起到菜单栏。远联继续运行，已打开的远程窗口不受影响。要结束程序，请从 Windows 托盘右键菜单或 Mac 菜单栏图标中选择「退出远联」。Windows 登录自启默认关闭，启用后启动到托盘。
 - 正式 Windows 包附带「远联系统助手安装.exe」。用户单独确认管理员权限后才会安装为 LocalService 服务。它通过只读事件报告网络可用和系统唤醒，不读取账号、设备或验证码。客户端仍需运行，允许远程协助且没有活动会话或待确认请求时才会尝试重新连接中继。助手在 Windows 的已安装应用中单独卸载。
 - Windows 和 macOS 在「设置 → 检查更新」使用已登录私有仓库的 GitHub CLI。只下载对应系统的新正式版安装包，核对 GitHub 提供的文件大小和 SHA-256，结束会话后可退出并打开安装向导。免安装版也会使用安装向导。更新功能不保存 GitHub 令牌。
 - Windows 完整打包需先构建 release，再使用 PowerShell 执行 `./scripts/package-windows.ps1 -Makensis "C:\Program Files (x86)\NSIS\makensis.exe"`。脚本使用 .NET Framework 编译并自测助手。macOS 交叉构建的 Windows 包仅包含客户端。
@@ -41,7 +41,7 @@
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.10.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.10.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.10.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.10.1-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.10.1-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.10.1-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -425,10 +425,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.10.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.10.1-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.10.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.10.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.10.1-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.10.1-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -461,11 +461,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.10.0 \
+makensis -V2 -DVERSION=0.10.1 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.10.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.10.1-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -483,7 +483,7 @@ makensis -V2 -DVERSION=0.10.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.10.0 && git push origin v0.10.0
+git tag v0.10.1 && git push origin v0.10.1
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -502,7 +502,7 @@ git tag v0.10.0 && git push origin v0.10.0
 - **快捷键限制**：控制端直接采集窗口内键盘，比浏览器少一层拦截；但操作系统/桌面保留的快捷键仍可能被本机先处理（`Ctrl+Alt+Del`、`Cmd+Tab`、`Cmd+Space`、`Win+L` 等）。`Ctrl+Alt+F`（macOS 也支持 `Cmd+Option+F`）为本地全屏切换，`Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）为切换被控端下一块显示屏，均不会转发给被控端；控制中心/网络详情打开时暂停转发键鼠与文字。中文等字符请用「控制中心 → 工具 → 发送文字到远程」。
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
 - **硬件加速**：直连时双方均需有可用的 FFmpeg。Windows 被控端使用 NVIDIA NVENC，控制端使用 D3D11VA。macOS 两端使用 VideoToolbox。把可信的 `ffmpeg.exe`（macOS 为 `ffmpeg`）放在客户端可执行文件同目录，或通过 `YUANLIAN_FFMPEG` 指定绝对路径。macOS 也会检查 `/opt/homebrew/bin/ffmpeg` 和 `/usr/local/bin/ffmpeg`。设为 `off` 可停用硬件路径。缺少加速组件时使用直连 JPEG，H.264 中断时尝试直连 JPEG，直连失败后自动恢复中继。画质或显示器尺寸变更会重新协商，单次会话最多发出 8 次邀请。4K / 120 fps 为设置上限。
-- **分发**：Windows 已提供 NSIS 安装向导、macOS 已提供 DMG 拖拽安装与 PKG 安装器，但均为未做代码签名/公证的本地与 CI 构建：macOS 首次打开可能需在系统设置中允许，Windows SmartScreen 可能提示未知发布者；Windows 支持托盘，Windows 和 macOS 支持手动检查私有更新。Linux 目前仅提供源码构建，未提供 deb/rpm/AppImage 安装包。
+- **分发**：Windows 已提供 NSIS 安装向导、macOS 已提供 DMG 拖拽安装与 PKG 安装器，但均为未做代码签名/公证的本地与 CI 构建：macOS 首次打开可能需在系统设置中允许，Windows SmartScreen 可能提示未知发布者；Windows 支持托盘，Mac 支持菜单栏图标，两端可检查私有更新。Linux 目前仅提供源码构建，未提供 deb/rpm/AppImage 安装包。
 - **桌面界面** 采用浅灰侧栏、白色内容区和常用设备卡片。Windows 使用右侧窗口按钮，远程会话在独立窗口中打开。
 - **Windows 真机验证**：Windows 安装包由 macOS 交叉编译与 CI 生成，本机无法启动 Windows 真机验证安装向导与声音采集/播放；Windows 音频的 WinMM 优先 / WASAPI 回退、采集重试与 `audio_status` 提示已通过交叉编译检查，macOS 端到端声音链路已实测，Windows 真机结果请以实际运行为准。
 - **中文字体**：依赖系统字体；缺失时设置 `YUANLIAN_CJK_FONT`。

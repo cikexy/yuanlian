@@ -970,9 +970,19 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let rt = self.ui.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cfg = self.ui.host.config_snapshot();
-        #[cfg(windows)]
-        if self.tray.as_mut().is_some_and(|t| t.poll()) {
-            self.tab = HomeTab::Settings;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(tray) = &mut self.tray {
+            if tray.poll() {
+                self.tab = HomeTab::Settings;
+            }
+            // Both the custom X and native close requests arrive here. Session
+            // viewports retain their own close/disconnect handling.
+            if ctx.input(|i| i.viewport().close_requested())
+                && !self.updater.installing()
+                && tray.hide()
+            {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         }
         self.poll_monitors();
         self.ui_top_bar(ctx, &rt, &cfg);

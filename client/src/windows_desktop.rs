@@ -23,6 +23,7 @@ const CALLBACK: u32 = WM_APP + 301;
 const SHOW: u32 = WM_APP + 302;
 const HIDE: u32 = WM_APP + 303;
 const MARK: *const u16 = w!("io.yuanlian.desktop.tray");
+static QUITTING: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static SETTINGS: AtomicBool = AtomicBool::new(false);
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -105,6 +106,7 @@ fn menu(h: HWND) {
                 PostMessageW(h, HIDE, 0, 0);
             }
             4 => {
+                QUITTING.store(true, Ordering::Release);
                 show(h);
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
@@ -195,28 +197,11 @@ impl Tray {
             if std::env::var_os("YUANLIAN_CONFIG_DIR").is_none() {
                 SetPropW(h, MARK, h);
             }
+            QUITTING.store(false, Ordering::Release);
             READY.store(true, Ordering::Release);
         }
-        // Surface approvals and new active sessions even if rendering is suspended.
-        let watcher = rt.spawn(async move {
-            let mut seen = None;
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let current = {
-                    let state = host.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    state
-                        .pending_approval
-                        .as_ref()
-                        .map(|a| a.request_id.clone())
-                        .or_else(|| state.connected.as_ref().map(|a| a.request_id.clone()))
-                };
-                if current.is_some() && current != seen {
-                    unsafe {
-                        PostMessageW(hwnd as HWND, SHOW, 0, 0);
-                    }
-                }
-                seen = current;
-            }
+        let watcher = crate::tray::watch_requests(rt, host, move || unsafe {
+            PostMessageW(hwnd as HWND, SHOW, 0, 0);
         });
         Some(Self {
             hwnd,
@@ -226,7 +211,9 @@ impl Tray {
     }
 
     pub fn hide(&self) -> bool {
-        READY.load(Ordering::Acquire) && unsafe { PostMessageW(self.hwnd as HWND, HIDE, 0, 0) != 0 }
+        !QUITTING.load(Ordering::Acquire)
+            && READY.load(Ordering::Acquire)
+            && unsafe { PostMessageW(self.hwnd as HWND, HIDE, 0, 0) != 0 }
     }
 
     pub fn poll(&mut self) -> bool {

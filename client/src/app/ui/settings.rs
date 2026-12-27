@@ -370,22 +370,19 @@ impl App {
                 }
                 ui.add_space(4.0);
                 hint(ui, autostart_hint());
+                #[cfg(target_os = "macos")]
+                hint(ui, if self.tray.is_some() {
+                    "关闭主窗口会收起到菜单栏。点击菜单栏中的远联图标可重新打开或退出远联。"
+                } else {
+                    "菜单栏暂不可用，关闭窗口将退出远联。"
+                });
                 #[cfg(windows)]
                 {
-                    let previous = self.ui.host.config_snapshot().close_to_tray;
-                    let mut hide = previous;
-                    if self.tray.is_some() {
-                        if switch_row(ui, &mut hide, "关闭主窗口时收起到托盘", "点击托盘图标恢复，右键菜单可完全退出。来访请求会重新显示窗口。") {
-                            let host = &self.ui.host;
-                            host.config.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray = hide;
-                            if let Err(error) = host.save_config() {
-                                host.config.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray = previous;
-                                self.ui.toast(error, true);
-                            }
-                        }
+                    hint(ui, if self.tray.is_some() {
+                        "关闭主窗口会收起到托盘。点击图标恢复，右键选择「退出远联」才会退出。"
                     } else {
-                        hint(ui, "托盘暂不可用，关闭窗口将退出远联。");
-                    }
+                        "托盘暂不可用，关闭窗口将退出远联。"
+                    });
                     ui.add_space(10.0);
                     ui.label(title("Windows 系统助手", 15.0));
                     hint(ui, match crate::windows_desktop::helper_online() {
