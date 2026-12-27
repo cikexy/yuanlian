@@ -31,15 +31,16 @@ static YLTray *tray;
     [self show:nil];
 }
 - (void)hide:(id)sender {
-    // Leave independent session windows visible. If the main window is the
-    // only one, hiding the app also lets a Dock click bring it back.
+    // Hiding NSApp depends on activation and also hides remote desktops.
+    // Order out just the root, even when the app is not active.
+    [self.window orderOut:nil];
+}
+- (void)becameActive:(NSNotification *)notification {
+    if (self.quitting || self.window.visible || self.window.miniaturized) return;
     for (NSWindow *other in NSApp.windows) {
-        if (other != self.window && other.canBecomeMainWindow && other.visible) {
-            [self.window orderOut:nil];
-            return;
-        }
+        if (other.canBecomeMainWindow && other.visible) return;
     }
-    [NSApp hide:nil];
+    [self.window makeKeyAndOrderFront:nil];
 }
 - (void)quit:(id)sender {
     self.quitting = YES;
@@ -61,6 +62,8 @@ bool yl_tray_install(void *view, const unsigned char *icon, size_t len) {
     tray = [YLTray new];
     tray.window = window;
     tray.item = item;
+    [NSNotificationCenter.defaultCenter addObserver:tray
+        selector:@selector(becameActive:) name:NSApplicationDidBecomeActiveNotification object:NSApp];
     NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:icon length:len]];
     if (image) {
         image.size = NSMakeSize(18, 18);
@@ -116,6 +119,7 @@ void yl_tray_remove(void) {
     entry.title = tray.oldQuitTitle;
     entry.target = nil;
     entry.action = @selector(terminate:);
+    [NSNotificationCenter.defaultCenter removeObserver:tray];
     [NSStatusBar.systemStatusBar removeStatusItem:tray.item];
     tray = nil;
 }

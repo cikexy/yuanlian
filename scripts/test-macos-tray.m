@@ -29,14 +29,19 @@ int main(void) {
         assert(tray.item.button.image);
         NSMenu *menu = tray.item.menu;
         assert(menu.numberOfItems == 5);
+        NSWindow *session = [[NSWindow alloc] initWithContentRect:NSMakeRect(200,5,180,100)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        [session orderFront:nil];
         assert(yl_tray_hide());
-        assert(NSApp.hidden || !window.visible);
+        assert(session.visible);
+        [session orderOut:nil];
+        assert(!window.visible);
         [menu performActionForItemAtIndex:0];
         assert(window.visible);
         [menu performActionForItemAtIndex:1];
         assert(yl_tray_take_settings() && !yl_tray_take_settings());
         [menu performActionForItemAtIndex:2];
-        assert(NSApp.hidden || !window.visible);
+        assert(!window.visible);
         [menu performActionForItemAtIndex:4];
         assert(delegate.closeRequested && !yl_tray_hide());
         yl_tray_remove();
