@@ -10,6 +10,8 @@ fn main() {
             "CoreMedia",
             "CoreGraphics",
             "Foundation",
+            "OpenGL",
+            "IOSurface",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
@@ -30,6 +32,7 @@ fn main() {
     if target_os == "windows" {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             println!("cargo:rerun-if-changed=src/windows_video.cpp");
+            println!("cargo:rerun-if-changed=src/windows_gl.h");
             println!("cargo:rerun-if-changed=vendor/nv-codec-headers/nvEncodeAPI.h");
             cc::Build::new()
                 .cpp(true)
@@ -39,6 +42,7 @@ fn main() {
                 .compile("yuanlian_video");
             for lib in [
                 "d3d11",
+                "opengl32",
                 "dxgi",
                 "mfplat",
                 "mfuuid",

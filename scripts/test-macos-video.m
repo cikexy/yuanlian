@@ -8,20 +8,29 @@ int main(void) {
         VTCompressionSessionRef encoder=NULL;
         const int w=1920,h=1080;
         NSDictionary *spec=@{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:@YES};
-        assert(!VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,compressed,NULL,&encoder));
+        assert(!VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder));
         assert(setVT(encoder,kVTCompressionPropertyKey_RealTime,@YES));
         assert(setVT(encoder,kVTCompressionPropertyKey_AllowFrameReordering,@NO));
         assert(setVT(encoder,kVTCompressionPropertyKey_ProfileLevel,(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel));
         assert(setVT(encoder,kVTCompressionPropertyKey_AverageBitRate,@15000000));
         setVT(encoder,kVTCompressionPropertyKey_ExpectedFrameRate,@60);
         setVT(encoder,kVTCompressionPropertyKey_MaxKeyFrameInterval,@60);
-        setVT(encoder,kVTCompressionPropertyKey_MaxFrameDelayCount,@0);
+        setVT(encoder,kVTCompressionPropertyKey_MaxFrameDelayCount,@1);
         setVT(encoder,kVTCompressionPropertyKey_YCbCrMatrix,(__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
         assert(!VTCompressionSessionPrepareToEncodeFrames(encoder));
         CFBooleanRef hardware=NULL;
         VTSessionCopyProperty(encoder,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,NULL,&hardware);
         fprintf(stderr,"VideoToolbox hardware: %d\n",hardware && CFBooleanGetValue(hardware));
         if(hardware) CFRelease(hardware);
+        YLScreen *screen=[YLScreen new];
+        screen->encoder=encoder;
+        screen->frameReady=dispatch_semaphore_create(0);
+        screen->fps=60;
+        screen.pending=[NSMutableArray arrayWithCapacity:2];
+        void *decoder=yl_decoder_open(w,h,1);
+        uint8_t *buf=malloc(w*h*3/2);
+        int decoded=0;
+        uint64_t started=nowUs();
         for (int i=0;i<60;i++) @autoreleasepool {
             CVPixelBufferRef image=NULL;
             NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
@@ -37,16 +46,33 @@ int main(void) {
                 }
             }
             CVPixelBufferUnlockBaseAddress(image,0);
-            NSMutableData *packet=[NSMutableData data];
-            assert(!VTCompressionSessionEncodeFrame(encoder,image,CMTimeMake(i,60),CMTimeMake(1,60),NULL,(__bridge void *)packet,NULL));
-            CVPixelBufferRelease(image);
-            assert(!VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid));
-            assert(packet.length>0);
-            uint32_t len=CFSwapInt32HostToBig((uint32_t)packet.length);
+            if(screen->latest) CVPixelBufferRelease(screen->latest);
+            screen->latest=image;
+            screen->fresh=YES;
+            const uint8_t *packet=NULL;
+            uint32_t times[2];
+            int size=0;
+            if(i==30) assert(yl_encoder_rate((__bridge void *)screen,8000000));
+            for(int tries=0;tries<6 && !size;tries++)
+                size=yl_encoder_next((__bridge void *)screen,&packet,times);
+            assert(size>0);
+            uint32_t len=CFSwapInt32HostToBig((uint32_t)size);
             fwrite(&len,sizeof(len),1,stdout);
-            fwrite(packet.bytes,packet.length,1,stdout);
+            fwrite(packet,size,1,stdout);
+            int status=yl_decode(decoder,packet,size,NULL);
+            assert(status>=0);
+            if(status>0) {
+                CVPixelBufferRef surface=yl_take_surface(decoder);
+                assert(surface && CVPixelBufferGetIOSurface(surface));
+                assert(yl_surface_copy(surface,buf));
+                assert(buf[(h/2)*w+i*30+48]>140);
+                yl_surface_release(surface);
+                decoded++;
+            }
         }
-        VTCompressionSessionInvalidate(encoder);
-        CFRelease(encoder);
+        fprintf(stderr,"Mac synthetic roundtrip: %d frames, %llu us\n",decoded,(unsigned long long)(nowUs()-started));
+        assert(decoded==60);
+        yl_decoder_close(decoder);
+        free(buf);
     }
 }

@@ -42,7 +42,7 @@ jobs:
           "$RUNNER_TEMP/tray-test"
       - name: Test ScreenCaptureKit cursor visibility
         run: |
-          clang -fobjc-arc -fblocks -framework Foundation -framework ScreenCaptureKit \
+          clang -fobjc-arc -fblocks -framework Foundation -framework ScreenCaptureKit -framework IOSurface -framework OpenGL \
             -framework CoreMedia -framework CoreGraphics -framework CoreVideo -framework VideoToolbox \
             scripts/test-macos-cursor.m -o "$RUNNER_TEMP/cursor-test"
           "$RUNNER_TEMP/cursor-test"
