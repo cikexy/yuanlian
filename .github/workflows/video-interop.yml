@@ -1,0 +1,27 @@
+name: VideoToolbox interoperability
+on:
+  push:
+    branches: ['test/**']
+    paths:
+      - 'client/src/macos_video.m'
+      - 'scripts/test-macos-video.m'
+      - '.github/workflows/video-interop.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Encode synthetic moving bars without screen access
+        run: |
+          clang -fobjc-arc -fblocks -framework Foundation -framework ScreenCaptureKit \
+            -framework CoreMedia -framework CoreGraphics -framework CoreVideo -framework VideoToolbox \
+            -framework OpenGL -framework IOSurface scripts/test-macos-video.m -o "$RUNNER_TEMP/video-test"
+          "$RUNNER_TEMP/video-test" > "$RUNNER_TEMP/bars.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: videotoolbox-1080p
+          path: ${{ runner.temp }}/bars.bin
+          retention-days: 3
