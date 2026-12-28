@@ -1,4 +1,4 @@
-// All handles live and die on the same capture/decoder worker thread.
+// Media Foundation objects live and die on their capture/decoder worker.
 // DXGI -> D3D11 video processor -> NVENC. No readback on the sender.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <vector>
 #include <memory>
+#include <mutex>
+#include <GL/gl.h>
 #include <d3d10.h>
 #include "../vendor/nv-codec-headers/nvEncodeAPI.h"
 using Microsoft::WRL::ComPtr;
@@ -196,6 +198,8 @@ struct Encoder : Device {
     void* enc=nullptr;
     NV_ENC_REGISTERED_PTR reg=nullptr;
     NV_ENC_OUTPUT_PTR bits=nullptr;
+    NV_ENC_CONFIG activeConfig{};
+    NV_ENC_INITIALIZE_PARAMS activeParams{};
     std::vector<uint8_t> packet;
     ~Encoder() {
         if(enc) {
@@ -314,6 +318,9 @@ struct Encoder : Device {
         p.encodeWidth=p.darWidth=w;p.encodeHeight=p.darHeight=h;
         p.frameRateNum=fps;p.frameRateDen=1;p.enablePTD=1;p.encodeConfig=&cfg;
         NV(api.nvEncInitializeEncoder(enc,&p));
+        activeConfig=cfg;
+        activeParams=p;
+        activeParams.encodeConfig=&activeConfig;
         NV_ENC_REGISTER_RESOURCE r{};
         r.version=NV_ENC_REGISTER_RESOURCE_VER;r.width=w;r.height=h;
         r.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -322,6 +329,24 @@ struct Encoder : Device {
         NV_ENC_CREATE_BITSTREAM_BUFFER b{};
         b.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         NV(api.nvEncCreateBitstreamBuffer(enc,&b));bits=b.bitstreamBuffer;
+    }
+    bool setRate(unsigned bps) {
+        if(hardware) {
+            ComPtr<ICodecAPI> config;
+            if(FAILED(hardware->transform.As(&config))) return false;
+            VARIANT v{};v.vt=VT_UI4;v.ulVal=bps;
+            return SUCCEEDED(config->SetValue(&CODECAPI_AVEncCommonMeanBitRate,&v));
+        }
+        if(!enc || !api.nvEncReconfigureEncoder) return false;
+        auto updated=activeConfig;
+        updated.rcParams.averageBitRate=updated.rcParams.maxBitRate=bps;
+        NV_ENC_RECONFIGURE_PARAMS change{};
+        change.version=NV_ENC_RECONFIGURE_PARAMS_VER;
+        change.reInitEncodeParams=activeParams;
+        change.reInitEncodeParams.encodeConfig=&updated;
+        if(api.nvEncReconfigureEncoder(enc,&change)!=NV_ENC_SUCCESS) return false;
+        activeConfig=updated;
+        return true;
     }
     int next(const uint8_t** data,unsigned* times) {
         auto start=Clock::now();
@@ -378,11 +403,67 @@ extern "C" int yl_encoder_next(void* e,const uint8_t** data,unsigned* times) {
     try {return static_cast<Encoder*>(e)->next(data,times);} catch(...){return -1;}
 }
 extern "C" void yl_encoder_close(void* e){delete static_cast<Encoder*>(e);}
+extern "C" int yl_encoder_rate(void* e,unsigned bps) {
+    try {return static_cast<Encoder*>(e)->setRate(bps);} catch(...){return 0;}
+}
+
+struct Readback : Device {
+    std::mutex mutex;
+    std::vector<ComPtr<ID3D11Texture2D>> freeTextures;
+    ComPtr<ID3D11Texture2D> staging;
+    UINT w=0,h=0;
+    ComPtr<ID3D11Texture2D> acquire() {
+        {
+            std::lock_guard<std::mutex> held(mutex);
+            if(!freeTextures.empty()) {
+                auto tex=std::move(freeTextures.back());
+                freeTextures.pop_back();
+                return tex;
+            }
+        }
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=w;d.Height=h;
+        d.Format=DXGI_FORMAT_NV12;
+        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+        ComPtr<ID3D11Texture2D> tex;
+        HR(dev->CreateTexture2D(&d,nullptr,&tex));
+        return tex;
+    }
+    void copy(ID3D11Texture2D* tex,UINT index,uint8_t* dest) {
+        std::lock_guard<std::mutex> held(mutex);
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        if(!staging) {
+            d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=1;
+            d.Usage=D3D11_USAGE_STAGING;d.BindFlags=d.MiscFlags=0;
+            d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            HR(dev->CreateTexture2D(&d,nullptr,&staging));
+        }
+        D3D11_BOX rect{0,0,0,w,h,1};
+        ctx->CopySubresourceRegion(staging.Get(),0,0,0,0,tex,index,&rect);
+        D3D11_MAPPED_SUBRESOURCE data{};
+        HR(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&data));
+        for(UINT y=0;y<h*3/2;y++)
+            memcpy(dest+y*w,(uint8_t*)data.pData+y*data.RowPitch,w);
+        ctx->Unmap(staging.Get(),0);
+    }
+};
+struct VideoSurface {
+    ComPtr<ID3D11Texture2D> texture;
+    std::shared_ptr<Readback> reader;
+    ~VideoSurface() {
+        if(!texture) return;
+        std::lock_guard<std::mutex> held(reader->mutex);
+        if(reader->freeTextures.size()<3) reader->freeTextures.push_back(std::move(texture));
+    }
+};
+#include "windows_gl.h"
 
 struct Decoder : Runtime, Device {
     ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<IMFTransform> mft;
-    ComPtr<ID3D11Texture2D> staging;
+    std::unique_ptr<VideoSurface> pending;
+    std::shared_ptr<Readback> reader;
     unsigned w=0,h=0;
     bool software=false;
     unsigned stride=0,rows=0;
@@ -415,6 +496,9 @@ struct Decoder : Runtime, Device {
         HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
         if(!software) {
             init(nullptr);
+            reader=std::make_shared<Readback>();
+            reader->freeTextures.reserve(3);
+            reader->dev=dev;reader->ctx=ctx;reader->w=w;reader->h=h;
             UINT token;
             HR(MFCreateDXGIDeviceManager(&token,&manager));
             HR(manager->ResetDevice(dev.Get(),token));
@@ -462,19 +546,17 @@ struct Decoder : Runtime, Device {
         D3D11_TEXTURE2D_DESC d{};
         tex->GetDesc(&d);
         REQUIRE(d.Format==DXGI_FORMAT_NV12 && d.Width>=w && d.Height>=h);
-        if(!staging) {
-            d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=1;
-            d.Usage=D3D11_USAGE_STAGING;d.BindFlags=d.MiscFlags=0;
-            d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-            HR(dev->CreateTexture2D(&d,nullptr,&staging));
+        if(dest) {
+            reader->copy(tex.Get(),index,dest);
+            return;
         }
+        // A retained IMFSample can invoke the freed allocator after MFShutdown
+        // when the window outlives the stream. Hand only D3D textures to the UI.
+        pending=std::make_unique<VideoSurface>();
+        pending->reader=reader;
+        pending->texture=reader->acquire();
         D3D11_BOX rect{0,0,0,w,h,1};
-        ctx->CopySubresourceRegion(staging.Get(),0,0,0,0,tex.Get(),index,&rect);
-        D3D11_MAPPED_SUBRESOURCE data{};
-        HR(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&data));
-        for(UINT y=0;y<h*3/2;y++)
-            memcpy(dest+y*w,(uint8_t*)data.pData+y*data.RowPitch,w);
-        ctx->Unmap(staging.Get(),0);
+        ctx->CopySubresourceRegion(pending->texture.Get(),0,0,0,0,tex.Get(),index,&rect);
     }
     int decode(const uint8_t* bytes,unsigned len,uint8_t* dest) {
         ComPtr<IMFSample> sample;
@@ -534,5 +616,11 @@ extern "C" void* yl_decoder_open(unsigned w,unsigned h,unsigned cpu) {
 }
 extern "C" int yl_decode(void* d,const uint8_t* data,unsigned size,uint8_t* out) {
     try {return static_cast<Decoder*>(d)->decode(data,size,out);} catch(...){return -1;}
+}
+extern "C" void* yl_take_surface(void* d) {return static_cast<Decoder*>(d)->pending.release();}
+extern "C" void yl_surface_release(void* f) { delete static_cast<VideoSurface*>(f); }
+extern "C" int yl_surface_copy(void* f,uint8_t* dest) {
+    auto s=static_cast<VideoSurface*>(f);
+    try {s->reader->copy(s->texture.Get(),0,dest);return 1;} catch(...){return 0;}
 }
 extern "C" void yl_decoder_close(void* d){delete static_cast<Decoder*>(d);}

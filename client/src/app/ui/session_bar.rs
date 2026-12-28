@@ -888,10 +888,10 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, direct, native, lan_note, codec_note, host_version) = {
+        let (decode_ms, direct, native, lan_note, codec_note, host_version, video_target) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame_latency_ms, s.lan_video, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
-                s.lan_note, s.codec_note.clone(), s.host_version.clone())
+                s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target)
         };
         let hardware = direct && decode_ms.is_none();
         let rtt_text = rtt.map(|v| format!("{v} ms")).unwrap_or_else(|| "—".to_string());
@@ -943,6 +943,9 @@ impl SessionWindow {
                         } else {
                             stats_row(ui, "显示帧率", &format!("{fps_text} fps"));
                         }
+                        if let (Some(_), Some((fps, bps))) = (native, video_target) {
+                            stats_row(ui, "编码目标", &format!("{fps} fps · {:.1} Mbps", bps as f32 / 1e6));
+                        }
                         stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
                         stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
@@ -981,7 +984,7 @@ impl SessionWindow {
                             if n.recoveries > 0 {
                                 stats_row(ui,"画面恢复",&format!("{} 次", n.recoveries));
                             }
-                            stats_row(ui,"显示",if self.renderer.available() {"GPU · NV12"} else {"RGB 兼容模式"});
+                            stats_row(ui, "显示", self.renderer.mode());
                         } else {
                             stats_row(ui, "编解码器", if hardware { "H.264 · FFmpeg" } else { "JPEG" });
                             stats_row(ui, "采集方式", "xcap 显示器采集");

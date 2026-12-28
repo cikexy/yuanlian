@@ -39,6 +39,7 @@ pub struct Shared {
     pub lan_note: Option<&'static str>,
     pub codec_note: Option<String>,
     pub host_version: Option<String>,
+    pub video_target: Option<(u32, u32)>,
     pub status: Status,
     pub attempt: u64,
     pub frame: Option<Arc<FrameImage>>,
@@ -77,6 +78,7 @@ pub fn new_state() -> State {
         lan_note: None,
         codec_note: None,
         host_version: None,
+        video_target: None,
         status: Status::Idle,
         attempt: 0,
         frame: None,
@@ -179,6 +181,7 @@ pub fn connect(
         guard.lan_note = None;
         guard.codec_note = None;
         guard.host_version = None;
+        guard.video_target = None;
         guard.video_error = None;
         guard.frame_latency_ms = None;
         guard.monitor_index = 0;
@@ -663,7 +666,12 @@ async fn run_attempt(
                                     if let Some(v) = value["version"].as_str().filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
                                         s.host_version = Some(v.to_owned());
                                     }
+                                    if let (Some(fps @ 5..=120), Some(bps @ 500_000..=80_000_000)) =
+                                        (value["targetFps"].as_u64(), value["targetBps"].as_u64()) {
+                                        s.video_target = Some((fps as u32, bps as u32));
+                                    }
                                     if let Some(note) = crate::native::status_label(&value["reason"]) {
+                                        s.video_target = None;
                                         s.codec_note = Some(note.to_owned());
                                     }
                                     if s.lan_note == Some("未收到直连邀请") {

@@ -23,6 +23,17 @@ fn mark(x: f32, y: f32) -> Rgba<u8> {
     }
 }
 
+// Dock icons share a canvas, but their colored backgrounds have an inset.
+// Keep this separate from the edge-to-edge Windows and status item artwork.
+fn dock_icon(base: &RgbaImage, n: u32) -> RgbaImage {
+    let inset = (n + 5) / 10;
+    let side = n - 2 * inset;
+    let mut canvas = RgbaImage::new(n, n);
+    let logo = resize(base, side, side, FilterType::Lanczos3);
+    image::imageops::replace(&mut canvas, &logo, inset.into(), inset.into());
+    canvas
+}
+
 fn main() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let base = RgbaImage::from_fn(2048, 2048, |x, y| {
@@ -64,7 +75,11 @@ fn main() {
         ("ic13", 256),
         ("ic14", 512),
     ] {
-        let bytes = png(n);
+        let mut bytes = Cursor::new(Vec::new());
+        dock_icon(&base, n)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = bytes.into_inner();
         icns.extend(tag.as_bytes());
         icns.extend((bytes.len() as u32 + 8).to_be_bytes());
         icns.extend(bytes);

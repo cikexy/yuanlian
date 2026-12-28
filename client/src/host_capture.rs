@@ -186,14 +186,15 @@ pub async fn run_capture(
     let (route, native_rx) = tokio::sync::watch::channel(None);
     let control = offer.control.clone();
     let request = offer.request.clone();
-    let report = move |reason: &str| {
+    let report = move |reason: &str, target: Option<(u32, u32)>| {
         let status = serde_json::json!({
             "type": "video_status", "requestId": request,
             "version": env!("CARGO_PKG_VERSION"), "reason": reason,
+            "targetFps": target.map(|v| v.0), "targetBps": target.map(|v| v.1),
         });
         let _ = control.try_send(Message::Text(status.to_string().into()));
     };
-    report("starting");
+    report("starting", None);
     let connection = offer.serve(direct.clone(), state.clone(), route);
     let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native), report));
     tokio::select! {
@@ -226,7 +227,7 @@ fn capture_loop(
     visible: Arc<AtomicBool>,
     direct: crate::lan::Frames,
     mut pipeline: crate::native::Pipeline,
-    report: impl Fn(&str),
+    report: impl Fn(&str, Option<(u32, u32)>),
 ) {
     let selected = state.config_snapshot().monitor;
     let mut monitor = match resolve_monitor(selected) {
@@ -240,6 +241,7 @@ fn capture_loop(
 
     let mut seq: u32 = 0;
     let mut consecutive_failures: u32 = 0;
+    let mut last_target = None;
 
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         if !visible.load(Ordering::Relaxed) {
@@ -268,20 +270,26 @@ fn capture_loop(
                     display, width: max_width, quality, fps,
                     capture_cursor: cfg!(target_os = "macos") && capture_cursor,
                 };
-                match pipeline.capture(settings, !direct.is_closed(),
-                    |bytes| tx.try_send(Message::Binary(bytes.into())).is_ok(),
+                match pipeline.capture(settings, !direct.is_closed(), &tx,
                     |n| state.record_frame(n)) {
                     Ok(true) => {
-                        // ScreenCaptureKit already limits the frame rate and
-                        // wakes the encoder as soon as a new surface arrives.
-                        if !cfg!(target_os = "macos") {
-                            let wait = Duration::from_secs_f64(1.0 / fps as f64).saturating_sub(frame_started.elapsed());
+                        let target = pipeline.target();
+                        if target != last_target {
+                            report("rate", target);
+                            last_target = target;
+                        }
+                        let limit = target.map_or(fps, |v| v.0);
+                        // At full rate SCK itself paces capture. Under pressure,
+                        // let it replace stale surfaces before encoding again.
+                        if !cfg!(target_os = "macos") || limit < fps {
+                            let wait = Duration::from_secs_f64(1.0 / limit as f64).saturating_sub(frame_started.elapsed());
                             sleep_interruptible(wait, &stop);
                         }
                         continue;
                     }
                     Err(e) => {
-                        report(crate::native::failure_code(&e));
+                        last_target = None;
+                        report(crate::native::failure_code(&e), None);
                         state.log("warn", format!("原生视频已回退：{e}"));
                     }
                     Ok(false) => {}

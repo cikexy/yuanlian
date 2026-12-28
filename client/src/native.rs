@@ -1,4 +1,6 @@
 //! Native H.264 access units. Contexts never cross worker threads.
+mod low_delay;
+mod pacing;
 use anyhow::{Result, bail, ensure};
 use std::time::{Duration, Instant};
 
@@ -58,9 +60,44 @@ pub struct Stats {
 pub struct Picture {
     pub w: u32,
     pub h: u32,
-    pub nv12: Vec<u8>,
+    pub nv12: Pixels,
     pub stats: Stats,
     pub bytes: usize,
+}
+// Each hardware picture owns a retained, immutable native surface. Only the
+// CPU renderer and the compatibility upload path materialize NV12 bytes.
+pub struct Pixels {
+    pub(crate) surface: Option<Surface>,
+    len: usize,
+    cpu: std::sync::OnceLock<Vec<u8>>,
+}
+impl std::ops::Deref for Pixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.cpu.get_or_init(|| {
+            let mut buf = vec![0; self.len];
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            if let Some(surface) = &self.surface {
+                if unsafe { ffi::yl_surface_copy(surface.0, buf.as_mut_ptr()) } == 0 {
+                    eprintln!("[video] GPU surface readback failed");
+                }
+            }
+            buf
+        })
+    }
+}
+pub(crate) struct Surface(pub(crate) *mut std::ffi::c_void);
+// The native handle owns the texture. D3D11 is multithread protected,
+// and VideoToolbox only hands off completed CVPixelBuffers for read access.
+unsafe impl Send for Surface {}
+unsafe impl Sync for Surface {}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        unsafe {
+            ffi::yl_surface_release(self.0)
+        }
+    }
 }
 fn check_size(w: u32, h: u32) -> Result<()> {
     ensure!(
@@ -86,14 +123,19 @@ mod ffi {
             info: *mut u32,
         ) -> *mut c_void;
         pub fn yl_encoder_next(enc: *mut c_void, packet: *mut *const u8, times: *mut u32) -> i32;
+        pub fn yl_encoder_rate(enc: *mut c_void, bps: u32) -> i32;
         pub fn yl_encoder_close(enc: *mut c_void);
         pub fn yl_decoder_open(w: u32, h: u32, cpu: u32) -> *mut c_void;
         pub fn yl_decode(dec: *mut c_void, data: *const u8, n: u32, out: *mut u8) -> i32;
         pub fn yl_decoder_close(dec: *mut c_void);
+        pub fn yl_take_surface(dec: *mut c_void) -> *mut c_void;
+        pub fn yl_surface_copy(frame: *mut c_void, out: *mut u8) -> i32;
+        pub fn yl_surface_release(frame: *mut c_void);
     }
 }
 
 pub struct Encoder {
+    pacing: pacing::Pacing,
     handle: *mut std::ffi::c_void,
     info: [u32; 3],
     seq: u32,
@@ -130,6 +172,7 @@ impl Encoder {
         }
         ensure!(!handle.is_null(), "hardware encoder unavailable");
         let encoder = Self {
+            pacing: pacing::Pacing::new(settings, info[0], info[1]),
             handle,
             info,
             seq: 0,
@@ -137,6 +180,15 @@ impl Encoder {
         };
         check_size(info[0], info[1])?;
         Ok(encoder)
+    }
+    fn adjust(&mut self, free: usize, capacity: usize) {
+        let now = Instant::now();
+        if let Some(rate) = self.pacing.observe(now, capacity - free, capacity) {
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            if unsafe { ffi::yl_encoder_rate(self.handle, rate) } != 0 {
+                self.pacing.bitrate = rate;
+            }
+        }
     }
     pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
         let mut times = [0u32; 2];
@@ -166,7 +218,13 @@ impl Encoder {
         ] {
             buf.extend_from_slice(&field.to_be_bytes());
         }
-        buf.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
+        let access = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        if self.info[2] == 2 {
+            buf.extend_from_slice(&low_delay::videotoolbox(access));
+        } else {
+            buf.extend_from_slice(access);
+        }
+        ensure!(buf.len() <= LIMIT, "native packet too large");
         self.seq = self.seq.wrapping_add(1);
         self.last = Instant::now();
         Ok(Some(buf))
@@ -331,6 +389,7 @@ fn decode_openh264(
 
 #[derive(Default)]
 pub struct Decoder {
+    share: bool,
     rate: Option<(Instant, u32)>,
     input_fps: Option<u32>,
     fallback: Option<&'static str>,
@@ -391,6 +450,7 @@ impl Decoder {
 
     fn open(&mut self) {
         debug_assert!(!self.is_open());
+        self.share = !self.software && std::env::var_os("YUANLIAN_DISABLE_GPU_SHARE").is_none();
         #[cfg(windows)]
         if self.software && !self.skip_independent {
             self.independent = openh264::decoder::Decoder::new().ok();
@@ -433,7 +493,11 @@ impl Decoder {
                 self.handle,
                 data.as_ptr(),
                 data.len() as u32,
-                nv12.as_mut_ptr(),
+                if nv12.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    nv12.as_mut_ptr()
+                },
             )
         };
         #[cfg(not(any(all(windows, target_env = "msvc"), target_os = "macos")))]
@@ -539,6 +603,13 @@ impl Decoder {
             self.rate = Some((start, 1));
         }
         let data = self.params.with_headers(&unit, data);
+        // Older Mac hosts did not signal zero reorder depth.
+        #[cfg(windows)]
+        let data = if field(8) == 2 && unit.idr {
+            low_delay::videotoolbox(&data)
+        } else {
+            std::borrow::Cow::Borrowed(data.as_ref())
+        };
         if !self.is_open() {
             #[cfg(windows)]
             if std::env::var_os("YUANLIAN_FORCE_OPENH264").is_some() {
@@ -552,7 +623,12 @@ impl Decoder {
             }
             ensure!(self.is_open(), "系统 H.264 解码不可用");
         }
-        let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
+        let len = (w * h * 3 / 2) as usize;
+        let mut nv12 = if self.share {
+            Vec::new()
+        } else {
+            vec![0u8; len]
+        };
         let mut result = self.feed(&data, &mut nv12);
         if result <= 0 && !self.software {
             self.startup.remember(&data, unit.idr);
@@ -566,6 +642,7 @@ impl Decoder {
                 self.fallback = Some("硬解连续 8 帧无输出");
                 "硬解无输出，等待关键帧超时"
             };
+            nv12.resize(len, 0);
             if !self.retry_software(reason, &mut nv12)? {
                 return Ok(None);
             }
@@ -597,10 +674,25 @@ impl Decoder {
             read_us,
             decode_us: start.elapsed().as_micros() as u32,
         };
+        let mut pixels = Pixels {
+            surface: None,
+            len,
+            cpu: std::sync::OnceLock::new(),
+        };
+        if self.share {
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            {
+                let ptr = unsafe { ffi::yl_take_surface(self.handle) };
+                ensure!(!ptr.is_null(), "decoder returned no surface");
+                pixels.surface = Some(Surface(ptr));
+            }
+        } else {
+            pixels.cpu = nv12.into();
+        }
         Ok(Some(Picture {
             w,
             h,
-            nv12,
+            nv12: pixels,
             stats,
             bytes: packet.len(),
         }))
@@ -617,6 +709,121 @@ mod tests {
         }
         p.extend_from_slice(stream);
         p
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "set YUANLIAN_VT_BARS to the VideoToolbox CI bars.bin on a D3D11 machine"]
+    fn videotoolbox_interop() -> Result<()> {
+        let fixture = std::fs::read(std::env::var("YUANLIAN_VT_BARS")?)?;
+        let mut bytes = fixture.as_slice();
+        let mut d = Decoder::default();
+        let mut shown = 0;
+        let mut first = None;
+        let mut retained = None;
+        let mut last = 0;
+        for seq in 0..60 {
+            ensure!(bytes.len() >= 4);
+            let len = u32::from_be_bytes(bytes[..4].try_into()?) as usize;
+            ensure!(len <= bytes.len() - 4);
+            let mut data = packet(seq, &bytes[4..4 + len]);
+            data[4..8].copy_from_slice(&[7, 128, 4, 56]);
+            bytes = &bytes[4 + len..];
+            if let Some(frame) = d.decode(&data, None)? {
+                first.get_or_insert(seq);
+                let row = &frame.nv12[540 * 1920..541 * 1920];
+                let pos = row
+                    .iter()
+                    .position(|&p| p > 150)
+                    .expect("missing bright bar");
+                assert!(
+                    pos >= last && pos.abs_diff(seq as usize * 30) <= 90,
+                    "seq={seq} bar={pos}"
+                );
+                last = pos;
+                shown += 1;
+                retained = Some(frame);
+            }
+        }
+        eprintln!(
+            "VideoToolbox → D3D11: first {first:?}, {shown}/60, fallback {:?}",
+            d.fallback
+        );
+        assert!(bytes.is_empty() && shown >= 57 && !d.software);
+        // Simulate closing a session before the UI drops the last picture.
+        drop(d);
+        std::thread::spawn(move || drop(retained)).join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "two minute D3D11 backpressure soak, requires YUANLIAN_VT_BARS"]
+    fn video_congestion_soak() -> Result<()> {
+        let fixture = std::fs::read(std::env::var("YUANLIAN_VT_BARS")?)?;
+        let mut bytes = fixture.as_slice();
+        let mut frames = Vec::new();
+        while bytes.len() >= 4 {
+            let size = u32::from_be_bytes(bytes[..4].try_into()?) as usize;
+            ensure!(size <= bytes.len() - 4);
+            frames.push(&bytes[4..4 + size]);
+            bytes = &bytes[4 + size..];
+        }
+        ensure!(frames.len() == 60 && bytes.is_empty());
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pacing = pacing::Pacing::new(
+            Settings {
+                display: 0,
+                width: 1920,
+                fps: 60,
+                quality: 70,
+                capture_cursor: false,
+            },
+            1920,
+            1080,
+        );
+        let mut d = Decoder::default();
+        let mut seq = 0;
+        let mut received = 0;
+        let mut blocked = 0;
+        let mut low = 60;
+        let start = Instant::now();
+        let mut due = start;
+        while start.elapsed() < Duration::from_secs(120) {
+            let now = Instant::now();
+            let _ = pacing.observe(now, 4 - tx.capacity(), 4);
+            low = low.min(pacing.fps());
+            let sent = submit_frame(&tx, || {
+                let mut data = packet(seq, frames[seq as usize % 60]);
+                data[4..8].copy_from_slice(&[7, 128, 4, 56]);
+                seq += 1;
+                Ok(Some(data))
+            })?;
+            if !sent {
+                blocked += 1;
+            }
+            let ms = start.elapsed().as_millis();
+            if !(15000..15850).contains(&(ms % 30000)) {
+                while let Ok(data) = rx.try_recv() {
+                    let p = d.decode(&data, Some(0))?.expect("missing picture");
+                    assert!(!p.stats.software && p.stats.recoveries == 0);
+                    if received % 60 == 0 {
+                        assert!(p.nv12[540 * 1920 + 48] > 140);
+                    }
+                    received += 1;
+                }
+            }
+            due += Duration::from_secs_f64(1. / pacing.fps() as f64);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        eprintln!(
+            "H.264 decoded={received}, full queue ticks={blocked}, min target={low}, recovered={}",
+            pacing.fps()
+        );
+        assert!(
+            received == seq && received > 4800 && blocked > 0 && low < 60 && pacing.fps() == 60
+        );
+        Ok(())
     }
 
     #[test]
@@ -808,9 +1015,9 @@ mod tests {
     fn relay_startup_burst_preserves_order_and_limits_memory() {
         let (input, mut rx) = queue(STARTUP_PACKETS);
         for seq in 0..STARTUP_PACKETS {
-            input.relay(&[seq as u8]).unwrap();
+            assert_eq!(input.relay(&[seq as u8]), Ok(true));
         }
-        assert!(input.relay(&[1]).is_err());
+        assert_eq!(input.relay(&[1]), Ok(false));
         for seq in 0..STARTUP_PACKETS {
             assert_eq!(rx.try_recv().unwrap().0, [seq as u8]);
         }
@@ -820,12 +1027,14 @@ mod tests {
             .clone()
             .try_acquire_many_owned(QUEUE_BYTES as u32)
             .unwrap();
-        assert!(input.relay(&[1]).is_err());
+        assert_eq!(input.relay(&[1]), Ok(false));
         drop(_held);
         input.ready.store(true, Ordering::Release);
         for _ in 0..RUNNING_PACKETS {
-            input.relay(&[1]).unwrap();
+            assert_eq!(input.relay(&[1]), Ok(true));
         }
+        assert_eq!(input.relay(&[1]), Ok(false));
+        drop(rx);
         assert!(input.relay(&[1]).is_err());
     }
 
@@ -880,6 +1089,50 @@ use std::sync::{
 use tokio::sync::{mpsc, watch};
 pub type Route = watch::Sender<Option<mpsc::Sender<Vec<u8>>>>;
 
+// Only sample the desktop once the writer has room. A full queue is normal
+// flow control, never a codec error. Reserving first preserves H.264 references.
+fn submit_frame<T>(
+    tx: &mpsc::Sender<T>,
+    produce: impl FnOnce() -> Result<Option<T>>,
+) -> Result<bool> {
+    match tx.try_reserve() {
+        Ok(permit) => {
+            if let Some(frame) = produce()? {
+                permit.send(frame);
+            }
+            Ok(true)
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+        Err(mpsc::error::TrySendError::Closed(_)) => Ok(false),
+    }
+}
+
+#[test]
+fn congestion_skips_capture_without_losing_references() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut seq = 0u32;
+    let mut pump = || {
+        submit_frame(&tx, || {
+            let packet = seq;
+            seq += 1;
+            Ok(Some(packet))
+        })
+        .unwrap()
+    };
+    for _ in 0..4 {
+        assert!(pump());
+    }
+    for _ in 0..240 {
+        assert!(!pump());
+    }
+    for n in 0..600 {
+        assert_eq!(rx.try_recv().unwrap(), n);
+        assert!(pump());
+    }
+    drop(rx);
+    assert!(!pump());
+}
+
 pub struct Pipeline {
     pub route: watch::Receiver<Option<mpsc::Sender<Vec<u8>>>>,
     pub relay: Arc<AtomicBool>,
@@ -887,6 +1140,11 @@ pub struct Pipeline {
     current: Option<(Settings, bool, Encoder)>,
 }
 impl Pipeline {
+    pub fn target(&self) -> Option<(u32, u32)> {
+        self.current
+            .as_ref()
+            .map(|(_, _, enc)| (enc.pacing.fps(), enc.pacing.bitrate))
+    }
     pub fn new(
         route: watch::Receiver<Option<mpsc::Sender<Vec<u8>>>>,
         relay: Arc<AtomicBool>,
@@ -903,7 +1161,7 @@ impl Pipeline {
         &mut self,
         settings: Settings,
         legacy: bool,
-        send: impl FnOnce(Vec<u8>) -> bool,
+        relay_tx: &mpsc::Sender<tokio_tungstenite::tungstenite::Message>,
         record: impl FnOnce(usize),
     ) -> Result<bool> {
         let changed = self.route.has_changed().unwrap_or(false);
@@ -932,14 +1190,32 @@ impl Pipeline {
             if self.current.is_none() {
                 self.current = Some((settings, lan, Encoder::open(settings)?));
             }
-            if let Some(packet) = self.current.as_mut().unwrap().2.next()? {
-                let len = packet.len();
-                if let Some(channel) = &direct {
-                    ensure!(channel.try_send(packet).is_ok(), "native LAN congested");
-                } else {
-                    ensure!(send(packet), "native relay congested");
-                    record(len);
+            let (free, capacity) = match &direct {
+                Some(channel) => (channel.capacity(), channel.max_capacity()),
+                None => (relay_tx.capacity(), relay_tx.max_capacity()),
+            };
+            let enc = &mut self.current.as_mut().unwrap().2;
+            enc.adjust(free, capacity);
+            let available = if let Some(channel) = &direct {
+                submit_frame(channel, || enc.next())?
+            } else {
+                let mut sent = 0;
+                let ok = submit_frame(relay_tx, || {
+                    Ok(enc.next()?.map(|packet| {
+                        sent = packet.len();
+                        tokio_tungstenite::tungstenite::Message::Binary(packet.into())
+                    }))
+                })?;
+                if sent > 0 {
+                    record(sent);
                 }
+                ok
+            };
+            if !available {
+                // A stalled LAN writer has its own timeout. The capture worker
+                // only waits until the next route/stop check, not indefinitely.
+                enc.last = Instant::now();
+                std::thread::sleep(Duration::from_millis(4));
             }
             Ok(true)
         })();
@@ -957,7 +1233,7 @@ impl Pipeline {
 }
 
 // Keep the WebSocket reader responsive while D3D11/VideoToolbox starts.
-// Encoded packets must stay in order. Only decoded pictures may be skipped.
+// Preserve order. A burst that exceeds either budget requires IDR recovery.
 const STARTUP_PACKETS: usize = 32;
 const RUNNING_PACKETS: usize = 8;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
@@ -979,26 +1255,31 @@ impl Input {
             .map(String::as_str)
             .unwrap_or("解码线程已结束")
     }
-    pub fn relay(&self, data: &[u8]) -> Result<(), &'static str> {
+    /// Ok(false) drops a burst packet. The decoder resumes at the next IDR.
+    pub fn relay(&self, data: &[u8]) -> Result<bool, &'static str> {
         if data.len() > LIMIT {
             return Err("H.264 画面包过大");
+        }
+        if self.tx.is_closed() {
+            return Err("H.264 解码中断");
         }
         if self.ready.load(Ordering::Acquire)
             && self.tx.capacity() <= STARTUP_PACKETS - RUNNING_PACKETS
         {
-            return Err("解码队列拥堵");
+            return Ok(false);
         }
-        let permit = self
+        let Ok(permit) = self
             .budget
             .clone()
             .try_acquire_many_owned(data.len() as u32)
-            .map_err(|_| "解码缓冲区已满")?;
-        self.tx
-            .try_send((data.to_vec(), None, Some(permit)))
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => "解码队列拥堵",
-                mpsc::error::TrySendError::Closed(_) => "H.264 解码中断",
-            })
+        else {
+            return Ok(false);
+        };
+        match self.tx.try_send((data.to_vec(), None, Some(permit))) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("H.264 解码中断"),
+        }
     }
     pub async fn direct(&self, packet: Vec<u8>, elapsed: u32) -> Result<()> {
         self.tx

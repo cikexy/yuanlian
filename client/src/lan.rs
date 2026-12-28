@@ -151,6 +151,7 @@ impl Host {
         }
         let mut allow_hardware = true;
         let mut native = crate::native::enabled();
+        let mut reconnects = 0;
         // Refresh the offer after a resolution change. Never loop on a broken
         // device or network. No subscriber during setup means JPEG via relay.
         for _ in 0..8 {
@@ -168,20 +169,28 @@ impl Host {
                     }
                 };
             if hardware == 2 && native {
-                native = false; // Never retry the same failing backend within a session.
+                let mut codec_failed = false;
+                let mut delivered = 0usize;
+                let mut write_timeout = false;
                 let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
                 route.send_replace(Some(tx));
                 let result = async {
                     socket.write_u8(2).await?;
                     while let Some(packet) = timeout(HANDSHAKE, rx.recv()).await? {
-                        ensure!(!packet.is_empty(), "native encoder stopped");
-                        timeout(Duration::from_secs(1), async {
+                        if packet.is_empty() {
+                            codec_failed = true;
+                            bail!("native encoder stopped");
+                        }
+                        let write = timeout(Duration::from_secs(1), async {
                             socket.write_u32(packet.len() as u32).await?;
                             socket.write_all(&packet).await?;
                             socket.flush().await
                         })
-                        .await??;
+                        .await;
+                        write_timeout = write.is_err();
+                        write??;
                         state.record_frame(packet.len());
+                        delivered += 1;
                     }
                     Ok::<_, anyhow::Error>(())
                 }
@@ -189,6 +198,18 @@ impl Host {
                 route.send_replace(None);
                 if let Err(error) = result {
                     state.log("info", format!("原生直连结束：{error}"));
+                }
+                // Network stalls do not imply a broken codec. A fresh TLS
+                // session must start with an IDR, never a partial old packet.
+                if !codec_failed && (write_timeout || delivered >= 30) {
+                    if reconnects >= 2 {
+                        state.log("info", "画面直连持续拥堵，继续通过中继发送 H.264");
+                        return;
+                    }
+                    reconnects += 1;
+                    state.log("info", "正在重新建立 H.264 画面直连");
+                } else {
+                    native = false;
                 }
                 continue;
             }
