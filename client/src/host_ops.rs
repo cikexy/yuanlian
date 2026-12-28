@@ -244,6 +244,19 @@ mod tests {
     }
 
     #[test]
+    fn capture_omits_cursor_during_remote_control() {
+        let host = test_host(config::Config::default());
+        let mut settings = payload(&host.config_snapshot());
+        for allow_input in [true, false, true] {
+            settings.allow_input = allow_input;
+            apply_settings(&host, &settings).unwrap();
+            let (_, _, _, capture_cursor) = host.capture_params();
+            assert_eq!(capture_cursor, !allow_input);
+        }
+        std::fs::remove_dir_all(host.config_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn apply_settings_accepts_4k_120_and_audio_clipboard_flags() {
         let host = test_host(config::Config::default());
         let mut p = payload(&host.config_snapshot());

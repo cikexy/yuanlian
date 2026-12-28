@@ -40,6 +40,7 @@ pub struct Settings {
     pub width: u32,
     pub fps: u32,
     pub quality: u8,
+    pub capture_cursor: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
@@ -81,6 +82,7 @@ mod ffi {
             width: u32,
             fps: u32,
             q: u32,
+            #[cfg(target_os = "macos")] capture_cursor: u32,
             info: *mut u32,
         ) -> *mut c_void;
         pub fn yl_encoder_next(enc: *mut c_void, packet: *mut *const u8, times: *mut u32) -> i32;
@@ -116,6 +118,8 @@ impl Encoder {
                 settings.width,
                 settings.fps,
                 settings.quality.into(),
+                #[cfg(target_os = "macos")]
+                settings.capture_cursor.into(),
                 info.as_mut_ptr(),
             )
         };
@@ -835,6 +839,7 @@ mod tests {
             width: 1920,
             fps: 60,
             quality: 72,
+            capture_cursor: false,
         })?;
         eprintln!("encoder ready {:?} {:?}", enc.info, start.elapsed());
         let mut dec = Decoder::default();

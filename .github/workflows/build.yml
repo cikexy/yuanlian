@@ -40,6 +40,12 @@ jobs:
         run: |
           clang -fobjc-arc -fblocks -framework AppKit scripts/test-macos-tray.m -o "$RUNNER_TEMP/tray-test"
           "$RUNNER_TEMP/tray-test"
+      - name: Test ScreenCaptureKit cursor visibility
+        run: |
+          clang -fobjc-arc -fblocks -framework Foundation -framework ScreenCaptureKit \
+            -framework CoreMedia -framework CoreGraphics -framework CoreVideo -framework VideoToolbox \
+            scripts/test-macos-cursor.m -o "$RUNNER_TEMP/cursor-test"
+          "$RUNNER_TEMP/cursor-test"
       - name: Build universal macOS binary
         run: |
           cargo build --locked --release --manifest-path client/Cargo.toml --target aarch64-apple-darwin

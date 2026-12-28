@@ -98,7 +98,19 @@ static void compressed(void *ref,void *ctx,OSStatus status,VTEncodeInfoFlags fla
 static bool setVT(VTCompressionSessionRef enc,CFStringRef key,id value) {
     return VTSessionSetProperty(enc,key,(__bridge CFTypeRef)value)==noErr;
 }
-void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t quality,uint32_t *info) {
+API_AVAILABLE(macos(12.3))
+static SCStreamConfiguration *screenConfiguration(uint32_t w,uint32_t h,uint32_t fps,uint32_t captureCursor) {
+    SCStreamConfiguration *cfg=[SCStreamConfiguration new];
+    cfg.width=w;cfg.height=h;cfg.queueDepth=3;
+    // Only affect the video, never hide the Mac user's system cursor.
+    cfg.showsCursor=(captureCursor != 0);
+    // Allow a nominal 60 Hz display running at 59.94 Hz.
+    cfg.minimumFrameInterval=CMTimeMake(1000,1001*fps);
+    cfg.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+    return cfg;
+}
+void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t quality,uint32_t captureCursor,uint32_t *info) {
     @autoreleasepool {
         // On failure distinguish ScreenCaptureKit setup from VideoToolbox.
         info[2]=2;
@@ -135,12 +147,7 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
             setVT(e,kVTCompressionPropertyKey_YCbCrMatrix,(__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
             if(VTCompressionSessionPrepareToEncodeFrames(e)) return NULL;
             info[2]=2;
-            SCStreamConfiguration *cfg=[SCStreamConfiguration new];
-            cfg.width=w;cfg.height=h;cfg.queueDepth=3;cfg.showsCursor=YES;
-            // Allow a nominal 60 Hz display running at 59.94 Hz.
-            cfg.minimumFrameInterval=CMTimeMake(1000,1001*fps);
-            cfg.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-            cfg.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+            SCStreamConfiguration *cfg=screenConfiguration(w,h,fps,captureCursor);
             SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
             s.stream=[[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
             dispatch_queue_t queue=dispatch_queue_create("io.yuanlian.video",DISPATCH_QUEUE_SERIAL);

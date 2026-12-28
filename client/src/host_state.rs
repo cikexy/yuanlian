@@ -131,14 +131,16 @@ impl HostState {
 
     /// Effective capture parameters for the active session: saved host settings
     /// plus optional temporary overrides sent from the viewer's 控制中心.
-    /// Returns `(max_fps, max_width, jpeg_quality)`.
-    pub fn capture_params(&self) -> (u32, u32, u8) {
+    /// Returns `(max_fps, max_width, jpeg_quality, capture_cursor)`.
+    pub fn capture_params(&self) -> (u32, u32, u8, bool) {
         let cfg = self.config_snapshot();
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         let fps = u32::from(cfg.max_fps.clamp(5, 120));
         let max_width = rt.max_width_override.unwrap_or(cfg.max_width).clamp(640, 3840);
         let quality = rt.quality_override.unwrap_or(cfg.quality).clamp(30, 95);
-        (fps, max_width, quality)
+        // An interactive viewer already has an immediate local pointer.
+        // Keep the presenter's pointer for hosts that only allow watching.
+        (fps, max_width, quality, !cfg.allow_input)
     }
 
     pub fn log(&self, level: &str, message: impl Into<String>) {

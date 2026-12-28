@@ -258,13 +258,16 @@ fn capture_loop(
                 Err(error) => state.log("warn", format!("切换共享显示器失败：{error}")),
             }
         }
-        let (fps, max_width, quality) = state.capture_params();
+        let (fps, max_width, quality, capture_cursor) = state.capture_params();
         let frame_started = Instant::now();
 
         // Deliver a compatible preview before opening a hardware session.
         if seq != 0 || consecutive_failures > 0 {
             if let Ok(display) = monitor.id() {
-                let settings = crate::native::Settings { display, width: max_width, quality, fps };
+                let settings = crate::native::Settings {
+                    display, width: max_width, quality, fps,
+                    capture_cursor: cfg!(target_os = "macos") && capture_cursor,
+                };
                 match pipeline.capture(settings, !direct.is_closed(),
                     |bytes| tx.try_send(Message::Binary(bytes.into())).is_ok(),
                     |n| state.record_frame(n)) {
