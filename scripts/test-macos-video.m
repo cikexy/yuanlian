@@ -69,7 +69,7 @@ int main(void) {
         screen->frameReady=dispatch_semaphore_create(0);
         screen->fps=60;
         screen.pending=[NSMutableArray arrayWithCapacity:2];
-        void *decoder=yl_decoder_open(w,h,1);
+        void *decoder=yl_decoder_open(w,h,0);
         uint8_t *buf=malloc(w*h*3/2);
         int decoded=0;
         uint64_t started=nowUs();
@@ -106,8 +106,8 @@ int main(void) {
             if(status>0) {
                 CVPixelBufferRef surface=yl_take_surface(decoder);
                 assert(surface && CVPixelBufferGetIOSurface(surface));
-                assert(yl_surface_copy(surface,buf));
                 if(!i) check_import(surface);
+                assert(yl_surface_copy(surface,buf));
                 assert(buf[(h/2)*w+i*30+48]>140);
                 yl_surface_release(surface);
                 decoded++;
