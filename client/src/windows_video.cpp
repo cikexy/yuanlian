@@ -1,0 +1,493 @@
+// All handles live and die on the same capture/decoder worker thread.
+// DXGI -> D3D11 video processor -> NVENC. No readback on the sender.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wrl/client.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <wmcodecdsp.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <vector>
+#include <memory>
+#include <d3d10.h>
+#include "../vendor/nv-codec-headers/nvEncodeAPI.h"
+using Microsoft::WRL::ComPtr;
+using Clock = std::chrono::steady_clock;
+static unsigned micros(Clock::time_point start) {
+    return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+}
+static void failed(int line, long code) {
+    fprintf(stderr,"[video] Windows backend line %d: 0x%08lx\n",line,code);
+    throw line;
+}
+#define HR(expr) do { HRESULT hr_=(expr); if(FAILED(hr_)) failed(__LINE__,hr_); } while(0)
+#define NV(expr) do { NVENCSTATUS nv_=(expr); if(nv_!=NV_ENC_SUCCESS) failed(__LINE__,nv_); } while(0)
+#define REQUIRE(expr) do { if(!(expr)) failed(__LINE__,E_FAIL); } while(0)
+
+struct Device {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    void init(IDXGIAdapter* adapter) {
+        HR(D3D11CreateDevice(adapter,adapter?D3D_DRIVER_TYPE_UNKNOWN:D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&ctx));
+        ComPtr<ID3D10Multithread> mt;
+        HR(ctx.As(&mt));
+        mt->SetMultithreadProtected(TRUE);
+    }
+};
+struct Runtime {
+    bool com=false,mf=false;
+    ~Runtime(){if(mf) MFShutdown();if(com) CoUninitialize();}
+};
+// AMD and Intel drivers can expose an asynchronous hardware H.264
+// transform through Windows Media Foundation. Only use DXGI-aware hardware.
+struct HardwareMft : Runtime {
+    ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFActivate> active;
+    ComPtr<IMFTransform> transform;
+    ComPtr<IMFMediaEventGenerator> events;
+    unsigned fps=0,credits=0;
+    ~HardwareMft(){
+        if(active) active->ShutdownObject();
+    }
+    void open(ID3D11Device* device,UINT w,UINT h,UINT rate,UINT bitrate){
+        fps=rate;
+        HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        com=SUCCEEDED(status);if(status!=RPC_E_CHANGED_MODE) HR(status);
+        HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
+        UINT token;
+        HR(MFCreateDXGIDeviceManager(&token,&manager));
+        HR(manager->ResetDevice(device,token));
+        MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,MFVideoFormat_NV12};
+        MFT_REGISTER_TYPE_INFO out{MFMediaType_Video,MFVideoFormat_H264};
+        IMFActivate** list=nullptr;
+        UINT32 count=0;
+        HR(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,
+                     &in,&out,&list,&count));
+        for(UINT32 i=0;i<count;i++) {
+            if(!active) {
+                ComPtr<IMFTransform> candidate;
+                ComPtr<IMFAttributes> attrs;
+                UINT32 aware=0;
+                if(SUCCEEDED(list[i]->ActivateObject(IID_PPV_ARGS(&candidate))) &&
+                   SUCCEEDED(candidate->GetAttributes(&attrs)) &&
+                   SUCCEEDED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE)) &&
+                   SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE,&aware)) && aware &&
+                   SUCCEEDED(candidate->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,(ULONG_PTR)manager.Get()))){
+                    active=list[i];transform=candidate;
+                    attrs->SetUINT32(MF_LOW_LATENCY,TRUE);
+                } else if(candidate) list[i]->ShutdownObject();
+            }
+            list[i]->Release();
+        }
+        CoTaskMemFree(list);
+        REQUIRE(transform);
+        HR(transform.As(&events));
+        ComPtr<ICodecAPI> config;
+        if(SUCCEEDED(transform.As(&config))){
+            VARIANT v{};v.vt=VT_UI4;v.ulVal=0;
+            config->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount,&v);
+            v.ulVal=rate;config->SetValue(&CODECAPI_AVEncMPVGOPSize,&v);
+            v.vt=VT_BOOL;v.boolVal=VARIANT_TRUE;config->SetValue(&CODECAPI_AVLowLatencyMode,&v);
+        }
+        for(bool output : {true,false}){
+            ComPtr<IMFMediaType> t;
+            HR(MFCreateMediaType(&t));
+            HR(t->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
+            HR(t->SetGUID(MF_MT_SUBTYPE,output?MFVideoFormat_H264:MFVideoFormat_NV12));
+            HR(t->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
+            HR(MFSetAttributeSize(t.Get(),MF_MT_FRAME_SIZE,w,h));
+            HR(MFSetAttributeRatio(t.Get(),MF_MT_FRAME_RATE,rate,1));
+            HR(MFSetAttributeRatio(t.Get(),MF_MT_PIXEL_ASPECT_RATIO,1,1));
+            if(output){
+                HR(t->SetUINT32(MF_MT_AVG_BITRATE,bitrate));
+                HR(t->SetUINT32(MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_High));
+                HR(transform->SetOutputType(0,t.Get(),0));
+            }else{
+                HR(transform->SetInputType(0,t.Get(),0));
+            }
+        }
+        HR(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0));
+        HR(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0));
+    }
+    bool encode(Device& gpu,ID3D11Texture2D* src,uint64_t seq,std::vector<uint8_t>& packet) {
+        // Poll async credits with a deadline. Some drivers require several
+        // input frames before producing the first access unit.
+        const auto start=Clock::now();
+        bool sent=false;
+        while(micros(start)<400000){
+            if(credits && !sent){
+                ComPtr<ID3D11Texture2D> dst;
+                D3D11_TEXTURE2D_DESC desc{};
+                src->GetDesc(&desc);
+                HR(gpu.dev->CreateTexture2D(&desc,nullptr,&dst));
+                gpu.ctx->CopyResource(dst.Get(),src);
+                ComPtr<IMFMediaBuffer> buffer;
+                HR(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D),dst.Get(),0,FALSE,&buffer));
+                DWORD capacity=0;HR(buffer->GetMaxLength(&capacity));HR(buffer->SetCurrentLength(capacity));
+                ComPtr<IMFSample> sample;
+                HR(MFCreateSample(&sample)); HR(sample->AddBuffer(buffer.Get()));
+                HR(sample->SetSampleTime(10000000ll*seq/fps));
+                HR(sample->SetSampleDuration(10000000ll/fps));
+                HR(transform->ProcessInput(0,sample.Get(),0));
+                --credits;sent=true;
+            }
+            ComPtr<IMFMediaEvent> event;
+            HRESULT hr=events->GetEvent(MF_EVENT_FLAG_NO_WAIT,&event);
+            if(hr==MF_E_NO_EVENTS_AVAILABLE){
+                if(sent && credits && micros(start)>4000) return false;
+                Sleep(1);continue;
+            }
+            HR(hr);
+            MediaEventType type;
+            HR(event->GetType(&type));
+            HRESULT status;HR(event->GetStatus(&status));HR(status);
+            if(type==METransformNeedInput) {++credits;continue;}
+            if(type!=METransformHaveOutput) continue;
+            MFT_OUTPUT_STREAM_INFO info{};
+            HR(transform->GetOutputStreamInfo(0,&info));
+            ComPtr<IMFSample> sample;
+            if(!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)){
+                ComPtr<IMFMediaBuffer> buffer;
+                HR(MFCreateSample(&sample));HR(MFCreateMemoryBuffer(info.cbSize,&buffer));
+                HR(sample->AddBuffer(buffer.Get()));
+            }
+            MFT_OUTPUT_DATA_BUFFER data{};
+            data.pSample=sample.Get();
+            DWORD flags;
+            hr=transform->ProcessOutput(0,1,&data,&flags);
+            if(data.pEvents) data.pEvents->Release();
+            if(!sample)sample.Attach(data.pSample);
+            HR(hr); REQUIRE(sample);
+            ComPtr<IMFMediaBuffer> encoded;
+            HR(sample->ConvertToContiguousBuffer(&encoded));
+            BYTE* p; DWORD n;
+            HR(encoded->Lock(&p,nullptr,&n));
+            packet.assign(p,p+n);
+            HR(encoded->Unlock());
+            return true;
+        }
+        failed(__LINE__,MF_E_NO_EVENTS_AVAILABLE);
+        return false;
+    }
+};
+
+struct Encoder : Device {
+    std::unique_ptr<HardwareMft> hardware;
+    ComPtr<IDXGIOutputDuplication> duplication;
+    ComPtr<ID3D11Texture2D> desktop, nv12;
+    ComPtr<ID3D11VideoContext> video;
+    ComPtr<ID3D11VideoProcessor> processor;
+    ComPtr<ID3D11VideoProcessorInputView> input;
+    ComPtr<ID3D11VideoProcessorOutputView> output;
+    unsigned w=0,h=0,fps=0;
+    uint64_t seq=0;
+    Clock::time_point last;
+    HMODULE dll=nullptr;
+    NV_ENCODE_API_FUNCTION_LIST api{};
+    void* enc=nullptr;
+    NV_ENC_REGISTERED_PTR reg=nullptr;
+    NV_ENC_OUTPUT_PTR bits=nullptr;
+    std::vector<uint8_t> packet;
+    ~Encoder() {
+        if(enc) {
+            if(bits) api.nvEncDestroyBitstreamBuffer(enc,bits);
+            if(reg) api.nvEncUnregisterResource(enc,reg);
+            api.nvEncDestroyEncoder(enc);
+        }
+        if(dll) FreeLibrary(dll);
+    }
+    void open(unsigned id,unsigned maxWidth,unsigned rate,unsigned quality,unsigned* info) {
+        fps=rate;
+        ComPtr<IDXGIFactory1> factory;
+        HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+        DXGI_OUTPUT_DESC desc{};
+        for(UINT i=0;!duplication;++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            HR(factory->EnumAdapters1(i,&adapter));
+            for(UINT j=0;;++j) {
+                ComPtr<IDXGIOutput> out;
+                if(FAILED(adapter->EnumOutputs(j,&out))) break;
+                if(FAILED(out->GetDesc(&desc)) || !desc.AttachedToDesktop ||
+                    (unsigned)(uintptr_t)desc.Monitor!=id) continue;
+                REQUIRE(desc.Rotation==DXGI_MODE_ROTATION_IDENTITY);
+                init(adapter.Get());
+                ComPtr<IDXGIOutput1> out1;
+                HR(out.As(&out1));
+                HR(out1->DuplicateOutput(dev.Get(),&duplication));
+                break;
+            }
+        }
+        DXGI_OUTDUPL_DESC dup{};
+        duplication->GetDesc(&dup);
+        const UINT sw=dup.ModeDesc.Width, sh=dup.ModeDesc.Height;
+        REQUIRE(sw && sh);
+        w=std::min(sw,maxWidth)&~1u;
+        h=(UINT)((uint64_t)w*sh/sw)&~1u;
+        REQUIRE(w>=64 && h>=64 && h<=8192 && (uint64_t)w*h<=12000000);
+        D3D11_TEXTURE2D_DESC tex{};
+        tex.Width=sw;tex.Height=sh;tex.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        tex.ArraySize=tex.MipLevels=tex.SampleDesc.Count=1;
+        tex.BindFlags=D3D11_BIND_RENDER_TARGET;
+        HR(dev->CreateTexture2D(&tex,nullptr,&desktop));
+        tex.Width=w;tex.Height=h;tex.Format=DXGI_FORMAT_NV12;
+        HR(dev->CreateTexture2D(&tex,nullptr,&nv12));
+        ComPtr<ID3D11VideoDevice> vd;
+        HR(dev.As(&vd)); HR(ctx.As(&video));
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        content.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        content.InputFrameRate=content.OutputFrameRate={fps,1};
+        content.InputWidth=sw;content.InputHeight=sh;
+        content.OutputWidth=w;content.OutputHeight=h;
+        content.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        ComPtr<ID3D11VideoProcessorEnumerator> list;
+        HR(vd->CreateVideoProcessorEnumerator(&content,&list));
+        HR(vd->CreateVideoProcessor(list.Get(),0,&processor));
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+        in.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
+        HR(vd->CreateVideoProcessorInputView(desktop.Get(),list.Get(),&in,&input));
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+        out.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
+        HR(vd->CreateVideoProcessorOutputView(nv12.Get(),list.Get(),&out,&output));
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{};
+        cs.YCbCr_Matrix=1; cs.Nominal_Range=D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        video->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
+        video->VideoProcessorSetStreamAutoProcessingMode(processor.Get(),0,FALSE);
+        video->VideoProcessorSetStreamFrameFormat(processor.Get(),0,D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        const UINT bitrate=(UINT)std::clamp<uint64_t>((uint64_t)w*h*fps*quality/500,1000000,80000000);
+        if(!GetEnvironmentVariableW(L"YUANLIAN_FORCE_MFT",nullptr,0)) {
+            try {
+                openNvenc(bitrate);
+                info[0]=w;info[1]=h;info[2]=1;
+                return;
+            } catch(...) { /* try a Windows hardware transform */ }
+        }
+        hardware=std::make_unique<HardwareMft>();
+        hardware->open(dev.Get(),w,h,fps,bitrate);
+        info[0]=w;info[1]=h;info[2]=3;
+    }
+    void openNvenc(UINT bitrate) {
+        dll=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        REQUIRE(dll);
+        auto create=reinterpret_cast<decltype(&NvEncodeAPICreateInstance)>(GetProcAddress(dll,"NvEncodeAPICreateInstance"));
+        REQUIRE(create);
+        api.version=NV_ENCODE_API_FUNCTION_LIST_VER;
+        NV(create(&api));
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session{};
+        session.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        session.apiVersion=NVENCAPI_VERSION;
+        session.device=dev.Get();session.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX;
+        NV(api.nvEncOpenEncodeSessionEx(&session,&enc));
+        NV_ENC_PRESET_CONFIG preset{};
+        preset.version=NV_ENC_PRESET_CONFIG_VER;
+        preset.presetCfg.version=NV_ENC_CONFIG_VER;
+        const auto codec=NV_ENC_CODEC_H264_GUID;
+        const auto speed=NV_ENC_PRESET_P2_GUID;
+        const auto tuning=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        NV(api.nvEncGetEncodePresetConfigEx(enc,codec,speed,tuning,&preset));
+        auto& cfg=preset.presetCfg;
+        cfg.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID;
+        cfg.gopLength=fps;cfg.frameIntervalP=1;
+        cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;
+        cfg.rcParams.averageBitRate=cfg.rcParams.maxBitRate=bitrate;
+        cfg.rcParams.enableLookahead=0;cfg.rcParams.zeroReorderDelay=1;
+        cfg.rcParams.vbvBufferSize=bitrate*2/fps;
+        cfg.rcParams.vbvInitialDelay=bitrate/fps;
+        auto& avc=cfg.encodeCodecConfig.h264Config;
+        avc.repeatSPSPPS=1;avc.idrPeriod=fps;
+        auto& vui=avc.h264VUIParameters;
+        vui.videoSignalTypePresentFlag=vui.colourDescriptionPresentFlag=1;
+        vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        NV_ENC_INITIALIZE_PARAMS p{};
+        p.version=NV_ENC_INITIALIZE_PARAMS_VER;
+        p.encodeGUID=codec;p.presetGUID=speed;p.tuningInfo=tuning;
+        p.encodeWidth=p.darWidth=w;p.encodeHeight=p.darHeight=h;
+        p.frameRateNum=fps;p.frameRateDen=1;p.enablePTD=1;p.encodeConfig=&cfg;
+        NV(api.nvEncInitializeEncoder(enc,&p));
+        NV_ENC_REGISTER_RESOURCE r{};
+        r.version=NV_ENC_REGISTER_RESOURCE_VER;r.width=w;r.height=h;
+        r.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+        r.resourceToRegister=nv12.Get();r.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;
+        NV(api.nvEncRegisterResource(enc,&r));reg=r.registeredResource;
+        NV_ENC_CREATE_BITSTREAM_BUFFER b{};
+        b.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        NV(api.nvEncCreateBitstreamBuffer(enc,&b));bits=b.bitstreamBuffer;
+    }
+    int next(const uint8_t** data,unsigned* times) {
+        auto start=Clock::now();
+        DXGI_OUTDUPL_FRAME_INFO frame{};
+        ComPtr<IDXGIResource> resource;
+        HRESULT result=duplication->AcquireNextFrame(seq?0:80,&frame,&resource);
+        if(result==DXGI_ERROR_WAIT_TIMEOUT) {
+            if(!seq || micros(last)<400000) return 0;
+        } else {
+            HR(result);
+            ComPtr<ID3D11Texture2D> texture;
+            HR(resource.As(&texture));
+            ctx->CopyResource(desktop.Get(),texture.Get());
+            HR(duplication->ReleaseFrame());
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable=TRUE;stream.pInputSurface=input.Get();
+            HR(video->VideoProcessorBlt(processor.Get(),output.Get(),0,1,&stream));
+        }
+        times[0]=micros(start);start=Clock::now();
+        if(hardware) {
+            if(!hardware->encode(*this,nv12.Get(),seq++,packet)) return 0;
+            times[1]=micros(start);last=Clock::now();
+            *data=packet.data();
+            return (int)packet.size();
+        }
+        NV_ENC_MAP_INPUT_RESOURCE m{};
+        m.version=NV_ENC_MAP_INPUT_RESOURCE_VER;m.registeredResource=reg;
+        NV(api.nvEncMapInputResource(enc,&m));
+        NV_ENC_PIC_PARAMS p{};
+        p.version=NV_ENC_PIC_PARAMS_VER;p.inputWidth=w;p.inputHeight=h;
+        p.inputBuffer=m.mappedResource;p.outputBitstream=bits;
+        p.bufferFmt=m.mappedBufferFmt;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;
+        p.inputTimeStamp=seq++;
+        NVENCSTATUS status=api.nvEncEncodePicture(enc,&p);
+        if(status!=NV_ENC_SUCCESS){api.nvEncUnmapInputResource(enc,m.mappedResource);NV(status);}
+        NV_ENC_LOCK_BITSTREAM lock{};
+        lock.version=NV_ENC_LOCK_BITSTREAM_VER;lock.outputBitstream=bits;
+        NV(api.nvEncLockBitstream(enc,&lock));
+        auto ptr=static_cast<uint8_t*>(lock.bitstreamBufferPtr);
+        packet.assign(ptr,ptr+lock.bitstreamSizeInBytes);
+        NV(api.nvEncUnlockBitstream(enc,bits));
+        NV(api.nvEncUnmapInputResource(enc,m.mappedResource));
+        times[1]=micros(start);last=Clock::now();
+        *data=packet.data();
+        return (int)packet.size();
+    }
+};
+
+extern "C" void* yl_encoder_open(unsigned id,unsigned width,unsigned fps,unsigned quality,unsigned* info) {
+    try {auto p=std::make_unique<Encoder>();p->open(id,width,fps,quality,info);return p.release();}
+    catch(...){return nullptr;}
+}
+extern "C" int yl_encoder_next(void* e,const uint8_t** data,unsigned* times) {
+    try {return static_cast<Encoder*>(e)->next(data,times);} catch(...){return -1;}
+}
+extern "C" void yl_encoder_close(void* e){delete static_cast<Encoder*>(e);}
+
+struct Decoder : Runtime, Device {
+    ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFTransform> mft;
+    ComPtr<ID3D11Texture2D> staging;
+    unsigned w=0,h=0;
+    LONGLONG timestamp=0;
+
+    void set_output() {
+        for(DWORD i=0;;i++) {
+            ComPtr<IMFMediaType> t;
+            HR(mft->GetOutputAvailableType(0,i,&t));
+            GUID fmt;
+            HR(t->GetGUID(MF_MT_SUBTYPE,&fmt));
+            if(fmt==MFVideoFormat_NV12) {
+                UINT32 width,height;
+                HR(MFGetAttributeSize(t.Get(),MF_MT_FRAME_SIZE,&width,&height));
+                REQUIRE(width>=w && height>=h && width<=w+32 && height<=h+32);
+                HR(mft->SetOutputType(0,t.Get(),0));
+                return;
+            }
+        }
+    }
+    void open(unsigned width,unsigned height) {
+        w=width;h=height;
+        HRESULT c=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        com=SUCCEEDED(c);if(c!=RPC_E_CHANGED_MODE) HR(c);
+        HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
+        init(nullptr);
+        UINT token;
+        HR(MFCreateDXGIDeviceManager(&token,&manager));
+        HR(manager->ResetDevice(dev.Get(),token));
+        HR(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&mft)));
+        ComPtr<IMFAttributes> attrs;
+        HR(mft->GetAttributes(&attrs));
+        HR(attrs->SetUINT32(MF_LOW_LATENCY,TRUE));
+        HR(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.Get())));
+        ComPtr<IMFMediaType> input;
+        HR(MFCreateMediaType(&input));
+        HR(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
+        HR(input->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_H264));
+        HR(input->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
+        HR(MFSetAttributeSize(input.Get(),MF_MT_FRAME_SIZE,w,h));
+        HR(MFSetAttributeRatio(input.Get(),MF_MT_FRAME_RATE,60,1));
+        HR(mft->SetInputType(0,input.Get(),0));
+        set_output();
+        HR(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0));
+        HR(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0));
+    }
+    void copy(IMFSample* sample,uint8_t* dest) {
+        ComPtr<IMFMediaBuffer> buffer;
+        HR(sample->GetBufferByIndex(0,&buffer));
+        ComPtr<IMFDXGIBuffer> surface;
+        HR(buffer.As(&surface));
+        ComPtr<ID3D11Texture2D> tex;
+        HR(surface->GetResource(IID_PPV_ARGS(&tex)));
+        UINT index;
+        HR(surface->GetSubresourceIndex(&index));
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        REQUIRE(d.Format==DXGI_FORMAT_NV12 && d.Width>=w && d.Height>=h);
+        if(!staging) {
+            d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=1;
+            d.Usage=D3D11_USAGE_STAGING;d.BindFlags=d.MiscFlags=0;
+            d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            HR(dev->CreateTexture2D(&d,nullptr,&staging));
+        }
+        D3D11_BOX rect{0,0,0,w,h,1};
+        ctx->CopySubresourceRegion(staging.Get(),0,0,0,0,tex.Get(),index,&rect);
+        D3D11_MAPPED_SUBRESOURCE data{};
+        HR(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&data));
+        for(UINT y=0;y<h*3/2;y++)
+            memcpy(dest+y*w,(uint8_t*)data.pData+y*data.RowPitch,w);
+        ctx->Unmap(staging.Get(),0);
+    }
+    int decode(const uint8_t* bytes,unsigned len,uint8_t* dest) {
+        ComPtr<IMFSample> sample;
+        ComPtr<IMFMediaBuffer> input;
+        HR(MFCreateMemoryBuffer(len,&input));
+        BYTE* data=nullptr;
+        HR(input->Lock(&data,nullptr,nullptr));
+        memcpy(data,bytes,len); HR(input->Unlock());
+        HR(input->SetCurrentLength(len));
+        HR(MFCreateSample(&sample));HR(sample->AddBuffer(input.Get()));
+        HR(sample->SetSampleTime(timestamp));HR(sample->SetSampleDuration(166667));
+        timestamp+=166667;
+        HR(mft->ProcessInput(0,sample.Get(),0));
+        int frames=0;
+        for(int i=0;i<8;i++) {
+            MFT_OUTPUT_DATA_BUFFER out{};
+            DWORD status=0;
+            HRESULT hr=mft->ProcessOutput(0,1,&out,&status);
+            if(out.pEvents) out.pEvents->Release();
+            ComPtr<IMFSample> frame;
+            frame.Attach(out.pSample);
+            if(hr==MF_E_TRANSFORM_STREAM_CHANGE) { set_output();continue; }
+            if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) return frames;
+            HR(hr);
+            REQUIRE(frame);
+            copy(frame.Get(),dest);
+            ++frames;
+        }
+        return -1;
+    }
+};
+extern "C" void* yl_decoder_open(unsigned w,unsigned h) {
+    try {auto p=std::make_unique<Decoder>();p->open(w,h);return p.release();}
+    catch(...){return nullptr;}
+}
+extern "C" int yl_decode(void* d,const uint8_t* data,unsigned size,uint8_t* out) {
+    try {return static_cast<Decoder*>(d)->decode(data,size,out);} catch(...){return -1;}
+}
+extern "C" void yl_decoder_close(void* d){delete static_cast<Decoder*>(d);}

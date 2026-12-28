@@ -41,6 +41,7 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    relay_native: Arc<std::sync::atomic::AtomicBool>,
     files: Option<crate::transfer::Session>,
     visible: Arc<std::sync::atomic::AtomicBool>,
     request_id: String,
@@ -407,6 +408,7 @@ async fn run_connection(
 // Bound the drain so a busy capture thread cannot starve input/control/audio.
 fn newest_queued_frame(mut frame: Message, queue: &mut mpsc::Receiver<Message>) -> Message {
     for _ in 1..FRAME_QUEUE {
+        if matches!(&frame, Message::Binary(b) if b.starts_with(crate::native::MAGIC)) { break; }
         match queue.try_recv() {
             Ok(next) => frame = next,
             Err(_) => break,
@@ -418,6 +420,17 @@ fn newest_queued_frame(mut frame: Message, queue: &mut mpsc::Receiver<Message>) 
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn preserve_h264_references_when_draining_jpeg_queue() {
+        let (tx,mut rx)=mpsc::channel(FRAME_QUEUE);
+        let first=Message::Binary(b"YLV2-0".to_vec().into());
+        let next=Message::Binary(b"YLV2-1".to_vec().into());
+        tx.try_send(first.clone()).unwrap();
+        tx.try_send(next.clone()).unwrap();
+        assert_eq!(newest_queued_frame(Message::Binary(vec![1].into()),&mut rx),first);
+        assert_eq!(rx.try_recv().unwrap(),next);
+    }
 
     #[test]
     fn slow_socket_sends_newest_waiting_frame() {
@@ -490,7 +503,7 @@ impl Connection {
                 if ready && self.session.is_none() {
                     let viewer = self.pending.take().and_then(|pending| pending.viewer);
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true);
+                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true, value["nativeVideo"] == true);
                 }
             }
             "peer_disconnected" => {
@@ -567,6 +580,11 @@ impl Connection {
                     return;
                 }
                 match value.get("action").and_then(Value::as_str).unwrap_or("") {
+                    "video_fallback" => {
+                        if let Some(session) = &self.session {
+                            session.relay_native.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     "visibility" => {
                         if let (Some(session), Some(active)) =
                             (&self.session, value["active"].as_bool())
@@ -770,7 +788,7 @@ impl Connection {
                 }
             }
             Decision::Grant => {
-                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
+                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "clipboard": self.state.config_snapshot().sync_clipboard }));
                 self.state.log("info", "连接密码验证通过，已允许对方连接");
             }
         }
@@ -796,7 +814,7 @@ impl Connection {
         }
         self.clear_pending_runtime();
         if allow {
-            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "clipboard": self.state.config_snapshot().sync_clipboard }));
+            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "clipboard": self.state.config_snapshot().sync_clipboard }));
             self.state.log("info", "已允许对方连接");
         } else {
             self.send_json(json!({
@@ -837,7 +855,7 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool) {
+    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool, native_video: bool) {
         if self.session.is_some() {
             return;
         }
@@ -872,13 +890,15 @@ impl Connection {
         let (monitor_tx, monitor_rx) = tokio::sync::watch::channel(cfg.monitor);
         let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let capture_visible = visible.clone();
+        let relay_native = Arc::new(std::sync::atomic::AtomicBool::new(native_video && crate::native::enabled()));
+        let initial_video = relay_native.clone();
         let offer = crate::lan::Host {
             local_ip: self.local_ip,
             request: request_id.to_owned(),
             control: self.ctrl_tx.clone(),
         };
         let capture_task = tokio::spawn(async move {
-            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer)
+            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer, initial_video)
                 .await;
         });
 
@@ -906,6 +926,7 @@ impl Connection {
         };
 
         self.session = Some(ActiveSession {
+            relay_native,
             files,
             visible,
             request_id: request_id.to_string(),

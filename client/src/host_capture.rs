@@ -80,6 +80,21 @@ pub fn resolve_geometry(selected: Option<usize>) -> std::result::Result<MonitorR
     resolve_monitor(selected).map(|(_, rect)| rect).map_err(|e| e.to_string())
 }
 
+// Keep the first intermediate preview cheap on high-DPI displays. Later
+// frames use the negotiated resolution and full-quality filter.
+fn preview(image: &image::RgbaImage, max_width: u32, quality: u8) -> Result<CapturedFrame> {
+    let (w,h)=image.dimensions();
+    let width=max_width.clamp(640,1280);
+    if w<=width || h==0 {return encode_capture(image,width,quality.min(60));}
+    let height=(u64::from(h)*u64::from(width)/u64::from(w)).max(1) as u32;
+    let small=image::RgbaImage::from_fn(width,height,|x,y|{
+        let sx=(u64::from(x)*u64::from(w)/u64::from(width)) as u32;
+        let sy=(u64::from(y)*u64::from(h)/u64::from(height)) as u32;
+        *image.get_pixel(sx,sy)
+    });
+    encode_capture(&small,width,quality.min(60))
+}
+
 pub(crate) fn encode_capture(rgba: &image::RgbaImage, max_width: u32, quality: u8) -> Result<CapturedFrame> {
     let (src_w, src_h) = rgba.dimensions();
     if src_w == 0 || src_h == 0 {
@@ -109,6 +124,15 @@ pub(crate) fn encode_capture(rgba: &image::RgbaImage, max_width: u32, quality: u
 #[cfg(test)]
 mod performance_checks {
     use super::*;
+
+    #[test]
+    fn initial_preview_bounds_size_and_preserves_aspect() {
+        let src=image::RgbaImage::new(1600,900);
+        let frame=preview(&src,1920,75).unwrap();
+        assert_eq!((frame.width,frame.height),(1280,720));
+        let frame=preview(&src,960,75).unwrap();
+        assert_eq!((frame.width,frame.height),(960,540));
+    }
 
     #[test]
     #[ignore = "manual codec timing comparison; excludes capture and network"]
@@ -145,6 +169,7 @@ pub async fn run_capture(
     monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
     visible: Arc<AtomicBool>,
     offer: crate::lan::Host,
+    relay_native: Arc<AtomicBool>,
 ) {
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
@@ -158,8 +183,9 @@ pub async fn run_capture(
     // A single long-lived blocking thread owns xcap::Monitor (not Send on
     // Windows) and avoids per-frame spawn_blocking overhead at 60–120 fps.
     let direct = tokio::sync::watch::Sender::new(None);
-    let connection = offer.serve(direct.clone(), state.clone());
-    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct));
+    let (route, native_rx) = tokio::sync::watch::channel(None);
+    let connection = offer.serve(direct.clone(), state.clone(), route);
+    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native)));
     tokio::select! {
         _ = &mut capture => {}
         _ = connection => { let _ = capture.await; }
@@ -189,6 +215,7 @@ fn capture_loop(
     mut monitor_rx: tokio::sync::watch::Receiver<Option<usize>>,
     visible: Arc<AtomicBool>,
     direct: crate::lan::Frames,
+    mut pipeline: crate::native::Pipeline,
 ) {
     let selected = state.config_snapshot().monitor;
     let mut monitor = match resolve_monitor(selected) {
@@ -223,9 +250,29 @@ fn capture_loop(
         let (fps, max_width, quality) = state.capture_params();
         let frame_started = Instant::now();
 
+        // Deliver a compatible preview before opening a hardware session.
+        if seq != 0 || consecutive_failures > 0 {
+            if let Ok(display) = monitor.id() {
+                let settings = crate::native::Settings { display, width: max_width, quality, fps };
+                match pipeline.capture(settings, !direct.is_closed(),
+                    |bytes| tx.try_send(Message::Binary(bytes.into())).is_ok(),
+                    |n| state.record_frame(n)) {
+                    Ok(true) => {
+                        let wait = Duration::from_secs_f64(1.0 / fps as f64).saturating_sub(frame_started.elapsed());
+                        sleep_interruptible(wait, &stop);
+                        continue;
+                    }
+                    Err(e) => state.log("warn", format!("原生视频已回退：{e}")),
+                    Ok(false) => {}
+                }
+            }
+        }
         let captured = monitor.capture_image().map_err(|e| anyhow!("{e}")).and_then(|pixels| {
             // A subscriber exists only after the authenticated connection is ready.
             // Dropping it immediately returns capture to the normal relay path.
+            if seq == 0 && consecutive_failures == 0 {
+                return preview(&pixels,max_width,quality).map(Some);
+            }
             if !direct.is_closed() {
                 let raw = crate::lan::Raw { pixels, max_width, quality, fps };
                 let _ = direct.send(Some(Arc::new(raw)));
@@ -263,7 +310,7 @@ fn capture_loop(
                         format!("屏幕捕获失败（第 {consecutive_failures} 次）：{error}。请检查屏幕录制权限。"),
                     );
                 }
-                sleep_interruptible(Duration::from_millis(800), &stop);
+                sleep_interruptible(Duration::from_millis(if seq==0 && consecutive_failures==1 {16} else {800}), &stop);
             }
         }
     }

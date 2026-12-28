@@ -1,8 +1,9 @@
-﻿param([string]$Makensis = "makensis.exe")
+﻿param([string]$Makensis = "makensis.exe", [switch]$LocalPreview)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Select-String -Path "$root\client\Cargo.toml" -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
 $dist = "$root\dist"
+if ($LocalPreview) { $dist = Join-Path $dist "preview-v$version" }
 $portable = "$dist\yuanlian-windows-x64"
 $client = "$portable\远联.exe"
 $setup = "$portable\远联系统助手安装.exe"

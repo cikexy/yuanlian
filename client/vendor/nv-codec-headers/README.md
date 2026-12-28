@@ -1,0 +1,1 @@
+nvEncodeAPI.h is NVIDIA's unmodified API header from [nv-codec-headers n12.2.72.0](https://github.com/FFmpeg/nv-codec-headers/blob/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h). License in header. SHA-256 4677a397e3ec5300a6b38bf49cba42bb63a922ab26f24bc63a05ed08857cba16. The driver DLL is loaded from Windows System32 at runtime.

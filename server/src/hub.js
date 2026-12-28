@@ -347,15 +347,17 @@ export class Hub {
       ctrl.host = host;
       ctrl.state = 'paired';
       ctrl.files = ctrl.files && msg.files === true;
+      ctrl.nativeVideo = ctrl.nativeVideo && msg.nativeVideo === true;
       ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
         type: 'connected',
         files: ctrl.files,
+        nativeVideo: ctrl.nativeVideo,
         clipboard: ctrl.clipboard,
         requestId: ctrl.id,
         host: { id: host.id, name: host.name, platform: host.platform },
       });
-      sendJson(host.ws, { type: 'peer_connected', files: ctrl.files, requestId: ctrl.id, clipboard: ctrl.clipboard });
+      sendJson(host.ws, { type: 'peer_connected', nativeVideo: ctrl.nativeVideo, files: ctrl.files, requestId: ctrl.id, clipboard: ctrl.clipboard });
       this.logger.info?.(`[hub] session start host=${host.id} controller=${ctrl.id}`);
       return;
     }
@@ -514,6 +516,7 @@ export class Hub {
       }
       ctrl.authInFlight = true;
       ctrl.files = msg.files === true;
+      ctrl.nativeVideo = msg.nativeVideo === true;
       sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password, viewer: ctrl.viewer });
       return;
     }
@@ -534,7 +537,10 @@ export class Hub {
       sendJson(host.ws, { type: 'clipboard', text: msg.text });
     } else if (msg.type === 'control') {
       // Whitelisted 控制中心 commands from the paired viewer to the host.
-      if (msg.action === 'visibility' && typeof msg.active === 'boolean') {
+      if (msg.action === 'video_fallback' && ctrl.nativeVideo) {
+        ctrl.nativeVideo = false;
+        sendJson(host.ws, { type: 'control', action: 'video_fallback' });
+      } else if (msg.action === 'visibility' && typeof msg.active === 'boolean') {
         sendJson(host.ws, { type: 'control', action: 'visibility', active: msg.active });
       } else if (msg.action === 'next_monitor') {
         sendJson(host.ws, { type: 'control', action: 'next_monitor' });

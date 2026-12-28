@@ -120,15 +120,15 @@ async function registerHost(env, overrides = {}) {
   return { client, id: registered.id, secret: registered.secret };
 }
 
-async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false } = {}) {
+async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false, nativeHost = false, nativeViewer = false } = {}) {
   const ctrl = await Client.connect(env.controlUrl(host.id));
   const requesting = await ctrl.nextJson('requesting');
   const incoming = await host.client.nextJson('incoming');
   assert.equal(incoming.requestId, requesting.requestId);
-  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files });
+  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files, nativeVideo: nativeViewer });
   const auth = await host.client.nextJson('auth');
   assert.equal(auth.password, password);
-  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files });
+  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files, nativeVideo: nativeHost });
   const connected = await ctrl.nextJson('connected');
   const peerConnected = await host.client.nextJson('peer_connected');
   return { ctrl, requestId: requesting.requestId, connected, peerConnected };
@@ -572,6 +572,27 @@ test('file messages require a paired session, mutual support, current request an
           await assert.rejects(receiver.nextJson('file', 80));
         }
       }
+    } finally {
+      await env.cleanup();
+    }
+  }
+});
+
+test('native video requires mutual support and the decoder can request JPEG', async () => {
+  for (const [nativeHost, nativeViewer] of [[false,true], [true,false], [true,true]]) {
+    const env = await makeServer();
+    try {
+      const host = await registerHost(env);
+      const { ctrl, connected, peerConnected } = await startSession(env, host, { nativeHost, nativeViewer });
+      const supported = nativeHost && nativeViewer;
+      assert.equal(connected.nativeVideo, supported);
+      assert.equal(peerConnected.nativeVideo, supported);
+      ctrl.sendJson({ type:'control', action:'video_fallback', extra:'ignored' });
+      ctrl.sendJson({ type:'control', action:'next_monitor' });
+      if (supported) {
+        assert.deepEqual(await host.client.nextJson('control'), { type:'control', action:'video_fallback' });
+      }
+      assert.equal((await host.client.nextJson('control')).action, 'next_monitor');
     } finally {
       await env.cleanup();
     }

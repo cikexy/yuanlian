@@ -1043,7 +1043,8 @@ impl SessionWindow {
             conn.set_foreground(focused);
         }
         let (status, frame_gen, rtt, audio_active, files) = {
-            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !closing && guard.repaint.is_none() {guard.repaint=Some((ctx.clone(),ctx.viewport_id()));}
             (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active, guard.files.clone())
         };
         let connected = status.is_connected();
@@ -1200,6 +1201,7 @@ impl SessionWindow {
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
 
+        if self.closed {return;}
         if matches!(status, ControlStatus::Idle) {
             // Poll the host runtime (online state, approvals, logs) a few times per second.
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -1209,6 +1211,7 @@ impl SessionWindow {
 
         if let Some(job) = &mut self.screenshot {
             if run_screenshot_job(ctx, job) {
+                self.close(ctx);
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
             }
         }

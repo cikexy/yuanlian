@@ -47,6 +47,8 @@ pub struct Host {
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
+    #[serde(default)]
+    native: bool,
     address: SocketAddrV4,
     certificate: Vec<u8>,
     token: [u8; 32],
@@ -61,7 +63,7 @@ fn neighbors(local: Ipv4Addr, remote: Ipv4Addr) -> bool {
 }
 
 impl Host {
-    pub async fn serve(self, frames: Frames, state: Arc<HostState>) {
+    pub async fn serve(self, frames: Frames, state: Arc<HostState>, route: crate::native::Route) {
         let IpAddr::V4(local) = self.local_ip else {
             return;
         };
@@ -69,15 +71,42 @@ impl Host {
             return;
         }
         let mut allow_hardware = true;
+        let mut native = crate::native::enabled();
         // Refresh the offer after a resolution change. Never loop on a broken
         // device or network. No subscriber during setup means JPEG via relay.
         for _ in 0..8 {
-            let Ok(Ok((mut socket, hardware))) = timeout(HANDSHAKE, self.accept(local)).await
+            let Ok(Ok((mut socket, hardware))) =
+                timeout(HANDSHAKE, self.accept(local, native)).await
             else {
                 return;
             };
+            if hardware == 2 && native {
+                native = false; // Never retry the same failing backend within a session.
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+                route.send_replace(Some(tx));
+                let result = async {
+                    socket.write_u8(2).await?;
+                    while let Some(packet) = timeout(HANDSHAKE, rx.recv()).await? {
+                        ensure!(!packet.is_empty(), "native encoder stopped");
+                        timeout(Duration::from_secs(1), async {
+                            socket.write_u32(packet.len() as u32).await?;
+                            socket.write_all(&packet).await?;
+                            socket.flush().await
+                        })
+                        .await??;
+                        state.record_frame(packet.len());
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                route.send_replace(None);
+                if let Err(error) = result {
+                    state.log("info", format!("原生直连结束：{error}"));
+                }
+                continue;
+            }
             let mut source = frames.subscribe();
-            if hardware && allow_hardware {
+            if hardware == 1 && allow_hardware {
                 let Ok(first) = latest(&mut source).await else {
                     return;
                 };
@@ -102,7 +131,8 @@ impl Host {
     async fn accept(
         &self,
         local: Ipv4Addr,
-    ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, bool)> {
+        native: bool,
+    ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, u8)> {
         let listener = TcpListener::bind((local, 0)).await?;
         let address = SocketAddrV4::new(local, listener.local_addr()?.port());
         let rcgen::CertifiedKey { cert, key_pair } =
@@ -117,6 +147,7 @@ impl Host {
             PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
         )?;
         let offer = Offer {
+            native,
             address,
             certificate: cert.der().to_vec(),
             token: rand::random(),
@@ -134,7 +165,8 @@ impl Host {
         let mut token = [0; 32];
         stream.read_exact(&mut token).await?;
         ensure!(offer.token == token);
-        let hardware = stream.read_u8().await? == 1;
+        let hardware = stream.read_u8().await?;
+        ensure!(hardware <= 1 || (hardware == 2 && native));
         Ok((stream, hardware))
     }
 }
@@ -162,10 +194,7 @@ async fn send_jpeg(
     }
 }
 
-async fn connect(
-    offer: Offer,
-    hardware: bool,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+async fn connect(offer: Offer, hardware: u8) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     ensure!(offer.certificate.len() <= 2048);
     let mut roots = RootCertStore::empty();
     roots.add(offer.certificate.clone().into())?;
@@ -189,7 +218,7 @@ async fn connect(
             .is_some_and(|c| c.as_ref() == offer.certificate)
     );
     stream.write_all(&offer.token).await?;
-    stream.write_u8(hardware as u8).await?;
+    stream.write_u8(hardware).await?;
     stream.flush().await?;
     Ok(stream)
 }
@@ -198,13 +227,55 @@ pub async fn receive(
     local: IpAddr,
     value: serde_json::Value,
     display: impl FnMut(video::Decoded),
+    native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
     let offer: Offer = serde_json::from_value(value)?;
     ensure!(offer.address.port() >= 1024);
     ensure!(matches!(local,IpAddr::V4(ip) if neighbors(ip,*offer.address.ip())));
     let decoder = video::decoder();
-    let stream = timeout(HANDSHAKE, connect(offer, decoder.is_some())).await??;
-    receive_stream(stream, decoder, display).await
+    let mode = if offer.native && crate::native::enabled() {
+        2
+    } else {
+        decoder.is_some() as u8
+    };
+    let stream = timeout(HANDSHAKE, connect(offer, mode)).await??;
+    if mode != 2 {
+        return receive_stream(stream, decoder, display).await;
+    }
+    receive_native(stream, native_display).await
+}
+
+async fn receive_native(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    mut native_display: impl FnMut(Arc<crate::native::Picture>),
+) -> Result<()> {
+    ensure!(timeout(HANDSHAKE, stream.read_u8()).await?? == 2);
+    let (input, mut frames) = crate::native::worker();
+    let read = async {
+        loop {
+            let len = timeout(HANDSHAKE, stream.read_u32()).await?? as usize;
+            ensure!(
+                len > 0 && len <= crate::native::LIMIT,
+                "oversized native packet"
+            );
+            let mut packet = vec![0; len];
+            let start = std::time::Instant::now();
+            timeout(HANDSHAKE, stream.read_exact(&mut packet)).await??;
+            let elapsed = start.elapsed().as_micros() as u32;
+            timeout(HANDSHAKE, input.send((packet, Some(elapsed)))).await??;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let render = async {
+        while frames.changed().await.is_ok() {
+            if let Some(p) = frames.borrow_and_update().clone() {
+                native_display(p);
+            }
+        }
+        bail!("hardware decode stopped")
+    };
+    tokio::select! {r=read=>r,r=render=>r}
 }
 
 async fn receive_stream(
@@ -323,12 +394,12 @@ mod tests {
             request: "test".into(),
             local_ip: Ipv4Addr::LOCALHOST.into(),
         };
-        let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST).await });
+        let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, false).await });
         let msg = rx.recv().await.unwrap();
         let value: serde_json::Value = serde_json::from_str(msg.to_text().unwrap())?;
-        let mut client = connect(serde_json::from_value(value["offer"].clone())?, true).await?;
+        let mut client = connect(serde_json::from_value(value["offer"].clone())?, 1).await?;
         let (server, hw) = task.await??;
-        assert!(hw);
+        assert_eq!(hw, 1);
         let (tx, source) = watch::channel(None);
         let frame = Arc::new(Raw {
             pixels: image::RgbaImage::from_pixel(1920, 1080, image::Rgba([25, 170, 65, 255])),
@@ -375,6 +446,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_native_length_closes_before_allocation() {
+        let (mut sender, receiver) = tokio::io::duplex(16);
+        sender.write_u8(2).await.unwrap();
+        sender.write_u32(u32::MAX).await.unwrap();
+        let result = receive_native(receiver, |_| panic!("unexpected frame")).await;
+        assert!(result.unwrap_err().to_string().contains("oversized"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires hardware H.264 decoder, sends only a synthetic green frame over loopback"]
+    async fn native_tls_roundtrip() -> Result<()> {
+        let (control, mut rx) = mpsc::channel(1);
+        let host = Host {
+            control,
+            request: "local-test".into(),
+            local_ip: Ipv4Addr::LOCALHOST.into(),
+        };
+        let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, true).await });
+        let msg = rx.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+        let offer: Offer = serde_json::from_value(value["offer"].clone())?;
+        ensure!(offer.native);
+        let client = connect(offer, 2).await?;
+        let (mut sender, mode) = task.await??;
+        ensure!(mode == 2);
+        sender.write_u8(mode).await?;
+        let (ready, mut output) = mpsc::channel(1);
+        let reader = tokio::spawn(receive_native(client, move |p| {
+            let _ = ready.try_send(p);
+        }));
+        for seq in 0u32..4 {
+            let mut packet = b"YLV2".to_vec();
+            for v in [(320 << 16) | 180, 1, seq, 123, 456] {
+                packet.extend(v.to_be_bytes());
+            }
+            packet.extend(include_bytes!("testdata/green.h264"));
+            sender.write_u32(packet.len() as u32).await?;
+            sender.write_all(&packet).await?;
+            sender.flush().await?;
+        }
+        let frame = timeout(HANDSHAKE, output.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("decoder stopped"))?;
+        reader.abort();
+        assert_eq!((frame.w, frame.h), (320, 180));
+        assert_eq!((frame.stats.capture_us, frame.stats.encode_us), (123, 456));
+        assert!(frame.stats.read_us.is_some());
+        let rgb = crate::video_render::rgb(&frame);
+        assert!(
+            rgb.pixels
+                .iter()
+                .all(|p| p.g() > 180 && p.r() < 60 && p.b() < 60)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paired_stream_requires_session_token() {
         for valid in [false, true] {
             let (control, mut rx) = mpsc::channel(1);
@@ -383,14 +511,14 @@ mod tests {
                 request: "test".into(),
                 local_ip: Ipv4Addr::LOCALHOST.into(),
             };
-            let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST).await });
+            let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, false).await });
             let msg = rx.recv().await.unwrap();
             let value: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
             let mut offer: Offer = serde_json::from_value(value["offer"].clone()).unwrap();
             if !valid {
                 offer.token[0] ^= 1;
             }
-            let _client = connect(offer, true).await.unwrap();
+            let _client = connect(offer, 1).await.unwrap();
             assert_eq!(task.await.unwrap().is_ok(), valid);
         }
     }

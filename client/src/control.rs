@@ -26,12 +26,14 @@ impl Status {
 }
 
 pub struct FrameImage {
+    pub native: Option<Arc<crate::native::Picture>>,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
 }
 
 pub struct Shared {
+    pub repaint: Option<(egui::Context,egui::ViewportId)>,
     pub files: Option<crate::transfer::Endpoint>,
     pub lan_video: bool,
     pub status: Status,
@@ -66,6 +68,7 @@ pub struct Shared {
 
 pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
+        repaint: None,
         files: None,
         lan_video: false,
         status: Status::Idle,
@@ -119,7 +122,13 @@ fn lock(shared: &State) -> MutexGuard<'_, Shared> {
 fn update<F: FnOnce(&mut Shared)>(shared: &State, attempt: u64, f: F) {
     let mut guard = lock(shared);
     if guard.attempt == attempt {
+        let before=guard.frame_gen;
         f(&mut guard);
+        if guard.frame_gen!=before {
+            let repaint=guard.repaint.clone();
+            drop(guard);
+            if let Some((ctx,id))=repaint {ctx.request_repaint_of(id);}
+        }
     }
 }
 
@@ -233,7 +242,7 @@ where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
         // Always publish completed work. Discarding it whenever a newer frame
         // arrives starves the display if decoding is slower than the sender.
         // The watch channel already drops queued frames before the next decode.
-        let frame = Arc::new(FrameImage { width, height, rgba: rgba.into_raw() });
+        let frame = Arc::new(FrameImage { native:None, width, height, rgba: rgba.into_raw() });
         update(&shared, attempt, |s| {
             if s.status.is_connected() && !s.lan_video {
                 s.frame = Some(frame);
@@ -243,6 +252,19 @@ where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
             }
         });
     }
+}
+
+fn show_native(shared:&State,attempt:u64,p:Arc<crate::native::Picture>,direct:bool) {
+    update(shared,attempt,|s|{
+        if !s.status.is_connected() || (!direct && s.lan_video){return;}
+        if direct {s.recv_bytes=s.recv_bytes.saturating_add(p.bytes as u64);}
+        s.lan_video=direct;
+        s.frame_latency_ms=Some(p.stats.decode_us/1000);
+        s.frame=Some(Arc::new(FrameImage{width:p.w,height:p.h,rgba:vec![],native:Some(p)}));
+        s.frame_gen=s.frame_gen.wrapping_add(1);
+        s.video_packets=s.video_packets.saturating_add(1);
+        s.video_error=None;
+    });
 }
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -354,6 +376,13 @@ async fn run_attempt(
     let mut audio_failed = false;
     let mut audio_retry_at: Option<std::time::Instant> = None;
     let mut audio_last_error: Option<String> = None;
+    let mut relay_native=false;
+    let mut hw_input:Option<crate::native::Input>=None;
+    let mut hw_output=tokio::sync::watch::channel(None).1;
+    let fallback=||{
+        let msg=json!({"type":"control","action":"video_fallback"});
+        let _=out_tx.send(Message::Text(msg.to_string().into()));
+    };
     let mut visible = true;
     let focus_revision = || *focus.read().unwrap_or_else(|e| e.into_inner());
     let start_clipboard = |revision| {
@@ -368,6 +397,15 @@ async fn run_attempt(
 
     loop {
         tokio::select! {
+            result=hw_output.changed(), if hw_input.is_some()=> {
+                if result.is_err() {
+                    hw_input=None;
+                    relay_native=false;
+                    fallback();
+                } else if let Some(p)=hw_output.borrow_and_update().clone(){
+                    show_native(&shared,attempt,p,false);
+                }
+            }
             command = cmd_rx.recv() => {
                 match command {
                     Some(Command::ForegroundChanged) => {
@@ -494,6 +532,23 @@ async fn run_attempt(
                                 }
                             }
                         } else {
+                            // H.264 depends on preceding frames. A gap or sustained overload
+                            // must switch the sender back to independent JPEG frames.
+                            if bytes.starts_with(crate::native::MAGIC) {
+                                if !relay_native || lock(&shared).lan_video {continue;}
+                                let input=hw_input.get_or_insert_with(||{
+                                    let (tx,rx)=crate::native::worker();
+                                    hw_output=rx;
+                                    tx
+                                });
+                                if bytes.len()>crate::native::LIMIT || input.try_send((bytes.to_vec(),None)).is_err(){
+                                    relay_native=false;
+                                    hw_input=None;
+                                    fallback();
+                                }
+                                continue;
+                            }
+                            hw_input=None;
                             // Keep only the newest pending frame for the decoder.
                             if lock(&shared).lan_video {continue;}
                             update(&shared, attempt, |s| s.video_packets = s.video_packets.saturating_add(1));
@@ -508,7 +563,7 @@ async fn run_attempt(
                                 if !auth_sent {
                                     if let Some(request_id) = value.get("requestId").and_then(Value::as_str) {
                                         auth_sent = true;
-                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true});
+                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true, "nativeVideo": crate::native::enabled()});
                                         let _ = out_tx.send(Message::Text(auth.to_string().into()));
                                         update(&shared, attempt, |s| {
                                             if matches!(s.status, Status::Connecting { .. }) {
@@ -523,6 +578,7 @@ async fn run_attempt(
                             }
                             "connected" if !connected => {
                                 connected = true;
+                                relay_native=crate::native::enabled() && value["nativeVideo"]==true;
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
                                     let tx = out_tx.downgrade();
@@ -597,7 +653,7 @@ async fn run_attempt(
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
                                     let _ = crate::lan::receive(ip, offer, |decoded| {
                                         let (width, height) = decoded.image.dimensions();
-                                        let image = Arc::new(FrameImage {width, height, rgba: decoded.image.into_raw()});
+                                        let image = Arc::new(FrameImage {native:None,width, height, rgba: decoded.image.into_raw()});
                                         update(&session, attempt, |s| {
                                             if !s.status.is_connected() {return;}
                                             s.lan_video = true;
@@ -608,7 +664,7 @@ async fn run_attempt(
                                             s.recv_bytes = s.recv_bytes.saturating_add(decoded.bytes as u64);
                                             s.video_error = None;
                                         });
-                                    }).await;
+                                    }, |p|show_native(&session,attempt,p,true)).await;
                                     update(&session, attempt, |s| s.lan_video = false);
                                 })));
                             }

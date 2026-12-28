@@ -2,9 +2,21 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=src/macos_video.m");
         println!("cargo:rerun-if-changed=src/macos_tray.m");
+        for framework in [
+            "VideoToolbox",
+            "CoreVideo",
+            "CoreMedia",
+            "CoreGraphics",
+            "Foundation",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
         cc::Build::new()
             .file("src/macos_tray.m")
+            .file("src/macos_video.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("yuanlian_tray");
@@ -16,6 +28,28 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
     }
     if target_os == "windows" {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rerun-if-changed=src/windows_video.cpp");
+            println!("cargo:rerun-if-changed=vendor/nv-codec-headers/nvEncodeAPI.h");
+            cc::Build::new()
+                .cpp(true)
+                .flag("/std:c++17")
+                .flag("/EHsc")
+                .file("src/windows_video.cpp")
+                .compile("yuanlian_video");
+            for lib in [
+                "d3d11",
+                "dxgi",
+                "mfplat",
+                "mfuuid",
+                "wmcodecdspuuid",
+                "strmiids",
+                "ole32",
+                "oleaut32",
+            ] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
         // Embed the application icon and version information into the .exe so
         // Explorer, shortcuts and the taskbar show "远联 YuanLian" instead of
         // a generic console icon. Built for every Windows build (including the

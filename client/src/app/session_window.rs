@@ -20,6 +20,9 @@ pub(super) struct SessionWindow {
     pub(super) audio_silent_warned: bool,
 
     // Remote session
+    pub(super) renderer: crate::video_render::Renderer,
+    pub(super) connect_started: Instant,
+    pub(super) first_frame_ms: Option<u64>,
     pub(super) texture: Option<TextureHandle>,
     pub(super) frame_gen_seen: u64,
     pub(super) stage_rect: Option<Rect>,
@@ -74,6 +77,9 @@ impl SessionWindow {
             stats_popup_rect: None,
             audio_error_shown: None,
             audio_silent_warned: false,
+            renderer: Default::default(),
+            connect_started: Instant::now(),
+            first_frame_ms: None,
             texture: None,
             frame_gen_seen: 0,
             stage_rect: None,
@@ -128,6 +134,9 @@ impl SessionWindow {
         self.minimized = false;
         self.frame_gen_seen = 0;
         self.texture = None;
+        self.renderer.picture = None;
+        self.first_frame_ms = None;
+        self.connect_started = Instant::now();
         self.stage_rect = None;
         self.session_started = None;
         self.audio_error_shown = None;
@@ -152,6 +161,7 @@ impl SessionWindow {
         if self.closed { return; }
         self.disconnect();
         self.closed = true;
+        self.shared.lock().unwrap_or_else(|e|e.into_inner()).repaint=None;
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
@@ -229,9 +239,20 @@ impl SessionWindow {
     }
 
     pub(super) fn apply_frame(&mut self, ctx: &Context, frame: Arc<FrameImage>) {
-        let size = [frame.width as usize, frame.height as usize];
-        // JPEG and H.264 are opaque; skip per-pixel alpha conversion.
-        let image = egui::ColorImage::from_rgba_premultiplied(size, &frame.rgba);
+        self.first_frame_ms.get_or_insert_with(|| self.connect_started.elapsed().as_millis() as u64);
+        if self.fps_frames == 0 { self.fps_window_start = Instant::now(); }
+        self.fps_frames = self.fps_frames.saturating_add(1);
+        self.renderer.picture = None;
+        let image = if let Some(p) = &frame.native {
+            if self.renderer.available() {
+                self.texture = None;
+                self.renderer.picture = Some(p.clone());
+                return;
+            }
+            crate::video_render::rgb(p)
+        } else {
+            egui::ColorImage::from_rgba_premultiplied([frame.width as usize, frame.height as usize], &frame.rgba)
+        };
         match &mut self.texture {
             Some(texture) => texture.set(image, TextureOptions::LINEAR),
             None => {
@@ -239,10 +260,7 @@ impl SessionWindow {
                     Some(ctx.load_texture("remote_frame", image, TextureOptions::LINEAR));
             }
         }
-        if self.fps_frames == 0 {
-            self.fps_window_start = Instant::now();
-        }
-        self.fps_frames = self.fps_frames.saturating_add(1);
+
     }
 
     pub(super) fn update_fps(&mut self) {

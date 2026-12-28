@@ -36,6 +36,7 @@ impl SessionWindow {
                 let [w, h] = t.size();
                 format!("{w}×{h}")
             })
+            .or_else(|| self.renderer.picture.as_ref().map(|p| format!("{}×{}",p.w,p.h)))
             .unwrap_or_else(|| "—".to_string());
         let fps_text = if connected {
             format!("{:.0}", self.fps.round())
@@ -80,7 +81,11 @@ impl SessionWindow {
                     None
                 };
 
-                if let Some((texture_id, rect)) = image {
+                if let Some(p) = self.renderer.picture.as_ref().filter(|_| connected) {
+                    let rect = fit_contain(stage, Vec2::new(p.w as f32,p.h as f32));
+                    self.renderer.paint(ui,rect,closing || self.closed);
+                    self.stage_rect=Some(rect);
+                } else if let Some((texture_id, rect)) = image {
                     let radius = if rect.bottom() >= stage.bottom() - 0.5 {
                         session_corners(ctx, false)
                     } else { egui::CornerRadius::ZERO };
@@ -88,6 +93,11 @@ impl SessionWindow {
                     self.stage_rect = Some(rect);
                 } else {
                     self.stage_rect = None;
+                }
+
+                if (!connected || ((closing || self.closed) && self.renderer.picture.is_none())) && self.renderer.allocated() {
+                    self.renderer.picture=None;
+                    self.renderer.paint(ui,stage,true);
                 }
 
                 // Dim the stage and show a centered card for connecting / error states.
@@ -100,7 +110,7 @@ impl SessionWindow {
                         dim_stage(ui, stage);
                         overlay_action = overlay(ctx, OverlayKind::Error, title, detail, true);
                     }
-                    Status::Connected { .. } if self.texture.is_none() => {
+                    Status::Connected { .. } if self.texture.is_none() && self.renderer.picture.is_none() => {
                         dim_stage(ui, stage);
                         let elapsed = self.session_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                         let (title, detail) = if elapsed >= 6 {

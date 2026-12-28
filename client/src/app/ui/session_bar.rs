@@ -888,9 +888,9 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, direct) = {
+        let (decode_ms, direct, native) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (s.frame_latency_ms, s.lan_video)
+            (s.frame_latency_ms, s.lan_video, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats))
         };
         let hardware = direct && decode_ms.is_none();
         let rtt_text = rtt.map(|v| format!("{v} ms")).unwrap_or_else(|| "—".to_string());
@@ -916,7 +916,8 @@ impl SessionWindow {
                     .inner_margin(Margin::symmetric(18, 16))
                     .show(ui, |ui| {
                         ui.set_width(268.0);
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().interact_size.y = 20.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
@@ -925,13 +926,17 @@ impl SessionWindow {
                             ui.label(title(format!("控制通道延时：{rtt_text}"), 15.5));
                         });
                         stats_divider(ui);
-                        stats_row(
-                            ui,
-                            "解码耗时",
-                            &decode_ms
-                                .map(|ms| format!("{ms} ms"))
-                                .unwrap_or_else(|| "—".to_string()),
-                        );
+                        if let Some(ms) = self.first_frame_ms {
+                            stats_row(ui,"连接到首帧",&format!("{ms} ms"));
+                        }
+                        if let Some(n)=native {
+                            let ms=|us:u32|format!("{:.2} ms", us as f32/1000.);
+                            stats_row(ui,"取帧 / 编码",&format!("{} / {}", ms(n.capture_us),ms(n.encode_us)));
+                            if let Some(us)=n.read_us {stats_row(ui,"画面包读取",&ms(us));}
+                            stats_row(ui,"解码耗时",&ms(n.decode_us));
+                        } else {
+                            stats_row(ui,"解码耗时",&decode_ms.map(|ms|format!("{ms} ms")).unwrap_or_else(||"—".into()));
+                        }
                         stats_row(ui, "帧率", &format!("{fps_text} fps"));
                         stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
                         stats_row(ui, "画面分辨率", resolution);
@@ -953,8 +958,19 @@ impl SessionWindow {
                         );
                         stats_row(ui, "客户端系统", crate::host_config::platform_name());
                         stats_divider(ui);
-                        stats_row(ui, "编解码器", if hardware { "H.264（硬件加速）" } else { "JPEG" });
-                        stats_row(ui, "采集方式", "xcap 显示器采集");
+                        if let Some(n)=native {
+                            stats_row(ui,"采集 / 编码",match n.backend {
+                                1 => "DXGI · NVENC",
+                                3 => "DXGI · 硬件 MFT",
+                                2 => "SCK · VideoToolbox",
+                                _ => "原生 H.264",
+                            });
+                            stats_row(ui,"H.264 解码",if cfg!(windows) {"D3D11"} else {"VideoToolbox"});
+                            stats_row(ui,"显示",if self.renderer.available() {"GPU · NV12"} else {"RGB 兼容模式"});
+                        } else {
+                            stats_row(ui, "编解码器", if hardware { "H.264 · FFmpeg" } else { "JPEG" });
+                            stats_row(ui, "采集方式", "xcap 显示器采集");
+                        }
                     });
             });
         self.stats_popup_rect = Some(area.response.rect);

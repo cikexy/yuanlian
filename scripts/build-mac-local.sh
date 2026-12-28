@@ -14,7 +14,5 @@ cargo build --locked --release --manifest-path client/Cargo.toml
 mkdir -p dist
 output="$(mktemp -d "$PWD/dist/local.XXXXXXXX")"
 bash scripts/make-macos-app.sh client/target/release/yuanlian "$output/远联.app"
-if [[ ! -x /opt/homebrew/bin/ffmpeg && ! -x /usr/local/bin/ffmpeg && ! -x "${YUANLIAN_FFMPEG:-}" ]]; then
-  echo "未找到 FFmpeg，局域网将使用 JPEG。要启用 H.264，请安装含 VideoToolbox 的 FFmpeg 后重启远联。"
-fi
+echo "原生 H.264 使用 ScreenCaptureKit 和 VideoToolbox，无需单独安装 FFmpeg。"
 echo "应用已生成在 $output/远联.app"

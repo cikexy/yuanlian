@@ -1,6 +1,15 @@
 # 远联
 
-## v0.11.0 桌面功能
+## v0.12.0 视频优化
+
+- Windows 先用 DXGI 取得桌面纹理，由 D3D11 缩放、转换颜色，优先使用 NVIDIA NVENC，其他受支持的驱动可使用系统硬件编码器。Windows 接收端使用 Media Foundation 与 D3D11 解码。
+- macOS 12.3 及以上接入 ScreenCaptureKit 和 VideoToolbox。被控端需允许屏幕录制。采集与编码所需的权限或硬件不可用时，尝试原有兼容路径。
+- 新版先发送一张宽度不超过 1280 像素的预览，再切换到设定画质。点击远程窗口的信号图标可看连接到首帧、取帧、编码和解码耗时，以及实际使用的视频模式。
+- 局域网直连只需两台电脑都运行新版即可协商原生 H.264。经中继传输原生 H.264 还需要 v0.12.0 中继。旧中继保留 JPEG 兼容传输。设置环境变量 YUANLIAN_DISABLE_NATIVE_VIDEO=1 再启动可暂时关闭原生视频。
+
+编码端直接使用 GPU 纹理或系统像素缓冲。解码端将 NV12 帧读回内存，再通过 OpenGL 着色器显示，仍有一次读回和一次上传。取帧耗时指获取图像和提交预处理的时间，画面包读取指直连收到包长后读完该帧的时间，不代表端到端时延。
+
+## 桌面功能
 
 - **局域网配对**。两台电脑都打开「局域网配对」。允许协助且中继在线时，每 3 秒在本地网络广播设备 ID、名称和系统（IPv4 UDP 39741），不广播验证码。选择「配对」后核对设备 ID、输入验证码，仍通过原有中继验证。找不到时可直接输入 ID。请只在可信网络中打开该页。
 - **SSH 工具**。输入已开通 SSH 的主机地址、用户名和端口（默认 22），用系统终端登录并核对指纹。端口映射仅将本机 127.0.0.1 的 TCP 端口转到 SSH 主机的 127.0.0.1 端口，需要已信任的主机和默认密钥或 SSH 代理。映射独立运行，不加载自定义 SSH 配置，收起到托盘后继续，点击「停止」或退出远联后结束。
@@ -46,7 +55,7 @@
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.11.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.11.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.11.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.12.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.12.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.12.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -98,7 +107,7 @@ yuanlian/
 │   │   ├── host.rs                 # 本机服务：注册/认证/审批/会话/采集调度
 │   │   ├── host_state.rs           # 运行状态、密码轮换、日志
 │   │   ├── host_config.rs          # config.json 读写与校验、自定义密码规则
-│   │   ├── host_capture.rs         # xcap 采屏 + JPEG 编码（长驻采集线程，最高 120 fps）
+│   │   ├── host_capture.rs         # 原生视频调度与 xcap / JPEG 兼容路径
 │   │   ├── host_input.rs           # enigo 键鼠/滚轮/文本注入
 │   │   ├── host_ops.rs             # 设置、换密码、审批、断开、重连操作
 │   │   ├── host_protocol.rs        # YLF1 帧编码、输入事件定义
@@ -430,10 +439,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.11.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.12.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.11.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.11.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.12.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.12.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -466,11 +475,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.11.0 \
+makensis -V2 -DVERSION=0.12.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.11.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.12.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -488,7 +497,7 @@ makensis -V2 -DVERSION=0.11.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.11.0 && git push origin v0.11.0
+git tag v0.12.0 && git push origin v0.12.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -506,7 +515,7 @@ git tag v0.11.0 && git push origin v0.11.0
 - **尚未包含的 OpenRemote 功能**：本项目保留「免注册、一个自托管中继」的轻量架构；OpenRemote 的多显示器拼接/单应用窗口、远程麦克风、隐私黑屏/解锁、账号云同步等能力目前**尚未实现**，是后续继续参考 OpenRemote 完善的方向；自定义固定验证码已支持。
 - **快捷键限制**：控制端直接采集窗口内键盘，比浏览器少一层拦截；但操作系统/桌面保留的快捷键仍可能被本机先处理（`Ctrl+Alt+Del`、`Cmd+Tab`、`Cmd+Space`、`Win+L` 等）。`Ctrl+Alt+F`（macOS 也支持 `Cmd+Option+F`）为本地全屏切换，`Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）为切换被控端下一块显示屏，均不会转发给被控端；控制中心/网络详情打开时暂停转发键鼠与文字。中文等字符请用「控制中心 → 工具 → 发送文字到远程」。
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
-- **硬件加速**：直连时双方均需有可用的 FFmpeg。Windows 被控端使用 NVIDIA NVENC，控制端使用 D3D11VA。macOS 两端使用 VideoToolbox。把可信的 `ffmpeg.exe`（macOS 为 `ffmpeg`）放在客户端可执行文件同目录，或通过 `YUANLIAN_FFMPEG` 指定绝对路径。macOS 也会检查 `/opt/homebrew/bin/ffmpeg` 和 `/usr/local/bin/ffmpeg`。设为 `off` 可停用硬件路径。缺少加速组件时使用直连 JPEG，H.264 中断时尝试直连 JPEG，直连失败后自动恢复中继。画质或显示器尺寸变更会重新协商，单次会话最多发出 8 次邀请。4K / 120 fps 为设置上限。
+- **硬件加速**：新版原生路径不依赖外部 FFmpeg。旧版 H.264 直连兼容模式需要双方有可用的 FFmpeg。Windows 被控端使用 NVIDIA NVENC，控制端使用 D3D11VA。macOS 两端使用 VideoToolbox。把可信的 `ffmpeg.exe`（macOS 为 `ffmpeg`）放在客户端可执行文件同目录，或通过 `YUANLIAN_FFMPEG` 指定绝对路径。macOS 也会检查 `/opt/homebrew/bin/ffmpeg` 和 `/usr/local/bin/ffmpeg`。设为 `off` 可停用硬件路径。缺少加速组件时使用直连 JPEG，H.264 中断时尝试直连 JPEG，直连失败后自动恢复中继。画质或显示器尺寸变更会重新协商，单次会话最多发出 8 次邀请。4K / 120 fps 为设置上限。
 - **分发**：Windows 已提供 NSIS 安装向导、macOS 已提供 DMG 拖拽安装与 PKG 安装器，但均为未做代码签名/公证的本地与 CI 构建：macOS 首次打开可能需在系统设置中允许，Windows SmartScreen 可能提示未知发布者；Windows 支持托盘，Mac 支持菜单栏图标，两端可检查私有更新。Linux 目前仅提供源码构建，未提供 deb/rpm/AppImage 安装包。
 - **桌面界面** 采用浅灰侧栏、白色内容区和常用设备卡片。Windows 使用右侧窗口按钮，远程会话在独立窗口中打开。
 - **Windows 真机验证**：Windows 安装包由 macOS 交叉编译与 CI 生成，本机无法启动 Windows 真机验证安装向导与声音采集/播放；Windows 音频的 WinMM 优先 / WASAPI 回退、采集重试与 `audio_status` 提示已通过交叉编译检查，macOS 端到端声音链路已实测，Windows 真机结果请以实际运行为准。
@@ -521,6 +530,7 @@ git tag v0.11.0 && git push origin v0.11.0
 **屏幕帧（本机服务 → 中继 → 协助方，二进制）**
 
 ```text
+[4B "YLV2"][u16 BE width][u16 BE height][u32 BE backend][u32 BE frameSeq][u32 BE captureUs][u32 BE encodeUs][H.264 Annex B access unit]
 [4B "YLF1"][u32 BE width][u32 BE height][u32 BE frameSeq][JPEG bytes...]
 ```
 

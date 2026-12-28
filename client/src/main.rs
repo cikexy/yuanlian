@@ -29,6 +29,8 @@ mod discovery;
 mod ssh;
 mod transfer;
 mod video;
+mod native;
+mod video_render;
 mod protocol;
 
 use std::process::ExitCode;
