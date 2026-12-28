@@ -23,14 +23,19 @@ static void check_import(CVPixelBufferRef frame) {
         glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        uint8_t *y=calloc(1920*1080,4);
-        GLenum before=glGetError();
-        glGetTexImage(GL_TEXTURE_RECTANGLE,0,GL_RGBA,GL_UNSIGNED_BYTE,y);
-        int a=y[(540*1920+48)*4],b=y[(540*1920+600)*4];
-        GLenum after=glGetError();
-        fprintf(stderr,"IOSurface check: before=%x after=%x light=%d dark=%d\n",before,after,a,b);
-        assert(after==GL_NO_ERROR && a>140 && b<100);
-        free(y);
+        GLuint fbo;
+        glGenFramebuffers(1,&fbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_RECTANGLE,textures[0],0);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        GLenum status=glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+        uint8_t a[4]={0},b[4]={0};
+        glReadPixels(48,540,1,1,GL_RGBA,GL_UNSIGNED_BYTE,a);
+        glReadPixels(600,540,1,1,GL_RGBA,GL_UNSIGNED_BYTE,b);
+        GLenum err=glGetError();
+        fprintf(stderr,"IOSurface check: fbo=%x error=%x light=%d dark=%d\n",status,err,a[0],b[0]);
+        assert(status==GL_FRAMEBUFFER_COMPLETE && !err && a[0]>140 && b[0]<100);
+        glDeleteFramebuffers(1,&fbo);
         yl_gl_end(binding);
         fprintf(stderr,"IOSurface texture pixels verified\n");
     } else fprintf(stderr,"IOSurface import unavailable, using NV12\n");
@@ -101,8 +106,8 @@ int main(void) {
             if(status>0) {
                 CVPixelBufferRef surface=yl_take_surface(decoder);
                 assert(surface && CVPixelBufferGetIOSurface(surface));
-                if(!i) check_import(surface);
                 assert(yl_surface_copy(surface,buf));
+                if(!i) check_import(surface);
                 assert(buf[(h/2)*w+i*30+48]>140);
                 yl_surface_release(surface);
                 decoded++;
