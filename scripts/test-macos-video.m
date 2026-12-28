@@ -3,6 +3,35 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void check_import(CVPixelBufferRef frame) {
+    CGLPixelFormatAttribute attrs[]={kCGLPFAOpenGLProfile,
+        (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,(CGLPixelFormatAttribute)0};
+    CGLPixelFormatObj fmt=NULL;
+    CGLContextObj ctx=NULL;
+    GLint count=0;
+    if(CGLChoosePixelFormat(attrs,&fmt,&count)!=kCGLNoError || !fmt) return;
+    CGLError err=CGLCreateContext(fmt,NULL,&ctx);
+    CGLReleasePixelFormat(fmt);
+    if(err!=kCGLNoError || !ctx) return;
+    assert(CGLSetCurrentContext(ctx)==kCGLNoError);
+    GLuint textures[2];glGenTextures(2,textures);
+    YLBinding *binding=NULL;
+    if(yl_gl_begin(&binding,frame,textures[0],textures[1],1)) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_RECTANGLE,textures[0]);
+        uint8_t *y=malloc(1920*1080);
+        glGetTexImage(GL_TEXTURE_RECTANGLE,0,GL_RED,GL_UNSIGNED_BYTE,y);
+        assert(glGetError()==GL_NO_ERROR && y[540*1920+48]>140 && y[540*1920+600]<100);
+        free(y);
+        yl_gl_end(binding);
+        fprintf(stderr,"IOSurface texture pixels verified\n");
+    } else fprintf(stderr,"IOSurface import unavailable, using NV12\n");
+    yl_gl_close(binding);
+    glDeleteTextures(2,textures);
+    CGLSetCurrentContext(NULL);
+    CGLReleaseContext(ctx);
+}
+
 int main(void) {
     @autoreleasepool {
         VTCompressionSessionRef encoder=NULL;
@@ -64,6 +93,7 @@ int main(void) {
             if(status>0) {
                 CVPixelBufferRef surface=yl_take_surface(decoder);
                 assert(surface && CVPixelBufferGetIOSurface(surface));
+                if(!i) check_import(surface);
                 assert(yl_surface_copy(surface,buf));
                 assert(buf[(h/2)*w+i*30+48]>140);
                 yl_surface_release(surface);
