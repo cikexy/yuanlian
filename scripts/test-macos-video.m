@@ -19,9 +19,17 @@ static void check_import(CVPixelBufferRef frame) {
     if(yl_gl_begin(&binding,frame,textures[0],textures[1],1)) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_RECTANGLE,textures[0]);
-        uint8_t *y=malloc(1920*1080);
-        glGetTexImage(GL_TEXTURE_RECTANGLE,0,GL_RED,GL_UNSIGNED_BYTE,y);
-        assert(glGetError()==GL_NO_ERROR && y[540*1920+48]>140 && y[540*1920+600]<100);
+        glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_RECTANGLE,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        uint8_t *y=calloc(1920*1080,4);
+        GLenum before=glGetError();
+        glGetTexImage(GL_TEXTURE_RECTANGLE,0,GL_RGBA,GL_UNSIGNED_BYTE,y);
+        int a=y[(540*1920+48)*4],b=y[(540*1920+600)*4];
+        GLenum after=glGetError();
+        fprintf(stderr,"IOSurface check: before=%x after=%x light=%d dark=%d\n",before,after,a,b);
+        assert(after==GL_NO_ERROR && a>140 && b<100);
         free(y);
         yl_gl_end(binding);
         fprintf(stderr,"IOSurface texture pixels verified\n");
