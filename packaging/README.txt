@@ -1,4 +1,4 @@
-远联 桌面客户端使用说明（v0.12.0）
+远联 桌面客户端使用说明（v0.12.5）
 ==========================================
 
 远联只需要一个统一的客户端：两台电脑安装同一个程序。
@@ -6,6 +6,10 @@
 无需注册或登录，只需一台部署了 server 的中继服务器。
 
 视频优化
+- v0.12.5 支持多网卡局域网画面直连。两端升级后，即使中继在本机或通过 IPv6 连接，也会尝试可用的局域网 IPv4 地址。尝试失败时继续使用中继。
+- Mac 由 ScreenCaptureKit 唤醒编码线程，静止画面会降低帧率。Windows 为硬解补充帧边界和关键帧标记。信号面板分别显示每秒进入解码器和提交显示的帧数，硬解切换到软解时提示原因。
+- v0.12.4 的 Windows 客户端在硬解启动失败时，使用内置的 OpenH264 回放起始视频包。点击信号图标查看实际解码方式。调试时可设置环境变量 YUANLIAN_FORCE_OPENH264=1 直接使用 OpenH264。
+- v0.12.3 支持分开发送 H.264 参数和关键帧，硬解启动没有输出时可重用起始帧切换到系统软解。v0.12.2 在 H.264 缺帧后等待下一张独立关键帧并恢复播放。硬件解码出错时先尝试系统 H.264 软解。v0.12.1 调整中继视频的启动缓冲，避免解码器刚启动时因短时积压切回 JPEG。点击信号图标可查看直连状态及视频回退提示。对方版本与采集失败原因需要被控端也使用 v0.12.1 或更新版本。中继可继续使用 v0.12.0。
 - Windows 先用 DXGI 取得桌面纹理，由 D3D11 缩放、转换颜色，优先使用 NVIDIA NVENC，其他受支持的驱动可使用系统硬件编码器。Windows 接收端使用 Media Foundation 与 D3D11 解码。
 - macOS 12.3 及以上接入 ScreenCaptureKit 和 VideoToolbox。被控端需允许屏幕录制。采集与编码所需的权限或硬件不可用时，尝试原有兼容路径。
 - 新版先发送一张宽度不超过 1280 像素的预览，再切换到设定画质。点击远程窗口的信号图标可看连接到首帧、取帧、编码和解码耗时，以及实际使用的视频模式。
@@ -26,7 +30,7 @@
 
 二、安装客户端
   Windows（x64）：
-    双击 YuanLian-Setup-0.12.0-x64.exe 运行安装向导。默认安装到当前用户的
+    双击 YuanLian-Setup-0.12.5-x64.exe 运行安装向导。默认安装到当前用户的
     %LOCALAPPDATA%\Programs\YuanLian，不需要管理员权限；可选择创建桌面快捷方式、
     随 Windows 自动启动；安装完成后可从开始菜单「远联」或桌面快捷方式启动。
     在「设置 → 应用 → 已安装的应用」中可卸载（卸载不会删除设置、设备列表与记住的验证码）。
@@ -39,8 +43,8 @@
 
   macOS（Intel + Apple Silicon 通用）：
     关闭主窗口后远联仍会运行。点击菜单栏的远联图标可以打开窗口、查看设置或选择「退出远联」。
-    打开 YuanLian-0.12.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
-    或双击 YuanLian-0.12.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
+    打开 YuanLian-0.12.5-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
+    或双击 YuanLian-0.12.5-macos-universal.pkg 按安装器向导安装到「应用程序」。
     首次打开若提示无法验证开发者，请右键点击 App 选择「打开」，或在
     「系统设置 → 隐私与安全性」中点击「仍要打开」。
     yuanlian-macos-universal.zip 是直接解压得到 远联.app 的压缩包。
@@ -190,3 +194,40 @@
 协助方本机记住的验证码明文保存在 history.json（Unix 权限 0600，不加密、不上传服务端）；
 公用电脑请及时在「我的设备」移除设备。客户端与服务端日志都不会记录密码、验证码、
 剪贴板内容或画面内容。
+
+Windows OpenH264 notices (BSD-2-Clause)
+openh264 and openh264-sys2 v0.9.10, Copyright (c) Ralf Biedert
+OpenH264 core
+Copyright (c) 2013, Cisco Systems
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+if-addrs 0.16.0 (MIT)
+Copyright 2018 MaidSafe.net limited.
+Copyright 2020 messense
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

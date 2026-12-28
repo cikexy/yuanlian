@@ -240,7 +240,6 @@ impl SessionWindow {
 
     pub(super) fn apply_frame(&mut self, ctx: &Context, frame: Arc<FrameImage>) {
         self.first_frame_ms.get_or_insert_with(|| self.connect_started.elapsed().as_millis() as u64);
-        if self.fps_frames == 0 { self.fps_window_start = Instant::now(); }
         self.fps_frames = self.fps_frames.saturating_add(1);
         self.renderer.picture = None;
         let image = if let Some(p) = &frame.native {

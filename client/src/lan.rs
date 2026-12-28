@@ -2,6 +2,7 @@
 //! The relay remains the authority for pairing, input, and disconnect.
 use crate::{host_state::HostState, video};
 use anyhow::{Result, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
@@ -50,24 +51,102 @@ struct Offer {
     #[serde(default)]
     native: bool,
     address: SocketAddrV4,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternates: Vec<SocketAddrV4>,
     certificate: Vec<u8>,
     token: [u8; 32],
 }
 
-fn neighbors(local: Ipv4Addr, remote: Ipv4Addr) -> bool {
-    local.is_private()
-        && remote.is_private()
-        && local != remote
-        && local.octets()[..3] == remote.octets()[..3]
-        && !matches!(remote.octets()[3], 0 | 255)
+const MAX_PATHS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Network {
+    ip: Ipv4Addr,
+    prefix: u8,
+}
+
+impl Network {
+    fn contains(self, remote: Ipv4Addr) -> bool {
+        #[cfg(test)]
+        if self.ip == Ipv4Addr::LOCALHOST && remote == self.ip {
+            return true;
+        }
+        if !self.ip.is_private()
+            || !remote.is_private()
+            || self.ip == remote
+            || !(1..=30).contains(&self.prefix)
+        {
+            return false;
+        }
+        // Do not broaden to the entire private address space on a /8 adapter.
+        let mask = u32::MAX << (32 - self.prefix);
+        let peer = u32::from(remote);
+        let diff = u32::from(self.ip) ^ peer;
+        diff <= 0xffff && diff & mask == 0 && peer & !mask != 0 && peer & !mask != !mask
+    }
+}
+
+fn prioritize(preferred: IpAddr, mut nets: Vec<Network>) -> Vec<Network> {
+    nets.retain(|n| n.ip.is_private() && (1..=30).contains(&n.prefix));
+    nets.sort_by_key(|n| {
+        (
+            IpAddr::V4(n.ip) != preferred.to_canonical(),
+            std::cmp::Reverse(n.prefix),
+        )
+    });
+    nets
+}
+
+fn networks(preferred: IpAddr) -> Vec<Network> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return vec![];
+    };
+    let nets = interfaces
+        .into_iter()
+        .filter(|i| i.is_oper_up() && !i.is_p2p)
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) => Some(Network {
+                ip: a.ip,
+                prefix: a.prefixlen,
+            }),
+            _ => None,
+        })
+        .collect();
+    prioritize(preferred, nets)
+}
+
+fn paths(offer: &Offer, nets: &[Network]) -> Vec<(Ipv4Addr, SocketAddrV4)> {
+    let mut paths = Vec::new();
+    for addr in std::iter::once(&offer.address)
+        .chain(&offer.alternates)
+        .take(MAX_PATHS)
+    {
+        if addr.port() < 1024 || (!cfg!(test) && nets.iter().any(|n| n.ip == *addr.ip())) {
+            continue;
+        }
+        if let Some(local) = nets.iter().find(|n| n.contains(*addr.ip())) {
+            let path = (local.ip, *addr);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
 }
 
 impl Host {
+    fn report_lan(&self, reason: &str) {
+        let status =
+            serde_json::json!({"type":"video_status","requestId":self.request,"lan":reason});
+        let _ = self
+            .control
+            .try_send(Message::Text(status.to_string().into()));
+    }
+
     pub async fn serve(self, frames: Frames, state: Arc<HostState>, route: crate::native::Route) {
-        let IpAddr::V4(local) = self.local_ip else {
-            return;
-        };
-        if !local.is_private() {
+        let locals = networks(self.local_ip);
+        if locals.is_empty() {
+            self.report_lan("not_private");
             return;
         }
         let mut allow_hardware = true;
@@ -75,11 +154,19 @@ impl Host {
         // Refresh the offer after a resolution change. Never loop on a broken
         // device or network. No subscriber during setup means JPEG via relay.
         for _ in 0..8 {
-            let Ok(Ok((mut socket, hardware))) =
-                timeout(HANDSHAKE, self.accept(local, native)).await
-            else {
-                return;
-            };
+            let (mut socket, hardware) =
+                match timeout(HANDSHAKE, self.accept(&locals, native)).await {
+                    Ok(Ok(connection)) => connection,
+                    Ok(Err(error)) => {
+                        state.log("info", format!("直连未建立：{error}"));
+                        self.report_lan("setup_failed");
+                        return;
+                    }
+                    Err(_) => {
+                        self.report_lan("timeout");
+                        return;
+                    }
+                };
             if hardware == 2 && native {
                 native = false; // Never retry the same failing backend within a session.
                 let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
@@ -130,11 +217,24 @@ impl Host {
 
     async fn accept(
         &self,
-        local: Ipv4Addr,
+        locals: &[Network],
         native: bool,
     ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, u8)> {
-        let listener = TcpListener::bind((local, 0)).await?;
-        let address = SocketAddrV4::new(local, listener.local_addr()?.port());
+        let mut listeners = Vec::new();
+        let mut addresses = Vec::new();
+        for &net in locals {
+            if addresses.iter().any(|a: &SocketAddrV4| *a.ip() == net.ip) {
+                continue;
+            }
+            if let Ok(listener) = TcpListener::bind((net.ip, 0)).await {
+                addresses.push(SocketAddrV4::new(net.ip, listener.local_addr()?.port()));
+                listeners.push((net, listener));
+                if listeners.len() == MAX_PATHS {
+                    break;
+                }
+            }
+        }
+        ensure!(!listeners.is_empty(), "no LAN listener");
         let rcgen::CertifiedKey { cert, key_pair } =
             rcgen::generate_simple_self_signed(vec![NAME.to_owned()])?;
         let config = ServerConfig::builder_with_provider(Arc::new(
@@ -148,7 +248,8 @@ impl Host {
         )?;
         let offer = Offer {
             native,
-            address,
+            address: addresses.remove(0),
+            alternates: addresses,
             certificate: cert.der().to_vec(),
             token: rand::random(),
         };
@@ -156,18 +257,30 @@ impl Host {
             serde_json::json!({"type":"lan_video","requestId":self.request,"offer":offer});
         self.control
             .try_send(Message::Text(message.to_string().into()))?;
-        let (socket, peer) = listener.accept().await?;
-        ensure!(
-            matches!(peer.ip(),IpAddr::V4(ip) if neighbors(local,ip) || (cfg!(test) && ip.is_loopback() && local.is_loopback()))
-        );
-        socket.set_nodelay(true)?;
-        let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
-        let mut token = [0; 32];
-        stream.read_exact(&mut token).await?;
-        ensure!(offer.token == token);
-        let hardware = stream.read_u8().await?;
-        ensure!(hardware <= 1 || (hardware == 2 && native));
-        Ok((stream, hardware))
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let mut attempts = FuturesUnordered::new();
+        for (net, listener) in listeners {
+            let acceptor = acceptor.clone();
+            let expected = offer.token;
+            attempts.push(async move {
+                let (socket, peer) = listener.accept().await?;
+                ensure!(matches!(peer.ip(), IpAddr::V4(ip) if net.contains(ip)));
+                socket.set_nodelay(true)?;
+                let mut stream = acceptor.accept(socket).await?;
+                let mut token = [0; 32];
+                stream.read_exact(&mut token).await?;
+                ensure!(expected == token);
+                let hardware = stream.read_u8().await?;
+                ensure!(hardware <= 1 || (hardware == 2 && native));
+                Ok::<_, anyhow::Error>((stream, hardware))
+            });
+        }
+        while let Some(result) = attempts.next().await {
+            if result.is_ok() {
+                return result;
+            }
+        }
+        bail!("LAN authentication failed")
     }
 }
 
@@ -194,7 +307,13 @@ async fn send_jpeg(
     }
 }
 
-async fn connect(offer: Offer, hardware: u8) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+async fn connect_on(
+    offer: Offer,
+    hardware: u8,
+    nets: &[Network],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let paths = paths(&offer, nets);
+    ensure!(!paths.is_empty(), "different subnet");
     ensure!(offer.certificate.len() <= 2048);
     let mut roots = RootCertStore::empty();
     roots.add(offer.certificate.clone().into())?;
@@ -204,23 +323,38 @@ async fn connect(offer: Offer, hardware: u8) -> Result<tokio_rustls::client::Tls
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let socket = TcpStream::connect(offer.address).await?;
-    socket.set_nodelay(true)?;
-    let mut stream = TlsConnector::from(Arc::new(config))
-        .connect(NAME.try_into()?, socket)
-        .await?;
-    ensure!(
-        stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .is_some_and(|c| c.as_ref() == offer.certificate)
-    );
-    stream.write_all(&offer.token).await?;
-    stream.write_u8(hardware).await?;
-    stream.flush().await?;
-    Ok(stream)
+    let connector = TlsConnector::from(Arc::new(config));
+    let mut attempts = FuturesUnordered::new();
+    for (ip, addr) in paths {
+        let connector = connector.clone();
+        let cert = &offer.certificate;
+        attempts.push(async move {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind((ip, 0).into())?;
+            let socket = socket.connect(addr.into()).await?;
+            socket.set_nodelay(true)?;
+            let stream = connector.connect(NAME.try_into()?, socket).await?;
+            ensure!(
+                stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .is_some_and(|c| c.as_ref() == cert.as_slice())
+            );
+            Ok::<_, anyhow::Error>(stream)
+        });
+    }
+    // Only the winning, certificate-verified path receives the session token.
+    while let Some(result) = attempts.next().await {
+        if let Ok(mut stream) = result {
+            stream.write_all(&offer.token).await?;
+            stream.write_u8(hardware).await?;
+            stream.flush().await?;
+            return Ok(stream);
+        }
+    }
+    bail!("no verified LAN path")
 }
 
 pub async fn receive(
@@ -230,15 +364,17 @@ pub async fn receive(
     native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
     let offer: Offer = serde_json::from_value(value)?;
-    ensure!(offer.address.port() >= 1024);
-    ensure!(matches!(local,IpAddr::V4(ip) if neighbors(ip,*offer.address.ip())));
+    let locals = networks(local);
+    ensure!(!locals.is_empty(), "no local network");
     let decoder = video::decoder();
     let mode = if offer.native && crate::native::enabled() {
         2
     } else {
         decoder.is_some() as u8
     };
-    let stream = timeout(HANDSHAKE, connect(offer, mode)).await??;
+    let stream = timeout(HANDSHAKE, connect_on(offer, mode, &locals))
+        .await
+        .map_err(|_| anyhow::anyhow!("LAN timeout"))??;
     if mode != 2 {
         return receive_stream(stream, decoder, display).await;
     }
@@ -250,7 +386,7 @@ async fn receive_native(
     mut native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
     ensure!(timeout(HANDSHAKE, stream.read_u8()).await?? == 2);
-    let (input, mut frames) = crate::native::worker();
+    let (input, mut frames) = crate::native::worker(true);
     let read = async {
         loop {
             let len = timeout(HANDSHAKE, stream.read_u32()).await?? as usize;
@@ -262,7 +398,7 @@ async fn receive_native(
             let start = std::time::Instant::now();
             timeout(HANDSHAKE, stream.read_exact(&mut packet)).await??;
             let elapsed = start.elapsed().as_micros() as u32;
-            timeout(HANDSHAKE, input.send((packet, Some(elapsed)))).await??;
+            timeout(HANDSHAKE, input.direct(packet, elapsed)).await??;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -345,10 +481,47 @@ async fn receive_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LOOPBACK: Network = Network {
+        ip: Ipv4Addr::LOCALHOST,
+        prefix: 8,
+    };
+    async fn connect(offer: Offer, mode: u8) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        connect_on(offer, mode, &[LOOPBACK]).await
+    }
+    #[test]
+    fn relay_route_does_not_hide_private_interfaces() {
+        let a = Network {
+            ip: Ipv4Addr::new(10, 10, 10, 25),
+            prefix: 23,
+        };
+        let b = Network {
+            ip: Ipv4Addr::new(192, 168, 1, 5),
+            prefix: 25,
+        };
+        assert_eq!(prioritize(LOOPBACK.ip.into(), vec![LOOPBACK, a]), vec![a]);
+        assert_eq!(prioritize(b.ip.into(), vec![a, b]), vec![b, a]);
+        assert!(a.contains(Ipv4Addr::new(10, 10, 11, 25)));
+        assert!(!a.contains(Ipv4Addr::new(10, 10, 11, 255)));
+        assert!(!b.contains(Ipv4Addr::new(192, 168, 1, 128)));
+        assert!(!b.contains(Ipv4Addr::new(192, 168, 1, 127)));
+        let good = SocketAddrV4::new(Ipv4Addr::new(10, 10, 11, 25), 60123);
+        let offer = Offer {
+            native: true,
+            address: SocketAddrV4::new(b.ip, 60123),
+            alternates: vec![SocketAddrV4::new(*good.ip(), 22), good, good],
+            certificate: vec![],
+            token: [0; 32],
+        };
+        assert_eq!(paths(&offer, &[a, b]), vec![(a.ip, good)]);
+    }
     #[test]
     fn offers_stay_on_the_local_private_network() {
         let local = Ipv4Addr::new(10, 10, 10, 25);
-        assert!(neighbors(local, Ipv4Addr::new(10, 10, 10, 24)));
+        let net = Network {
+            ip: local,
+            prefix: 24,
+        };
+        assert!(net.contains(Ipv4Addr::new(10, 10, 10, 24)));
         for target in [
             local,
             Ipv4Addr::LOCALHOST,
@@ -356,7 +529,7 @@ mod tests {
             Ipv4Addr::new(10, 10, 10, 255),
             Ipv4Addr::new(8, 8, 8, 8),
         ] {
-            assert!(!neighbors(local, target));
+            assert!(!net.contains(target));
         }
     }
     #[tokio::test]
@@ -394,7 +567,7 @@ mod tests {
             request: "test".into(),
             local_ip: Ipv4Addr::LOCALHOST.into(),
         };
-        let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, false).await });
+        let task = tokio::spawn(async move { host.accept(&[LOOPBACK], false).await });
         let msg = rx.recv().await.unwrap();
         let value: serde_json::Value = serde_json::from_str(msg.to_text().unwrap())?;
         let mut client = connect(serde_json::from_value(value["offer"].clone())?, 1).await?;
@@ -463,7 +636,7 @@ mod tests {
             request: "local-test".into(),
             local_ip: Ipv4Addr::LOCALHOST.into(),
         };
-        let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, true).await });
+        let task = tokio::spawn(async move { host.accept(&[LOOPBACK], true).await });
         let msg = rx.recv().await.unwrap();
         let value: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
         let offer: Offer = serde_json::from_value(value["offer"].clone())?;
@@ -503,6 +676,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_alternate_wins_while_primary_stalls() -> Result<()> {
+        let (control, mut rx) = mpsc::channel(1);
+        let host = Host {
+            local_ip: LOOPBACK.ip.into(),
+            control,
+            request: "race".into(),
+        };
+        let task = tokio::spawn(async move { host.accept(&[LOOPBACK], true).await });
+        let msg = rx.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+        let mut offer: Offer = serde_json::from_value(value["offer"].clone())?;
+        assert!(offer.alternates.is_empty());
+        let stalled = TcpListener::bind((LOOPBACK.ip, 0)).await?;
+        offer.alternates.push(offer.address);
+        offer.address = SocketAddrV4::new(LOOPBACK.ip, stalled.local_addr()?.port());
+        let _client = timeout(HANDSHAKE, connect(offer, 2)).await??;
+        assert_eq!(timeout(HANDSHAKE, task).await???.1, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paired_stream_requires_session_token() {
         for valid in [false, true] {
             let (control, mut rx) = mpsc::channel(1);
@@ -511,7 +705,7 @@ mod tests {
                 request: "test".into(),
                 local_ip: Ipv4Addr::LOCALHOST.into(),
             };
-            let task = tokio::spawn(async move { host.accept(Ipv4Addr::LOCALHOST, false).await });
+            let task = tokio::spawn(async move { host.accept(&[LOOPBACK], false).await });
             let msg = rx.recv().await.unwrap();
             let value: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
             let mut offer: Offer = serde_json::from_value(value["offer"].clone()).unwrap();

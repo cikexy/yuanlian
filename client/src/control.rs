@@ -36,6 +36,9 @@ pub struct Shared {
     pub repaint: Option<(egui::Context,egui::ViewportId)>,
     pub files: Option<crate::transfer::Endpoint>,
     pub lan_video: bool,
+    pub lan_note: Option<&'static str>,
+    pub codec_note: Option<String>,
+    pub host_version: Option<String>,
     pub status: Status,
     pub attempt: u64,
     pub frame: Option<Arc<FrameImage>>,
@@ -71,6 +74,9 @@ pub fn new_state() -> State {
         repaint: None,
         files: None,
         lan_video: false,
+        lan_note: None,
+        codec_note: None,
+        host_version: None,
         status: Status::Idle,
         attempt: 0,
         frame: None,
@@ -170,6 +176,9 @@ pub fn connect(
         guard.recv_bytes = 0;
         guard.video_packets = 0;
         guard.lan_video = false;
+        guard.lan_note = None;
+        guard.codec_note = None;
+        guard.host_version = None;
         guard.video_error = None;
         guard.frame_latency_ms = None;
         guard.monitor_index = 0;
@@ -379,7 +388,8 @@ async fn run_attempt(
     let mut relay_native=false;
     let mut hw_input:Option<crate::native::Input>=None;
     let mut hw_output=tokio::sync::watch::channel(None).1;
-    let fallback=||{
+    let fallback=|reason: &str|{
+        update(&shared, attempt, |s| s.codec_note = Some(reason.to_owned()));
         let msg=json!({"type":"control","action":"video_fallback"});
         let _=out_tx.send(Message::Text(msg.to_string().into()));
     };
@@ -399,9 +409,8 @@ async fn run_attempt(
         tokio::select! {
             result=hw_output.changed(), if hw_input.is_some()=> {
                 if result.is_err() {
-                    hw_input=None;
+                    if let Some(input)=hw_input.take() {fallback(input.failure());}
                     relay_native=false;
-                    fallback();
                 } else if let Some(p)=hw_output.borrow_and_update().clone(){
                     show_native(&shared,attempt,p,false);
                 }
@@ -532,19 +541,18 @@ async fn run_attempt(
                                 }
                             }
                         } else {
-                            // H.264 depends on preceding frames. A gap or sustained overload
-                            // must switch the sender back to independent JPEG frames.
+                            // Decoder handles gaps by resuming on the next IDR.
                             if bytes.starts_with(crate::native::MAGIC) {
                                 if !relay_native || lock(&shared).lan_video {continue;}
                                 let input=hw_input.get_or_insert_with(||{
-                                    let (tx,rx)=crate::native::worker();
+                                    let (tx,rx)=crate::native::worker(false);
                                     hw_output=rx;
                                     tx
                                 });
-                                if bytes.len()>crate::native::LIMIT || input.try_send((bytes.to_vec(),None)).is_err(){
+                                if let Err(reason) = input.relay(&bytes) {
+                                    fallback(if reason == "H.264 解码中断" {input.failure()} else {reason});
                                     relay_native=false;
                                     hw_input=None;
-                                    fallback();
                                 }
                                 continue;
                             }
@@ -612,6 +620,16 @@ async fn run_attempt(
                                 }
                                 update(&shared, attempt, |s| {
                                     s.files = files.as_ref().map(|f| f.0.clone());
+                                    s.codec_note = Some((if !crate::native::enabled() {
+                                        "本机硬解未启用"
+                                    } else if value["nativeVideo"].is_null() {
+                                        "中继未报告 H.264 支持"
+                                    } else if !relay_native {
+                                        "对方未启用原生视频"
+                                    } else {
+                                        "已协商，等待 H.264"
+                                    }).to_owned());
+                                    s.lan_note = Some("未收到直连邀请");
                                     s.status = Status::Connected { peer_name, platform };
                                     s.rtt_ms = None;
                                     s.audio_active = false;
@@ -639,9 +657,29 @@ async fn run_attempt(
                                 && request_id.as_deref() == value["requestId"].as_str() => {
                                 if let Some(channel) = &files { channel.receive(&mut value); }
                             }
+                            "video_status" if connected && request_id.is_some()
+                                && request_id.as_deref() == value["requestId"].as_str() => {
+                                update(&shared, attempt, |s| {
+                                    if let Some(v) = value["version"].as_str().filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
+                                        s.host_version = Some(v.to_owned());
+                                    }
+                                    if let Some(note) = crate::native::status_label(&value["reason"]) {
+                                        s.codec_note = Some(note.to_owned());
+                                    }
+                                    if s.lan_note == Some("未收到直连邀请") {
+                                        s.lan_note = match value["lan"].as_str() {
+                                            Some("ipv6") => Some("对方使用 IPv6 连接中继"),
+                                            Some("not_private") => Some("对方未使用内网 IPv4"),
+                                            Some("setup_failed") => Some("对方直连初始化失败"),
+                                            Some("timeout") => Some("对方等待直连超时"),
+                                            _ => s.lan_note,
+                                        };
+                                    }
+                                });
+                            }
                             "lan_video" if connected && offers < 8 && request_id.is_some()
                                 && request_id.as_deref() == value["requestId"].as_str() => {
-                                let Some(ip) = local_ip else {continue;};
+                                let ip = local_ip.unwrap_or([0;4].into());
                                 offers += 1;
                                 if let Some(mut previous) = lan_task.take() {
                                     previous.0.abort();
@@ -650,8 +688,9 @@ async fn run_attempt(
                                 }
                                 let session = shared.clone();
                                 let offer = value["offer"].clone();
+                                update(&shared,attempt,|s|s.lan_note=Some("正在尝试直连"));
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
-                                    let _ = crate::lan::receive(ip, offer, |decoded| {
+                                    let result = crate::lan::receive(ip, offer, |decoded| {
                                         let (width, height) = decoded.image.dimensions();
                                         let image = Arc::new(FrameImage {native:None,width, height, rgba: decoded.image.into_raw()});
                                         update(&session, attempt, |s| {
@@ -665,7 +704,21 @@ async fn run_attempt(
                                             s.video_error = None;
                                         });
                                     }, |p|show_native(&session,attempt,p,true)).await;
-                                    update(&session, attempt, |s| s.lan_video = false);
+                                    update(&session, attempt, |s| {
+                                        s.lan_note = Some(if s.lan_video {
+                                            "直连已断开"
+                                        } else {
+                                            match result.err().map(|e| e.to_string()).as_deref() {
+                                                Some("no local network") => "本机无可用内网 IPv4",
+                                                Some("different subnet") => "没有共同的局域网网段",
+                                                Some("no verified LAN path") => "连接或证书验证失败",
+                                                Some("LAN timeout") => "直连握手超时",
+                                                Some("hardware decode stopped") => "直连硬解中断",
+                                                _ => "直连未建立",
+                                            }
+                                        });
+                                        s.lan_video = false;
+                                    });
                                 })));
                             }
                             "pong" => {
@@ -942,6 +995,32 @@ mod tests {
             None,
         );
         (state, conn)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn video_status_belongs_to_the_active_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type":"requesting","requestId":"current"}).to_string().into())).await.unwrap();
+            let _auth = next_text(&mut ws).await;
+            for msg in [
+                json!({"type":"connected","requestId":"current","nativeVideo":true}),
+                json!({"type":"video_status","requestId":"old","lan":"ipv6","version":"0.0.1"}),
+                json!({"type":"video_status","requestId":"current","lan":"not_private","version":"0.12.2","reason":"capture"}),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+            drain_until_close(&mut ws).await;
+        });
+        let (state, conn) = connect_test(addr, "pw").await;
+        wait_until(&state, "host diagnostics", |s| s.host_version.as_deref()==Some("0.12.2")).await;
+        assert_eq!(lock(&state).lan_note, Some("对方未使用内网 IPv4"));
+        assert_eq!(lock(&state).codec_note.as_deref(), Some("对方原生采集超时"));
+        let _ = conn.tx.send(Command::Disconnect);
+        server.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

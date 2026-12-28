@@ -184,8 +184,18 @@ pub async fn run_capture(
     // Windows) and avoids per-frame spawn_blocking overhead at 60–120 fps.
     let direct = tokio::sync::watch::Sender::new(None);
     let (route, native_rx) = tokio::sync::watch::channel(None);
+    let control = offer.control.clone();
+    let request = offer.request.clone();
+    let report = move |reason: &str| {
+        let status = serde_json::json!({
+            "type": "video_status", "requestId": request,
+            "version": env!("CARGO_PKG_VERSION"), "reason": reason,
+        });
+        let _ = control.try_send(Message::Text(status.to_string().into()));
+    };
+    report("starting");
     let connection = offer.serve(direct.clone(), state.clone(), route);
-    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native)));
+    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native), report));
     tokio::select! {
         _ = &mut capture => {}
         _ = connection => { let _ = capture.await; }
@@ -216,6 +226,7 @@ fn capture_loop(
     visible: Arc<AtomicBool>,
     direct: crate::lan::Frames,
     mut pipeline: crate::native::Pipeline,
+    report: impl Fn(&str),
 ) {
     let selected = state.config_snapshot().monitor;
     let mut monitor = match resolve_monitor(selected) {
@@ -258,11 +269,18 @@ fn capture_loop(
                     |bytes| tx.try_send(Message::Binary(bytes.into())).is_ok(),
                     |n| state.record_frame(n)) {
                     Ok(true) => {
-                        let wait = Duration::from_secs_f64(1.0 / fps as f64).saturating_sub(frame_started.elapsed());
-                        sleep_interruptible(wait, &stop);
+                        // ScreenCaptureKit already limits the frame rate and
+                        // wakes the encoder as soon as a new surface arrives.
+                        if !cfg!(target_os = "macos") {
+                            let wait = Duration::from_secs_f64(1.0 / fps as f64).saturating_sub(frame_started.elapsed());
+                            sleep_interruptible(wait, &stop);
+                        }
                         continue;
                     }
-                    Err(e) => state.log("warn", format!("原生视频已回退：{e}")),
+                    Err(e) => {
+                        report(crate::native::failure_code(&e));
+                        state.log("warn", format!("原生视频已回退：{e}"));
+                    }
                     Ok(false) => {}
                 }
             }

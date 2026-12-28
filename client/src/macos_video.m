@@ -17,9 +17,10 @@ API_AVAILABLE(macos(12.3))
 @public
     CVPixelBufferRef latest;
     VTCompressionSessionRef encoder;
-    uint64_t last,seq;
+    uint64_t last,seq,lastKey;
     uint32_t fps;
     BOOL fresh;
+    dispatch_semaphore_t frameReady;
 }
 @property(nonatomic,strong) SCStream *stream;
 @property(nonatomic,strong) NSMutableData *packet;
@@ -34,7 +35,10 @@ API_AVAILABLE(macos(12.3))
     @synchronized(self) {
         if(latest) CVPixelBufferRelease(latest);
         latest=CVPixelBufferRetain(image);
-        fresh=YES;
+        if(!fresh) {
+            fresh=YES;
+            dispatch_semaphore_signal(frameReady);
+        }
     }
 }
 - (void)dealloc {
@@ -49,27 +53,46 @@ static void compressed(void *ref,void *ctx,OSStatus status,VTEncodeInfoFlags fla
         NSMutableData *packet=(__bridge NSMutableData *)ctx;
         CMFormatDescriptionRef fmt=CMSampleBufferGetFormatDescription(sample);
         const uint8_t *param;size_t size,count;int length;
-        if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,0,&param,&size,&count,&length) || length!=4) return;
-        NSArray *atts=(__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,false);
-        if(!atts.count || ![atts.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue]){
-            for(size_t i=0;i<count;i++){
-                if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,i,&param,&size,NULL,NULL)) return;
-                appendNAL(packet,param,size);
-            }
-        }
+        if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,0,&param,&size,&count,&length) ||
+           (length!=1 && length!=2 && length!=4)) return;
         CMBlockBufferRef block=CMSampleBufferGetDataBuffer(sample);
         if(!block) return;
         size_t n=CMBlockBufferGetDataLength(block);
         NSMutableData *raw=[NSMutableData dataWithLength:n];
         if(CMBlockBufferCopyDataBytes(block,0,n,raw.mutableBytes)) return;
         const uint8_t *p=raw.bytes;
-        while(n>=4){
-            uint32_t len;
-            memcpy(&len,p,4);len=CFSwapInt32BigToHost(len);
-            if(!len || len>n-4){[packet setLength:0];return;}
-            appendNAL(packet,p+4,len);
-            p+=4+len;n-=4+len;
+        BOOL picture=NO,idr=NO;
+        NSUInteger headerOffset=0;
+        while(n>=(size_t)length){
+            uint32_t len=0;
+            for(int j=0;j<length;j++) len=(len<<8)|p[j];
+            p+=length;n-=length;
+            if(!len || len>n){[packet setLength:0];return;}
+            uint8_t type=p[0]&31;
+            // The sync attachment alone cannot guarantee an IDR with headers.
+            if(type==5 && !idr){
+                BOOL sps=NO,pps=NO;
+                NSMutableData *headers=[NSMutableData data];
+                for(size_t i=0;i<count;i++){
+                    if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,i,&param,&size,NULL,NULL) || !size){
+                        [packet setLength:0];return;
+                    }
+                    if((param[0]&31)==7) sps=YES;
+                    if((param[0]&31)==8) pps=YES;
+                    appendNAL(headers,param,size);
+                }
+                if(!sps || !pps){[packet setLength:0];return;}
+                // Parameter sets must precede any SEI referencing them.
+                [packet replaceBytesInRange:NSMakeRange(headerOffset,0)
+                                  withBytes:headers.bytes length:headers.length];
+                idr=YES;
+            }
+            if(type>=1 && type<=5) picture=YES;
+            appendNAL(packet,p,len);
+            if(type==9) headerOffset=packet.length;
+            p+=len;n-=len;
         }
+        if(n || !picture) [packet setLength:0];
     }
 }
 static bool setVT(VTCompressionSessionRef enc,CFStringRef key,id value) {
@@ -77,6 +100,8 @@ static bool setVT(VTCompressionSessionRef enc,CFStringRef key,id value) {
 }
 void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t quality,uint32_t *info) {
     @autoreleasepool {
+        // On failure distinguish ScreenCaptureKit setup from VideoToolbox.
+        info[2]=2;
         if(@available(macOS 12.3,*)) {
             dispatch_semaphore_t ready=dispatch_semaphore_create(0);
             __block SCDisplay *target=nil;
@@ -84,7 +109,7 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
                 for(SCDisplay *d in content.displays) if(d.displayID==display){target=d;break;}
                 dispatch_semaphore_signal(ready);
             }];
-            if(dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,750*NSEC_PER_MSEC)) || !target) return NULL;
+            if(dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,1200*NSEC_PER_MSEC)) || !target) return NULL;
             CGDisplayModeRef mode=CGDisplayCopyDisplayMode(display);
             if(!mode) return NULL;
             size_t sw=CGDisplayModeGetPixelWidth(mode),sh=CGDisplayModeGetPixelHeight(mode);
@@ -93,7 +118,9 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
             uint32_t w=(uint32_t)MIN(width,sw)&~1u,h=(uint32_t)(sh*w/sw)&~1u;
             if(w<64 || h<64 || h>8192 || w*h>12000000) return NULL;
             YLScreen *s=[YLScreen new];
+            s->frameReady=dispatch_semaphore_create(0);
             s->fps=fps;
+            info[2]=0;
             NSDictionary *spec=@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
             if(VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,compressed,NULL,&s->encoder)) return NULL;
             VTCompressionSessionRef e=s->encoder;
@@ -107,9 +134,11 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
             setVT(e,kVTCompressionPropertyKey_MaxFrameDelayCount,@0);
             setVT(e,kVTCompressionPropertyKey_YCbCrMatrix,(__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
             if(VTCompressionSessionPrepareToEncodeFrames(e)) return NULL;
+            info[2]=2;
             SCStreamConfiguration *cfg=[SCStreamConfiguration new];
             cfg.width=w;cfg.height=h;cfg.queueDepth=3;cfg.showsCursor=YES;
-            cfg.minimumFrameInterval=CMTimeMake(1,fps);
+            // Allow a nominal 60 Hz display running at 59.94 Hz.
+            cfg.minimumFrameInterval=CMTimeMake(1000,1001*fps);
             cfg.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             cfg.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
             SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
@@ -122,7 +151,7 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
                 ok=(error==nil);
                 dispatch_semaphore_signal(ready);
             }];
-            if(dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC)) || !ok){
+            if(dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,1200*NSEC_PER_MSEC)) || !ok){
                 [stream stopCaptureWithCompletionHandler:nil];
                 [stream removeStreamOutput:s type:SCStreamOutputTypeScreen error:nil];
                 return NULL;
@@ -137,9 +166,14 @@ int yl_encoder_next(void *ref,const uint8_t **data,uint32_t *times){
     @autoreleasepool {
         if(@available(macOS 12.3,*)){
             YLScreen *s=(__bridge YLScreen *)ref;
+            // Wait outside the lock. Coalesce callbacks to a single latest
+            // surface and bound idle waits for shutdown and keepalive.
+            long idle=dispatch_semaphore_wait(s->frameReady,
+                dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC));
             uint64_t t=nowUs();
             CVPixelBufferRef image;
             @synchronized(s){
+                if(idle && s->fresh) return 0; // Signal arrived just after timeout.
                 if(!s->latest || (!s->fresh && t-s->last<400000)) return 0;
                 s->fresh=NO;
                 image=CVPixelBufferRetain(s->latest);
@@ -148,9 +182,14 @@ int yl_encoder_next(void *ref,const uint8_t **data,uint32_t *times){
             t=nowUs();
             s.packet=[NSMutableData data];
             CMTime pts=CMTimeMake(s->seq++,s->fps);
-            OSStatus err=VTCompressionSessionEncodeFrame(s->encoder,image,pts,CMTimeMake(1,s->fps),NULL,(__bridge void *)s.packet,NULL);
+            // The screen can be static for seconds. Bound recovery by wall time,
+            // not just the number of frames delivered by ScreenCaptureKit.
+            BOOL force=!s->lastKey || t-s->lastKey>=1000000;
+            NSDictionary *props=force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
+            OSStatus err=VTCompressionSessionEncodeFrame(s->encoder,image,pts,CMTimeMake(1,s->fps),(__bridge CFDictionaryRef)props,(__bridge void *)s.packet,NULL);
             CVPixelBufferRelease(image);
             if(err || VTCompressionSessionCompleteFrames(s->encoder,kCMTimeInvalid) || !s.packet.length) return -1;
+            if(force) s->lastKey=t;
             s->last=nowUs();times[1]=(uint32_t)(s->last-t);
             *data=s.packet.bytes;
             return (int)s.packet.length;
@@ -170,7 +209,7 @@ void yl_encoder_close(void *ref){
 }
 
 typedef struct {
-    uint32_t w,h;
+    uint32_t w,h,cpu;
     VTDecompressionSessionRef decoder;
     CMVideoFormatDescriptionRef fmt;
     uint8_t *dst;
@@ -190,9 +229,9 @@ static void decompressed(void *ref,void *ctx,OSStatus status,VTDecodeInfoFlags f
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
     d->result=1;
 }
-void *yl_decoder_open(uint32_t w,uint32_t h){
+void *yl_decoder_open(uint32_t w,uint32_t h,uint32_t cpu){
     YLDecoder *d=calloc(1,sizeof(*d));
-    if(d){d->w=w;d->h=h;}
+    if(d){d->w=w;d->h=h;d->cpu=cpu;}
     return d;
 }
 static size_t startCode(const uint8_t *p,size_t pos,size_t end){
@@ -221,7 +260,9 @@ int yl_decode(void *ref,const uint8_t *p,uint32_t n,uint8_t *out){
             if(!params[0] || !params[1] || CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL,2,params,sizes,4,&d->fmt)) return -1;
             CMVideoDimensions size=CMVideoFormatDescriptionGetDimensions(d->fmt);
             if(size.width!=d->w || size.height!=d->h) return -1;
-            NSDictionary *spec=@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
+            NSDictionary *spec=d->cpu
+                ? @{(__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:@NO}
+                : @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
             NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
             VTDecompressionOutputCallbackRecord cb={decompressed,d};
             if(VTDecompressionSessionCreate(NULL,d->fmt,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,&cb,&d->decoder)) return -1;

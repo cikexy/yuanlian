@@ -888,9 +888,10 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, direct, native) = {
+        let (decode_ms, direct, native, lan_note, codec_note, host_version) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (s.frame_latency_ms, s.lan_video, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats))
+            (s.frame_latency_ms, s.lan_video, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
+                s.lan_note, s.codec_note.clone(), s.host_version.clone())
         };
         let hardware = direct && decode_ms.is_none();
         let rtt_text = rtt.map(|v| format!("{v} ms")).unwrap_or_else(|| "—".to_string());
@@ -937,7 +938,11 @@ impl SessionWindow {
                         } else {
                             stats_row(ui,"解码耗时",&decode_ms.map(|ms|format!("{ms} ms")).unwrap_or_else(||"—".into()));
                         }
-                        stats_row(ui, "帧率", &format!("{fps_text} fps"));
+                        if let Some(fps)=native.and_then(|n|n.input_fps) {
+                            stats_row(ui, "接收 / 显示", &format!("{fps} / {fps_text} fps"));
+                        } else {
+                            stats_row(ui, "显示帧率", &format!("{fps_text} fps"));
+                        }
                         stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
                         stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
@@ -953,10 +958,14 @@ impl SessionWindow {
                         stats_row(ui, "画面通道", if direct { "局域网直连（TLS）" } else { "中继转发" });
                         stats_row(
                             ui,
-                            "客户端版本",
+                            "本机版本",
                             &format!("v{}", env!("CARGO_PKG_VERSION")),
                         );
-                        stats_row(ui, "客户端系统", crate::host_config::platform_name());
+                        stats_row(ui, "本机系统", crate::host_config::platform_name());
+                        stats_row(ui, "对方版本", host_version.as_deref().unwrap_or("对方未报告"));
+                        if !direct && let Some(note) = lan_note {
+                            stats_row(ui, "直连状态", note);
+                        }
                         stats_divider(ui);
                         if let Some(n)=native {
                             stats_row(ui,"采集 / 编码",match n.backend {
@@ -965,11 +974,27 @@ impl SessionWindow {
                                 2 => "SCK · VideoToolbox",
                                 _ => "原生 H.264",
                             });
-                            stats_row(ui,"H.264 解码",if cfg!(windows) {"D3D11"} else {"VideoToolbox"});
+                            stats_row(ui,"H.264 解码",if n.openh264 {"OpenH264 · 软解"} else if n.software {"系统软解"} else if cfg!(windows) {"D3D11"} else {"VideoToolbox"});
+                            if let Some(reason) = n.fallback {
+                                stats_row(ui,"切换原因",reason);
+                            }
+                            if n.recoveries > 0 {
+                                stats_row(ui,"画面恢复",&format!("{} 次", n.recoveries));
+                            }
                             stats_row(ui,"显示",if self.renderer.available() {"GPU · NV12"} else {"RGB 兼容模式"});
                         } else {
                             stats_row(ui, "编解码器", if hardware { "H.264 · FFmpeg" } else { "JPEG" });
                             stats_row(ui, "采集方式", "xcap 显示器采集");
+                            if !hardware && let Some(note) = codec_note.as_deref() {
+                                let mut lines = note.lines();
+                                stats_row(ui, "原生视频", lines.next().unwrap_or("—"));
+                                if let Some(detail) = lines.next() {
+                                    stats_row(ui, "回退前收到", detail);
+                                }
+                                if let Some(detail) = lines.next() {
+                                    stats_row(ui, "备用解码", detail);
+                                }
+                            }
                         }
                     });
             });

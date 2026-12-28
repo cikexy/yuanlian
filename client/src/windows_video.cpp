@@ -384,6 +384,9 @@ struct Decoder : Runtime, Device {
     ComPtr<IMFTransform> mft;
     ComPtr<ID3D11Texture2D> staging;
     unsigned w=0,h=0;
+    bool software=false;
+    unsigned stride=0,rows=0;
+    MFT_OUTPUT_STREAM_INFO output{};
     LONGLONG timestamp=0;
 
     void set_output() {
@@ -397,24 +400,30 @@ struct Decoder : Runtime, Device {
                 HR(MFGetAttributeSize(t.Get(),MF_MT_FRAME_SIZE,&width,&height));
                 REQUIRE(width>=w && height>=h && width<=w+32 && height<=h+32);
                 HR(mft->SetOutputType(0,t.Get(),0));
+                HR(mft->GetOutputStreamInfo(0,&output));
+                stride=width;rows=height;
+                t->GetUINT32(MF_MT_DEFAULT_STRIDE,&stride);
+                REQUIRE(stride>=w && stride<=16384 && !(rows&1));
                 return;
             }
         }
     }
-    void open(unsigned width,unsigned height) {
-        w=width;h=height;
+    void open(unsigned width,unsigned height,bool cpu) {
+        w=width;h=height;software=cpu;
         HRESULT c=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         com=SUCCEEDED(c);if(c!=RPC_E_CHANGED_MODE) HR(c);
         HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
-        init(nullptr);
-        UINT token;
-        HR(MFCreateDXGIDeviceManager(&token,&manager));
-        HR(manager->ResetDevice(dev.Get(),token));
+        if(!software) {
+            init(nullptr);
+            UINT token;
+            HR(MFCreateDXGIDeviceManager(&token,&manager));
+            HR(manager->ResetDevice(dev.Get(),token));
+        }
         HR(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&mft)));
         ComPtr<IMFAttributes> attrs;
         HR(mft->GetAttributes(&attrs));
         HR(attrs->SetUINT32(MF_LOW_LATENCY,TRUE));
-        HR(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.Get())));
+        if(!software) HR(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.Get())));
         ComPtr<IMFMediaType> input;
         HR(MFCreateMediaType(&input));
         HR(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
@@ -429,6 +438,20 @@ struct Decoder : Runtime, Device {
     }
     void copy(IMFSample* sample,uint8_t* dest) {
         ComPtr<IMFMediaBuffer> buffer;
+        if(software) {
+            HR(sample->ConvertToContiguousBuffer(&buffer));
+            BYTE* src=nullptr;
+            DWORD length=0;
+            HR(buffer->Lock(&src,nullptr,&length));
+            const bool fits=length>=stride*(rows+h/2);
+            if(fits) {
+                for(UINT y=0;y<h;y++) memcpy(dest+y*w,src+y*stride,w);
+                for(UINT y=0;y<h/2;y++) memcpy(dest+(h+y)*w,src+(rows+y)*stride,w);
+            }
+            HR(buffer->Unlock());
+            REQUIRE(fits);
+            return;
+        }
         HR(sample->GetBufferByIndex(0,&buffer));
         ComPtr<IMFDXGIBuffer> surface;
         HR(buffer.As(&surface));
@@ -456,23 +479,45 @@ struct Decoder : Runtime, Device {
     int decode(const uint8_t* bytes,unsigned len,uint8_t* dest) {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> input;
-        HR(MFCreateMemoryBuffer(len,&input));
+        // VideoToolbox may omit AUD. Give Media Foundation an explicit
+        // access-unit boundary without modifying the software replay buffer.
+        static const uint8_t aud[]={0,0,0,1,9,0xf0};
+        bool hasAud=false, idr=false;
+        for(unsigned i=0;i+3<len;++i) {
+            if(bytes[i] || bytes[i+1] || bytes[i+2]!=1) continue;
+            const unsigned type=bytes[i+3]&31;
+            if(type==9) hasAud=true;
+            if(type>=1 && type<=5) {idr=type==5; break;}
+        }
+        const unsigned prefix=hasAud?0:sizeof(aud);
+        HR(MFCreateMemoryBuffer(len+prefix,&input));
         BYTE* data=nullptr;
         HR(input->Lock(&data,nullptr,nullptr));
-        memcpy(data,bytes,len); HR(input->Unlock());
-        HR(input->SetCurrentLength(len));
+        if(prefix) memcpy(data,aud,prefix);
+        memcpy(data+prefix,bytes,len); HR(input->Unlock());
+        HR(input->SetCurrentLength(len+prefix));
         HR(MFCreateSample(&sample));HR(sample->AddBuffer(input.Get()));
+        if(idr) HR(sample->SetUINT32(MFSampleExtension_CleanPoint,TRUE));
+        if(!timestamp) HR(sample->SetUINT32(MFSampleExtension_Discontinuity,TRUE));
         HR(sample->SetSampleTime(timestamp));HR(sample->SetSampleDuration(166667));
         timestamp+=166667;
         HR(mft->ProcessInput(0,sample.Get(),0));
         int frames=0;
         for(int i=0;i<8;i++) {
             MFT_OUTPUT_DATA_BUFFER out{};
+            ComPtr<IMFSample> frame;
+            if(!(output.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
+                REQUIRE(software && output.cbSize>0 && output.cbSize<=64*1024*1024);
+                ComPtr<IMFMediaBuffer> memory;
+                HR(MFCreateAlignedMemoryBuffer(output.cbSize,output.cbAlignment,&memory));
+                HR(MFCreateSample(&frame));
+                HR(frame->AddBuffer(memory.Get()));
+                out.pSample=frame.Get();
+            }
             DWORD status=0;
             HRESULT hr=mft->ProcessOutput(0,1,&out,&status);
             if(out.pEvents) out.pEvents->Release();
-            ComPtr<IMFSample> frame;
-            frame.Attach(out.pSample);
+            if(!frame) frame.Attach(out.pSample);
             if(hr==MF_E_TRANSFORM_STREAM_CHANGE) { set_output();continue; }
             if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) return frames;
             HR(hr);
@@ -483,8 +528,8 @@ struct Decoder : Runtime, Device {
         return -1;
     }
 };
-extern "C" void* yl_decoder_open(unsigned w,unsigned h) {
-    try {auto p=std::make_unique<Decoder>();p->open(w,h);return p.release();}
+extern "C" void* yl_decoder_open(unsigned w,unsigned h,unsigned cpu) {
+    try {auto p=std::make_unique<Decoder>();p->open(w,h,cpu!=0);return p.release();}
     catch(...){return nullptr;}
 }
 extern "C" int yl_decode(void* d,const uint8_t* data,unsigned size,uint8_t* out) {
