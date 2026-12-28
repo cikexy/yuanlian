@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { isValidHostId } from './registry.js';
+import { Rendezvous } from './p2p.js';
 
 // 4K JPEG frames can be a few MB each; keep enough socket headroom for them
 // while still dropping video under sustained backpressure (never buffering unbounded).
@@ -95,6 +96,7 @@ export class Hub {
     this.logger = logger;
     this.hosts = new Map();
     this.controls = new Map();
+    this.p2p = new Rendezvous();
     this.controlLimiter = new SlidingWindowLimiter(config.controlConnectionsPerMinute, 60_000);
     this.agentLimiter = new SlidingWindowLimiter(config.agentConnectionsPerMinute, 60_000);
     this.wss = new WebSocketServer({
@@ -159,6 +161,7 @@ export class Hub {
   }
 
   close() {
+    this.p2p.close();
     clearInterval(this.heartbeatTimer);
     for (const ctrl of this.controls.values()) {
       clearTimeout(ctrl.authTimer);
@@ -296,6 +299,23 @@ export class Hub {
 
     if (!host.controller) return;
     const ctrl = host.controller;
+    if (msg.type === 'p2p_offer') {
+      if (!ctrl.p2p || ctrl.disposeP2P || ctrl.state !== 'paired' || !ctrl.nativeVideo
+          || msg.requestId !== ctrl.id || !Array.isArray(msg.certificate)
+          || msg.certificate.length < 128 || msg.certificate.length > 2048
+          || !msg.certificate.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
+      const sockets = [host.ws, ctrl.ws];
+      ctrl.disposeP2P = this.p2p.pair(
+        (i, config) => sendJson(sockets[i], { type: 'p2p_start', requestId: ctrl.id, config,
+          certificate: i === 1 ? msg.certificate : undefined }),
+        (i, peer) => {
+          if (ctrl.host === host && host.controller === ctrl && ctrl.state === 'paired') {
+            sendJson(sockets[i], { type: 'p2p_peer', requestId: ctrl.id, ...peer });
+          }
+        });
+      return;
+    }
+    if (msg.type === 'p2p_start' || msg.type === 'p2p_peer' || msg.type === 'connected') return;
     if (msg.type === 'lan_video' && msg.requestId !== ctrl.id) return;
     if (msg.type === 'file' && !fileMessage(msg, ctrl)) return;
     if (msg.type === 'clipboard' && (!ctrl.clipboard || typeof msg.text !== 'string'
@@ -348,16 +368,18 @@ export class Hub {
       ctrl.state = 'paired';
       ctrl.files = ctrl.files && msg.files === true;
       ctrl.nativeVideo = ctrl.nativeVideo && msg.nativeVideo === true;
+      ctrl.p2p = Boolean(this.p2p.port && ctrl.nativeVideo && ctrl.p2p && msg.p2p === true);
       ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
         type: 'connected',
         files: ctrl.files,
         nativeVideo: ctrl.nativeVideo,
+        p2p: ctrl.p2p,
         clipboard: ctrl.clipboard,
         requestId: ctrl.id,
         host: { id: host.id, name: host.name, platform: host.platform },
       });
-      sendJson(host.ws, { type: 'peer_connected', nativeVideo: ctrl.nativeVideo, files: ctrl.files, requestId: ctrl.id, clipboard: ctrl.clipboard });
+      sendJson(host.ws, { type: 'peer_connected', nativeVideo: ctrl.nativeVideo, p2p: ctrl.p2p, files: ctrl.files, requestId: ctrl.id, clipboard: ctrl.clipboard });
       this.logger.info?.(`[hub] session start host=${host.id} controller=${ctrl.id}`);
       return;
     }
@@ -517,6 +539,7 @@ export class Hub {
       ctrl.authInFlight = true;
       ctrl.files = msg.files === true;
       ctrl.nativeVideo = msg.nativeVideo === true;
+      ctrl.p2p = msg.p2p === true;
       sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password, viewer: ctrl.viewer });
       return;
     }
@@ -555,6 +578,7 @@ export class Hub {
   #detachController(ctrl) {
     clearTimeout(ctrl.authTimer);
     this.controls.delete(ctrl.id);
+    ctrl.disposeP2P?.();
     const host = ctrl.host;
     ctrl.host = null;
     if (!host) {
@@ -573,6 +597,7 @@ export class Hub {
   }
 
   #failControl(ctrl, closeCode, errorCode, message) {
+    ctrl.disposeP2P?.();
     if (ctrl.state !== 'closing') ctrl.state = 'closing';
     clearTimeout(ctrl.authTimer);
     const open = ctrl.ws.readyState === WebSocket.OPEN;

@@ -1,5 +1,11 @@
 # 远联
 
+## v0.14.0 跨网画面直连
+
+- Windows 和 macOS 先显示中继画面。局域网 TLS 直连优先，局域网不可用时，支持新版的两端可通过自建中继探测公网地址，再用 ICE 检查 IPv4 和 IPv6 路径。控制端选择先完成证书验证的 QUIC 连接。信号面板在收到并解码第一帧后显示实际通道。
+- 仅 H.264 画面走跨网直连。声音、键鼠、剪贴板和文件仍走中继。双方需要信任中继，它负责验证配对状态并传送本次会话的证书和令牌。对方会获知参与直连的公网地址。若不希望进行公网地址探测，可设置 `YUANLIAN_DISABLE_P2P=1` 并重启客户端。
+- 修复 Mac 应用启动后 Dock 图标变大的问题，运行时和安装包复用相同的带透明边距图标。
+
 ## v0.13.0 视频优化
 
 - v0.13.0 优化连续播放。发送队列满时，先等空位再编码，让采集端仅保留最新画面，避免因短时积压切到 JPEG。持续积压时逐级下调帧率，支持动态调节的编码器同步降低码率。队列恢复后逐级提高。信号面板分别显示编码目标与实际带宽，静止桌面帧率较低属于正常现象。
@@ -63,7 +69,7 @@
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.13.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.13.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.13.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.14.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.14.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.14.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -94,7 +100,7 @@
 - **统一客户端**：同一个进程里同时包含「本机服务」（host 角色，旧的 `/ws/agent` 通道）和「远程协助」（controller 角色，`/ws/control` 通道）。两台电脑装完全相同的程序。
 - **连接流程**：协助方输入对方设备 ID 和连接密码 → 服务端找到对方并转发 `incoming`/`auth` → 对方本机校验密码（或等待人工允许）→ 服务端配对 → 对方采集屏幕逐帧发送给协助方，同时按设置共享系统声音、同步文本剪贴板；协助方的键鼠/文本输入与剪贴板内容沿同一会话转发回来注入或写入。
 - **局域网画面直连**：验证通过后先显示中继画面。双方使用新版客户端，且有可用网卡处于同一私有 IPv4 子网（按网卡掩码判断，范围最大 /16）时，可切换至加密直连。声音、键鼠和剪贴板继续通过中继传送。
-- **连接范围**：不做跨公网 NAT 穿透。被控端通过中继把局域网地址、一次性 TLS 证书和令牌发给已验证的控制端。请使用可信中继和 WSS 保护协商信息。被控端只在当前网卡监听临时 TCP 端口，直连协商最多等待 3 秒。防火墙阻止、网段不匹配或旧客户端会继续使用中继。
+- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。旧版连接仍给局域网 3 秒。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
 
 ### 目录结构
 
@@ -321,7 +327,16 @@ Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json
 
 ## 服务端部署
 
-服务端只提供 JSON API、WebSocket 中继和静态的首页说明，**不提供网页控端**；两端都必须使用远联桌面客户端。
+两端都需要远联桌面客户端。服务端提供 JSON API、WebSocket 中继和可选的 UDP 地址探测。
+
+### 启用跨网画面直连
+
+1. 双端和中继升级至 v0.14.0。两端中继地址都使用同一台可信中继的 `wss://` 域名。已有的 `ws://` 配置仍支持局域网与中继。
+2. 使用仓库自带的 `deploy/docker-compose.caddy.yml` 时已配置 UDP 3478。若已有 WSS 反向代理并使用根目录 Compose，执行 `docker compose -f docker-compose.yml -f deploy/docker-compose.p2p.yml up -d --build`。直接运行 Node 时设置 `P2P_PORT=3478`，默认 0 关闭探测。
+3. 将同一域名的 UDP 3478 映射到该中继实例的 UDP 3478。HTTP 反向代理只承载 WSS。客户端分别尝试域名解析到的第一个公网 IPv4 和第一个公网 IPv6 地址。要支持 IPv6，UDP 路径也需要保持 IPv6 源地址。多个后端时，WebSocket 与 UDP 必须到达同一实例。
+4. `/api/health` 的 `p2pPort` 表示本机实际监听端口。它不保证公网可达。用两个网络连接，在信号面板检查「画面通道」。单次会话只发起一轮跨网协商。
+
+地址探测仅处理已配对会话的短期 STUN 事务，含回包确认扩展。设备不必配置第三方 STUN 服务。服务器对每个地址族分别确认双方的来源地址和端口，探测凭据在 15 秒后或会话结束时清理。双方在对应的 UDP 套接字上完成 ICE 检查，随后进行 QUIC 握手。控制端核对本次会话的临时证书，被控端验证会话令牌后才发送视频。
 
 ### 方式一：Docker Compose（推荐）
 
@@ -398,6 +413,8 @@ docker compose -f docker-compose.caddy.yml up -d --build
 
 ## 测试
 
+安装 Node 后，运行 `cargo test --locked --manifest-path client/Cargo.toml p2p::tests -- --include-ignored`，在回环网络测试双栈、模拟端口映射、阻断和会话令牌。Windows 和 Mac 还会检查 H.264 解码和断线后的路由释放。
+
 ```bash
 # 服务端集成测试（12 项，含 hello 设备信息脱敏与转发、connected 返回被控端设备 ID、
 # 任一端关闭剪贴板同步时文本与 YLI1 图片二进制双向禁止转发、
@@ -447,10 +464,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.13.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.14.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.13.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.13.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.14.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.14.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -483,11 +500,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.13.0 \
+makensis -V2 -DVERSION=0.14.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.13.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.14.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -505,7 +522,7 @@ makensis -V2 -DVERSION=0.13.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.13.0 && git push origin v0.13.0
+git tag v0.14.0 && git push origin v0.14.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -514,7 +531,7 @@ git tag v0.13.0 && git push origin v0.13.0
 
 ## 已知限制
 
-- **连接范围**：不做跨公网 NAT 穿透。被控端通过中继把局域网地址、一次性 TLS 证书和令牌发给已验证的控制端。请使用可信中继和 WSS 保护协商信息。被控端只在当前网卡监听临时 TCP 端口，直连协商最多等待 3 秒。防火墙阻止、网段不匹配或旧客户端会继续使用中继。
+- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。旧版连接仍给局域网 3 秒。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
 - **单显示器、单控制者**：一次会话同一时刻只显示一块显示器，不支持多屏拼接；被控端连接多块显示器时可用控制中心的「切换下一个屏幕」或 `Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）逐块切换（分辨率与输入坐标同步更新），只有一块时提示无法切换；外设重定向暂未支持；同一设备同一时刻只允许一个远程协助会话。
 - **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风、不是被控端麦克风输入）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap）；Windows 被控端使用 WASAPI loopback，macOS/Linux/Windows 被控端采集失败时每 2 秒自动重试，并把原因通过 `audio_status` 通知控制端（画面继续共享）。**Windows 控制端优先 WinMM `waveOut`（48 kHz 立体声 16-bit PCM，与 v0.6.0 一致），无法打开时回退 cpal/WASAPI；macOS/Linux 控制端使用 cpal**。**v0.9.3 定位到 Windows 连接本机（macOS 被控端）无声的真正原因在 macOS 被控端**：应用包 Info.plist 缺少 `NSAudioCaptureUsageDescription`，通过 LaunchServices / LaunchAgent（`open -g`）启动的 App 在 macOS 26 上没有「音频录制 / Audio Capture」权限，CoreAudio 进程 Tap 虽运行但只返回全零采样（终端直接运行调试二进制会继承终端的权限，所以测试当时听得到声音；Windows 侧的 WinMM/WASAPI 播放路径本身没有坏）。v0.9.3 在 Info.plist 声明该用途并恢复 v0.6.0 的 Windows WinMM 优先播放路径；首次共享声音时请在 Mac 上允许系统授权弹窗。若仍无声音，请先确认 Mac 已授权「音频录制」、被控端有默认输出设备且正在播放、未被静音，控制端默认输出设备与音量正常，并查看界面弹出的声音异常提示与终端日志；受 DRM 保护的音视频可能采集到静音。同一台电脑同时运行被控端和控制端测试会形成回环回声，请在两台电脑间验证。Linux 音频依赖 cpal 后端，未做实测。
 - **剪贴板限制**：支持纯文本（最多 32768 个字符）与截图/图片（PNG 经 `YLI1` 二进制帧，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB）；不支持文件/文件夹、富文本格式（Word、网页富格式粘贴为纯文本）或剪贴板历史；图片最多约 700 ms 检测一次，因此复制截图后立刻粘贴时依赖粘贴前补发；会话建立前已复制的内容不会自动补发（会话开始后复制一次才会同步）。

@@ -170,6 +170,7 @@ pub async fn run_capture(
     visible: Arc<AtomicBool>,
     offer: crate::lan::Host,
     relay_native: Arc<AtomicBool>,
+    p2p: Option<crate::p2p::Attempt>,
 ) {
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
@@ -195,7 +196,7 @@ pub async fn run_capture(
         let _ = control.try_send(Message::Text(status.to_string().into()));
     };
     report("starting", None);
-    let connection = offer.serve(direct.clone(), state.clone(), route);
+    let connection = offer.serve(direct.clone(), state.clone(), route, p2p);
     let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native), report));
     tokio::select! {
         _ = &mut capture => {}

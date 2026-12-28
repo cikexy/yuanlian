@@ -32,10 +32,31 @@ pub struct FrameImage {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoPath {
+    Relay,
+    Lan,
+    Quic4,
+    Quic6,
+}
+
+impl VideoPath {
+    pub fn direct(self) -> bool { self != Self::Relay }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relay => "中继转发",
+            Self::Lan => "局域网直连（TLS）",
+            Self::Quic4 => "P2P 直连（QUIC · IPv4）",
+            Self::Quic6 => "P2P 直连（QUIC · IPv6）",
+        }
+    }
+}
+
 pub struct Shared {
     pub repaint: Option<(egui::Context,egui::ViewportId)>,
     pub files: Option<crate::transfer::Endpoint>,
-    pub lan_video: bool,
+    pub video_path: VideoPath,
     pub lan_note: Option<&'static str>,
     pub codec_note: Option<String>,
     pub host_version: Option<String>,
@@ -74,7 +95,7 @@ pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
         repaint: None,
         files: None,
-        lan_video: false,
+        video_path: VideoPath::Relay,
         lan_note: None,
         codec_note: None,
         host_version: None,
@@ -177,7 +198,7 @@ pub fn connect(
         guard.audio_active = false;
         guard.recv_bytes = 0;
         guard.video_packets = 0;
-        guard.lan_video = false;
+        guard.video_path = VideoPath::Relay;
         guard.lan_note = None;
         guard.codec_note = None;
         guard.host_version = None;
@@ -256,7 +277,7 @@ where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
         // The watch channel already drops queued frames before the next decode.
         let frame = Arc::new(FrameImage { native:None, width, height, rgba: rgba.into_raw() });
         update(&shared, attempt, |s| {
-            if s.status.is_connected() && !s.lan_video {
+            if s.status.is_connected() && !s.video_path.direct() {
                 s.frame = Some(frame);
                 s.frame_gen = s.frame_gen.wrapping_add(1);
                 s.frame_latency_ms = Some(started.elapsed().as_millis().min(999) as u32);
@@ -266,11 +287,12 @@ where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
     }
 }
 
-fn show_native(shared:&State,attempt:u64,p:Arc<crate::native::Picture>,direct:bool) {
+fn show_native(shared:&State,attempt:u64,p:Arc<crate::native::Picture>,path: VideoPath) {
+    let direct = path.direct();
     update(shared,attempt,|s|{
-        if !s.status.is_connected() || (!direct && s.lan_video){return;}
+        if !s.status.is_connected() || (!direct && s.video_path.direct()){return;}
         if direct {s.recv_bytes=s.recv_bytes.saturating_add(p.bytes as u64);}
-        s.lan_video=direct;
+        s.video_path=path;
         s.frame_latency_ms=Some(p.stats.decode_us/1000);
         s.frame=Some(Arc::new(FrameImage{width:p.w,height:p.h,rgba:vec![],native:Some(p)}));
         s.frame_gen=s.frame_gen.wrapping_add(1);
@@ -350,6 +372,8 @@ async fn run_attempt(
     let mut files: Option<crate::transfer::Session> = None;
     let mut request_id = None;
     let mut lan_task: Option<AbortOnDrop<()>> = None;
+    let mut p2p_host = crate::p2p::domain(&url);
+    let mut signals: Option<crate::p2p::Signals> = None;
     let mut offers = 0;
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -415,7 +439,7 @@ async fn run_attempt(
                     if let Some(input)=hw_input.take() {fallback(input.failure());}
                     relay_native=false;
                 } else if let Some(p)=hw_output.borrow_and_update().clone(){
-                    show_native(&shared,attempt,p,false);
+                    show_native(&shared,attempt,p,VideoPath::Relay);
                 }
             }
             command = cmd_rx.recv() => {
@@ -546,7 +570,7 @@ async fn run_attempt(
                         } else {
                             // Decoder handles gaps by resuming on the next IDR.
                             if bytes.starts_with(crate::native::MAGIC) {
-                                if !relay_native || lock(&shared).lan_video {continue;}
+                                if !relay_native || lock(&shared).video_path.direct() {continue;}
                                 let input=hw_input.get_or_insert_with(||{
                                     let (tx,rx)=crate::native::worker(false);
                                     hw_output=rx;
@@ -561,7 +585,7 @@ async fn run_attempt(
                             }
                             hw_input=None;
                             // Keep only the newest pending frame for the decoder.
-                            if lock(&shared).lan_video {continue;}
+                            if lock(&shared).video_path.direct() {continue;}
                             update(&shared, attempt, |s| s.video_packets = s.video_packets.saturating_add(1));
                             let _ = frame_tx.send(Some(Arc::new(bytes.to_vec())));
                         }
@@ -574,7 +598,7 @@ async fn run_attempt(
                                 if !auth_sent {
                                     if let Some(request_id) = value.get("requestId").and_then(Value::as_str) {
                                         auth_sent = true;
-                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true, "nativeVideo": crate::native::enabled()});
+                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true, "nativeVideo": crate::native::enabled(), "p2p": p2p_host.is_some()});
                                         let _ = out_tx.send(Message::Text(auth.to_string().into()));
                                         update(&shared, attempt, |s| {
                                             if matches!(s.status, Status::Connecting { .. }) {
@@ -590,6 +614,7 @@ async fn run_attempt(
                             "connected" if !connected => {
                                 connected = true;
                                 relay_native=crate::native::enabled() && value["nativeVideo"]==true;
+                                if !relay_native || value["p2p"] != true { p2p_host = None; }
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
                                     let tx = out_tx.downgrade();
@@ -685,14 +710,47 @@ async fn run_attempt(
                                     }
                                 });
                             }
-                            "lan_video" if connected && offers < 8 && request_id.is_some()
+                            "p2p_start" if connected && relay_native && p2p_host.is_some()
+                                && request_id.is_some() && request_id.as_deref() == value["requestId"].as_str() => {
+                                if lock(&shared).video_path.direct() {continue;}
+                                if let Some(mut previous) = lan_task.take() {
+                                    previous.0.abort();
+                                    let _ = (&mut previous.0).await;
+                                }
+                                let (mut tx, attempt_p2p) = crate::p2p::session(p2p_host.take().unwrap());
+                                tx.deliver(&value);
+                                signals = Some(tx);
+                                let certificate = value["certificate"].take();
+                                let session = shared.clone();
+                                update(&session, attempt, |s| {
+                                    s.video_path = VideoPath::Relay;
+                                    s.lan_note = Some("正在尝试跨网 P2P");
+                                });
+                                lan_task = Some(AbortOnDrop(tokio::spawn(async move {
+                                    let _ = crate::p2p::receive(attempt_p2p, certificate, |p, v6| {
+                                        let path = if v6 { VideoPath::Quic6 } else { VideoPath::Quic4 };
+                                        show_native(&session, attempt, p, path);
+                                    }).await;
+                                    update(&session, attempt, |s| {
+                                        s.lan_note = Some(if s.video_path.direct() {
+                                            "P2P 已断开，恢复中继"
+                                        } else { "P2P 未连通，继续中继" });
+                                        s.video_path = VideoPath::Relay;
+                                    });
+                                })));
+                            }
+                            "p2p_peer" if connected && request_id.is_some()
+                                && request_id.as_deref() == value["requestId"].as_str() => {
+                                if let Some(tx) = &mut signals { tx.deliver(&value); }
+                            }
+                            "lan_video" if connected && signals.is_none() && offers < 8 && request_id.is_some()
                                 && request_id.as_deref() == value["requestId"].as_str() => {
                                 let ip = local_ip.unwrap_or([0;4].into());
                                 offers += 1;
                                 if let Some(mut previous) = lan_task.take() {
                                     previous.0.abort();
                                     let _ = (&mut previous.0).await;
-                                    update(&shared, attempt, |s| s.lan_video = false);
+                                    update(&shared, attempt, |s| s.video_path = VideoPath::Relay);
                                 }
                                 let session = shared.clone();
                                 let offer = value["offer"].clone();
@@ -703,7 +761,7 @@ async fn run_attempt(
                                         let image = Arc::new(FrameImage {native:None,width, height, rgba: decoded.image.into_raw()});
                                         update(&session, attempt, |s| {
                                             if !s.status.is_connected() {return;}
-                                            s.lan_video = true;
+                                            s.video_path = VideoPath::Lan;
                                             s.frame = Some(image);
                                             s.frame_gen = s.frame_gen.wrapping_add(1);
                                             s.frame_latency_ms = decoded.decode_ms;
@@ -711,9 +769,9 @@ async fn run_attempt(
                                             s.recv_bytes = s.recv_bytes.saturating_add(decoded.bytes as u64);
                                             s.video_error = None;
                                         });
-                                    }, |p|show_native(&session,attempt,p,true)).await;
+                                    }, |p|show_native(&session,attempt,p,VideoPath::Lan)).await;
                                     update(&session, attempt, |s| {
-                                        s.lan_note = Some(if s.lan_video {
+                                        s.lan_note = Some(if s.video_path.direct() {
                                             "直连已断开"
                                         } else {
                                             match result.err().map(|e| e.to_string()).as_deref() {
@@ -725,7 +783,7 @@ async fn run_attempt(
                                                 _ => "直连未建立",
                                             }
                                         });
-                                        s.lan_video = false;
+                                        s.video_path = VideoPath::Relay;
                                     });
                                 })));
                             }

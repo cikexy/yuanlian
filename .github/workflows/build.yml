@@ -26,6 +26,8 @@ jobs:
           sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev libxdo-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libegl1-mesa-dev
       - name: Test unified desktop client
         run: cd client && cargo test --locked
+      - name: Test ICE and QUIC on loopback and simulated NAT
+        run: cd client && cargo test --locked p2p::tests -- --ignored
       - name: Docker build relay server
         run: docker build -t yuanlian-server:ci ./server
 

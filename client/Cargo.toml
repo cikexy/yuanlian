@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -20,6 +20,8 @@ egui = "0.31.1"
 enigo = "0.6.1"
 futures-util = "0.3.34"
 if-addrs = "=0.16.0"
+ice = { package = "is", version = "0.12.1" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }

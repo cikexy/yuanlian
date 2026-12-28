@@ -143,10 +143,28 @@ impl Host {
             .try_send(Message::Text(status.to_string().into()));
     }
 
-    pub async fn serve(self, frames: Frames, state: Arc<HostState>, route: crate::native::Route) {
+    pub async fn serve(
+        self,
+        frames: Frames,
+        state: Arc<HostState>,
+        route: crate::native::Route,
+        p2p: Option<crate::p2p::Attempt>,
+    ) {
         let locals = networks(self.local_ip);
+        let mut p2p = p2p;
+        let fallback = |attempt| async {
+            if let Err(error) = crate::p2p::serve(attempt, &self, &state, &route).await {
+                state.log(
+                    "info",
+                    format!("P2P 画面通道未建立或已断开，使用中继：{error}"),
+                );
+            }
+        };
         if locals.is_empty() {
             self.report_lan("not_private");
+            if let Some(attempt) = p2p {
+                fallback(attempt).await;
+            }
             return;
         }
         let mut allow_hardware = true;
@@ -155,19 +173,35 @@ impl Host {
         // Refresh the offer after a resolution change. Never loop on a broken
         // device or network. No subscriber during setup means JPEG via relay.
         for _ in 0..8 {
-            let (mut socket, hardware) =
-                match timeout(HANDSHAKE, self.accept(&locals, native)).await {
-                    Ok(Ok(connection)) => connection,
-                    Ok(Err(error)) => {
-                        state.log("info", format!("直连未建立：{error}"));
-                        self.report_lan("setup_failed");
-                        return;
+            let (mut socket, hardware) = match timeout(
+                if p2p.is_some() {
+                    Duration::from_millis(1200)
+                } else {
+                    HANDSHAKE
+                },
+                self.accept(&locals, native),
+            )
+            .await
+            {
+                Ok(Ok(connection)) => connection,
+                Ok(Err(error)) => {
+                    state.log("info", format!("直连未建立：{error}"));
+                    self.report_lan("setup_failed");
+                    if let Some(attempt) = p2p {
+                        fallback(attempt).await;
                     }
-                    Err(_) => {
-                        self.report_lan("timeout");
-                        return;
+                    return;
+                }
+                Err(_) => {
+                    self.report_lan("timeout");
+                    if let Some(attempt) = p2p {
+                        fallback(attempt).await;
                     }
-                };
+                    return;
+                }
+            };
+            // A verified LAN path wins. Never replace a live LAN stream with QUIC.
+            p2p = None;
             if hardware == 2 && native {
                 let mut codec_failed = false;
                 let mut delivered = 0usize;
@@ -399,18 +433,24 @@ pub async fn receive(
     if mode != 2 {
         return receive_stream(stream, decoder, display).await;
     }
-    receive_native(stream, native_display).await
+    receive_native(stream, Some(HANDSHAKE), native_display).await
 }
 
-async fn receive_native(
+pub(crate) async fn receive_native(
     mut stream: impl tokio::io::AsyncRead + Unpin,
+    idle_timeout: Option<Duration>,
     mut native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
     ensure!(timeout(HANDSHAKE, stream.read_u8()).await?? == 2);
     let (input, mut frames) = crate::native::worker(true);
     let read = async {
         loop {
-            let len = timeout(HANDSHAKE, stream.read_u32()).await?? as usize;
+            // QUIC keepalives detect a dead path even when a minimized window
+            // intentionally pauses capture. TLS/TCP still needs an idle bound.
+            let len = match idle_timeout {
+                Some(limit) => timeout(limit, stream.read_u32()).await??,
+                None => stream.read_u32().await?,
+            } as usize;
             ensure!(
                 len > 0 && len <= crate::native::LIMIT,
                 "oversized native packet"
@@ -644,7 +684,7 @@ mod tests {
         let (mut sender, receiver) = tokio::io::duplex(16);
         sender.write_u8(2).await.unwrap();
         sender.write_u32(u32::MAX).await.unwrap();
-        let result = receive_native(receiver, |_| panic!("unexpected frame")).await;
+        let result = receive_native(receiver, Some(HANDSHAKE), |_| panic!("unexpected frame")).await;
         assert!(result.unwrap_err().to_string().contains("oversized"));
     }
 
@@ -667,7 +707,7 @@ mod tests {
         ensure!(mode == 2);
         sender.write_u8(mode).await?;
         let (ready, mut output) = mpsc::channel(1);
-        let reader = tokio::spawn(receive_native(client, move |p| {
+        let reader = tokio::spawn(receive_native(client, Some(HANDSHAKE), move |p| {
             let _ = ready.try_send(p);
         }));
         for seq in 0u32..4 {

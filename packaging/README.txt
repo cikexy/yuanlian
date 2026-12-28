@@ -1,4 +1,4 @@
-远联 桌面客户端使用说明（v0.13.0）
+远联 桌面客户端使用说明（v0.14.0）
 ==========================================
 
 远联只需要一个统一的客户端：两台电脑安装同一个程序。
@@ -6,6 +6,7 @@
 无需注册或登录，只需一台部署了 server 的中继服务器。
 
 视频优化
+- v0.14.0 在两端和中继更新且使用 WSS 时支持跨网 H.264 画面直连。局域网优先，跨网使用 ICE 和 QUIC。键鼠、声音和文件仍由中继转发。直连会让双方获知对方的公网地址，可设置 YUANLIAN_DISABLE_P2P=1 并重启客户端关闭此功能。Mac Dock 图标在启动后保持正确大小。
 - v0.13.0 优化连续播放。发送队列满时，先等空位再编码，让采集端仅保留最新画面，避免因短时积压切到 JPEG。持续积压时逐级下调帧率，支持动态调节的编码器同步降低码率。队列恢复后逐级提高。信号面板分别显示编码目标与实际带宽，静止桌面帧率较低属于正常现象。
 - Mac 使用最多两个待完成的编码任务，按提交顺序输出。为没有声明帧重排深度的兼容 VideoToolbox 视频补充低延迟信息，Windows 优先硬解，保留 OpenH264 备用。Mac Dock 图标主体缩到画布约 80%，Windows 图标不变。
 - 硬解画面优先使用 Windows D3D11 共享纹理或 Mac IOSurface 显示，驱动不支持时自动改用 NV12 上传。可设置 YUANLIAN_DISABLE_GPU_SHARE=1 后重启，强制使用兼容路径。
@@ -30,11 +31,12 @@
     docker compose up -d --build
   默认宿主机映射 18080 到容器 8080（本机 nginx 占用了 8080）；访问 http://127.0.0.1:18080/ 。
   公网使用请在 Caddy/Nginx 后启用 HTTPS/WSS。
-  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.12.0。
+  跨网直连还需在 WSS 域名对应的机器开放 UDP 3478。已有 WSS 代理时使用 docker compose -f docker-compose.yml -f deploy/docker-compose.p2p.yml up -d --build。直接运行 Node 时设置 P2P_PORT=3478。
+  然后确认 http://你的服务器:18080/api/health 返回 ok:true 且 version 为 0.14.0。
 
 二、安装客户端
   Windows（x64）：
-    双击 YuanLian-Setup-0.13.0-x64.exe 运行安装向导。默认安装到当前用户的
+    双击 YuanLian-Setup-0.14.0-x64.exe 运行安装向导。默认安装到当前用户的
     %LOCALAPPDATA%\Programs\YuanLian，不需要管理员权限；可选择创建桌面快捷方式、
     随 Windows 自动启动；安装完成后可从开始菜单「远联」或桌面快捷方式启动。
     在「设置 → 应用 → 已安装的应用」中可卸载（卸载不会删除设置、设备列表与记住的验证码）。
@@ -47,8 +49,8 @@
 
   macOS（Intel + Apple Silicon 通用）：
     关闭主窗口后远联仍会运行。点击菜单栏的远联图标可以打开窗口、查看设置或选择「退出远联」。
-    打开 YuanLian-0.13.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
-    或双击 YuanLian-0.13.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
+    打开 YuanLian-0.14.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
+    或双击 YuanLian-0.14.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
     首次打开若提示无法验证开发者，请右键点击 App 选择「打开」，或在
     「系统设置 → 隐私与安全性」中点击「仍要打开」。
     yuanlian-macos-universal.zip 是直接解压得到 远联.app 的压缩包。

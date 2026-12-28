@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { Rendezvous } from '../src/p2p.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,15 +122,15 @@ async function registerHost(env, overrides = {}) {
   return { client, id: registered.id, secret: registered.secret };
 }
 
-async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false, nativeHost = false, nativeViewer = false } = {}) {
+async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false, nativeHost = false, nativeViewer = false, p2p = false } = {}) {
   const ctrl = await Client.connect(env.controlUrl(host.id));
   const requesting = await ctrl.nextJson('requesting');
   const incoming = await host.client.nextJson('incoming');
   assert.equal(incoming.requestId, requesting.requestId);
-  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files, nativeVideo: nativeViewer });
+  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files, nativeVideo: nativeViewer, p2p });
   const auth = await host.client.nextJson('auth');
   assert.equal(auth.password, password);
-  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files, nativeVideo: nativeHost });
+  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files, nativeVideo: nativeHost, p2p });
   const connected = await ctrl.nextJson('connected');
   const peerConnected = await host.client.nextJson('peer_connected');
   return { ctrl, requestId: requesting.requestId, connected, peerConnected };
@@ -578,6 +580,69 @@ test('file messages require a paired session, mutual support, current request an
   }
 });
 
+test('P2P only signals two verified UDP returns, once, for the matching sockets', () => {
+  const service = new Rendezvous();
+  const configs = [], peers = [], replies = [];
+  const dispose = service.pair((i,c) => { configs[i] = c; }, (i,peer) => peers.push([i,peer.port]));
+  const socket = { send(bytes) { replies.push(bytes); } };
+  function send(side, port, id, valid = true) {
+    const header = Buffer.from('000100182112a442' + id, 'hex');
+    const mac = crypto.createHmac('sha1', Buffer.from(configs[side].bindingKey)).update(header).digest();
+    if (!valid) mac[0] ^= 1;
+    service.receive(socket, Buffer.concat([header,Buffer.from('00080014','hex'),mac]),
+      { family:'IPv4', address:'127.0.0.1', port });
+  }
+  send(0, 11000, configs[0].tickets.IPv4, false);
+  assert.equal(replies.length, 0);
+  for (let side = 0; side < 2; side++) {
+    const port = 11000 + side;
+    send(side, port, configs[side].tickets.IPv4);
+    const proof = replies.at(-1).subarray(36,48).toString('hex');
+    send(side, port + 100, proof);
+    assert.equal(peers.length, 0);
+    send(side, port, proof);
+    send(side, port, proof);
+  }
+  assert.deepEqual(peers, [[0,11001],[1,11000]]);
+  dispose();
+  const count = replies.length;
+  send(0, 11000, configs[0].tickets.IPv4);
+  assert.equal(replies.length, count);
+});
+
+test('P2P requires approval, a live session and relay-verified addresses', async () => {
+  const env = await makeServer();
+  const rendezvous = env.app.hub.p2p;
+  try {
+    await rendezvous.listen(0, silentLogger, true);
+    const host = await registerHost(env);
+    const { ctrl, requestId, connected, peerConnected } = await startSession(env, host,
+      { nativeHost: true, nativeViewer: true, p2p: true });
+    assert.ok(connected.p2p && peerConnected.p2p);
+    const certificate = Array(320).fill(1);
+    host.client.sendJson({ type: 'p2p_offer', requestId: 'expired', certificate });
+    host.client.sendJson({ type: 'p2p_peer', requestId, address: '127.0.0.1', port: 9999 });
+    host.client.sendJson({ type: 'p2p_start', requestId });
+    const offer = { type: 'p2p_offer', requestId, certificate };
+    host.client.sendJson(offer);
+    host.client.sendJson(offer);
+    const a = await host.client.nextJson('p2p_start');
+    const b = await ctrl.nextJson('p2p_start');
+    assert.equal(b.requestId, requestId);
+    assert.deepEqual(b.certificate, certificate);
+    assert.deepEqual(a.config.local, b.config.remote);
+    assert.deepEqual(a.config.token, b.config.token);
+    assert.notEqual(a.config.tickets.IPv4, b.config.tickets.IPv4);
+    assert.equal(rendezvous.pending.size, 8);
+    await assert.rejects(ctrl.nextJson('p2p_peer', 80));
+    ctrl.close();
+    await host.client.nextJson('peer_disconnected');
+    assert.equal(rendezvous.pending.size, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('native video requires mutual support and the decoder can request JPEG', async () => {
   for (const [nativeHost, nativeViewer] of [[false,true], [true,false], [true,true]]) {
     const env = await makeServer();
@@ -585,6 +650,7 @@ test('native video requires mutual support and the decoder can request JPEG', as
       const host = await registerHost(env);
       const { ctrl, connected, peerConnected } = await startSession(env, host, { nativeHost, nativeViewer });
       const supported = nativeHost && nativeViewer;
+      assert.equal(connected.p2p, false);
       assert.equal(connected.nativeVideo, supported);
       assert.equal(peerConnected.nativeVideo, supported);
       ctrl.sendJson({ type:'control', action:'video_fallback', extra:'ignored' });

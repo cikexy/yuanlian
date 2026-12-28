@@ -1,0 +1,7 @@
+# Overlay for an existing WSS reverse proxy. Keep using the same data volume.
+services:
+  yuanlian:
+    environment:
+      P2P_PORT: "3478"
+    ports:
+      - "3478:3478/udp"

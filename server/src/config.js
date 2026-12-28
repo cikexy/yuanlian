@@ -22,9 +22,12 @@ function listEnv(name) {
 
 export function loadConfig(overrides = {}) {
   const port = overrides.port ?? intEnv('PORT', 18080, { min: 1, max: 65535 });
+  const p2pPort = overrides.p2pPort ?? intEnv('P2P_PORT', 0, { max: 65535 });
+  if (p2pPort && p2pPort < 1024) throw new Error('P2P_PORT must be zero or between 1024 and 65535');
   const dataDir = overrides.dataDir ?? process.env.DATA_DIR ?? path.join(__dirname, '..', 'data');
   return {
     port,
+    p2pPort,
     host: overrides.host ?? process.env.HOST ?? '0.0.0.0',
     dataDir,
     allowedOrigins: overrides.allowedOrigins ?? listEnv('ALLOWED_ORIGINS'),

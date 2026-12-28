@@ -4,7 +4,7 @@ import { loadConfig } from './config.js';
 import { HostRegistry } from './registry.js';
 import { Hub } from './hub.js';
 
-export const VERSION = '0.12.0';
+export const VERSION = '0.14.0';
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -41,6 +41,7 @@ export function createYuanLianServer(config, deps = {}) {
         ok: true,
         name: 'yuanlian',
         version: VERSION,
+        p2pPort: hub.p2p.port,
         uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
         ...hub.stats(),
       });
@@ -103,6 +104,7 @@ export function createYuanLianServer(config, deps = {}) {
         server.once('listening', onListening);
         server.listen(config.port, config.host);
       });
+      await hub.p2p.listen(config.p2pPort, logger);
       return server.address();
     },
     async close() {

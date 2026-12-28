@@ -888,11 +888,12 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, direct, native, lan_note, codec_note, host_version, video_target) = {
+        let (decode_ms, path, native, lan_note, codec_note, host_version, video_target) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (s.frame_latency_ms, s.lan_video, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
+            (s.frame_latency_ms, s.video_path, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
                 s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target)
         };
+        let direct = path.direct();
         let hardware = direct && decode_ms.is_none();
         let rtt_text = rtt.map(|v| format!("{v} ms")).unwrap_or_else(|| "—".to_string());
         let screen = ctx.screen_rect();
@@ -958,7 +959,7 @@ impl SessionWindow {
                                 "WS 中继转发（未加密）"
                             },
                         );
-                        stats_row(ui, "画面通道", if direct { "局域网直连（TLS）" } else { "中继转发" });
+                        stats_row(ui, "画面通道", path.label());
                         stats_row(
                             ui,
                             "本机版本",
@@ -968,6 +969,9 @@ impl SessionWindow {
                         stats_row(ui, "对方版本", host_version.as_deref().unwrap_or("对方未报告"));
                         if !direct && let Some(note) = lan_note {
                             stats_row(ui, "直连状态", note);
+                            if !secure {
+                                stats_row(ui, "跨网 P2P", "需使用 WSS 中继");
+                            }
                         }
                         stats_divider(ui);
                         if let Some(n)=native {

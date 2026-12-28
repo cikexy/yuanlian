@@ -10,10 +10,10 @@ impl App {
         if session.closed || !state.status.is_connected() {
             return None;
         }
-        Some(if state.lan_video {
-            "局域网直连"
-        } else {
-            "中继传输"
+        Some(match state.video_path {
+            control::VideoPath::Lan => "局域网直连",
+            control::VideoPath::Relay => "中继传输",
+            _ => "P2P 直连",
         })
     }
 

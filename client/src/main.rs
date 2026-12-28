@@ -25,6 +25,7 @@ mod host_state;
 mod input;
 mod keys;
 mod lan;
+mod p2p;
 mod discovery;
 mod ssh;
 mod transfer;
@@ -261,15 +262,43 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     Ok(HostStart { state, shutdown_tx })
 }
 
+// eframe also sets NSApplication.applicationIconImage from the root viewport.
+// Keep the full-bleed status item artwork separate from the inset Dock icon.
+#[cfg(any(target_os = "macos", test))]
+const DOCK_ICON: &[u8] = include_bytes!("../assets/dock.png");
+
 fn window_icon() -> Arc<egui::IconData> {
     static ICON: std::sync::OnceLock<Arc<egui::IconData>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
-        let image = image::load_from_memory(include_bytes!("../assets/window.png"))
+        #[cfg(target_os = "macos")]
+        let png = DOCK_ICON;
+        #[cfg(not(target_os = "macos"))]
+        let png = include_bytes!("../assets/window.png");
+        let image = image::load_from_memory(png)
             .expect("bundled window icon").into_rgba8();
         Arc::new(egui::IconData {
             width: image.width(), height: image.height(), rgba: image.into_raw(),
         })
     }).clone()
+}
+
+#[test]
+fn dock_icon_matches_bundle_and_keeps_transparent_margins() {
+    let bundle = include_bytes!("../assets/AppIcon.icns");
+    assert!(bundle.windows(DOCK_ICON.len()).any(|bytes| bytes == DOCK_ICON));
+    let image = image::load_from_memory(DOCK_ICON).unwrap().into_rgba8();
+    assert_eq!(image.dimensions(), (512, 512));
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if !(51..461).contains(&x) || !(51..461).contains(&y) {
+            assert_eq!(pixel[3], 0);
+        }
+    }
+    assert_eq!(image.get_pixel(51, 256)[3], 255);
+    assert_eq!(image.get_pixel(460, 256)[3], 255);
+    #[cfg(target_os = "macos")]
+    assert_eq!(&window_icon().rgba, image.as_raw());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(window_icon().width, 64);
 }
 
 fn run(cli: Cli) -> Result<()> {

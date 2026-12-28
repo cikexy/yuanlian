@@ -80,6 +80,10 @@ fn main() {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         let bytes = bytes.into_inner();
+        // eframe sets the Dock icon again on launch. Use the same PNG as Finder.
+        if tag == "ic09" {
+            fs::write(dir.join("dock.png"), &bytes).unwrap();
+        }
         icns.extend(tag.as_bytes());
         icns.extend((bytes.len() as u32 + 8).to_be_bytes());
         icns.extend(bytes);

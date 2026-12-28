@@ -41,6 +41,7 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    p2p: Option<crate::p2p::Signals>,
     relay_native: Arc<std::sync::atomic::AtomicBool>,
     files: Option<crate::transfer::Session>,
     visible: Arc<std::sync::atomic::AtomicBool>,
@@ -69,6 +70,7 @@ struct PendingAuth {
 }
 
 struct Connection {
+    p2p_host: Option<String>,
     local_ip: std::net::IpAddr,
     state: Arc<HostState>,
     input_tx: mpsc::UnboundedSender<InputCmd>,
@@ -323,6 +325,7 @@ async fn run_connection(
     });
 
     let mut conn = Connection {
+        p2p_host: crate::p2p::domain(&url),
         local_ip,
         state: state.clone(),
         input_tx: state.input_tx.clone(),
@@ -503,7 +506,14 @@ impl Connection {
                 if ready && self.session.is_none() {
                     let viewer = self.pending.take().and_then(|pending| pending.viewer);
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true, value["nativeVideo"] == true);
+                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true, value["nativeVideo"] == true, value["p2p"] == true);
+                }
+            }
+            "p2p_start" | "p2p_peer" => {
+                if let Some(session) = &mut self.session
+                    && value["requestId"].as_str() == Some(session.request_id.as_str())
+                    && let Some(signals) = &mut session.p2p {
+                    signals.deliver(&value);
                 }
             }
             "peer_disconnected" => {
@@ -788,7 +798,7 @@ impl Connection {
                 }
             }
             Decision::Grant => {
-                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "clipboard": self.state.config_snapshot().sync_clipboard }));
+                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "p2p": self.p2p_host.is_some(), "clipboard": self.state.config_snapshot().sync_clipboard }));
                 self.state.log("info", "连接密码验证通过，已允许对方连接");
             }
         }
@@ -814,7 +824,7 @@ impl Connection {
         }
         self.clear_pending_runtime();
         if allow {
-            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "clipboard": self.state.config_snapshot().sync_clipboard }));
+            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "p2p": self.p2p_host.is_some(), "clipboard": self.state.config_snapshot().sync_clipboard }));
             self.state.log("info", "已允许对方连接");
         } else {
             self.send_json(json!({
@@ -855,7 +865,7 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool, native_video: bool) {
+    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool, native_video: bool, p2p_enabled: bool) {
         if self.session.is_some() {
             return;
         }
@@ -892,13 +902,16 @@ impl Connection {
         let capture_visible = visible.clone();
         let relay_native = Arc::new(std::sync::atomic::AtomicBool::new(native_video && crate::native::enabled()));
         let initial_video = relay_native.clone();
+        let (p2p, attempt) = self.p2p_host.clone()
+            .filter(|_| native_video && p2p_enabled)
+            .map(crate::p2p::session).unzip();
         let offer = crate::lan::Host {
             local_ip: self.local_ip,
             request: request_id.to_owned(),
             control: self.ctrl_tx.clone(),
         };
         let capture_task = tokio::spawn(async move {
-            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer, initial_video)
+            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer, initial_video, attempt)
                 .await;
         });
 
@@ -926,6 +939,7 @@ impl Connection {
         };
 
         self.session = Some(ActiveSession {
+            p2p,
             relay_native,
             files,
             visible,
