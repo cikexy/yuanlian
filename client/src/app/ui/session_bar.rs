@@ -888,10 +888,10 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, path, native, lan_note, codec_note, host_version, video_target) = {
+        let (decode_ms, path, native, lan_note, codec_note, host_version, video_target, cipher) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame_latency_ms, s.video_path, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
-                s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target)
+                s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target, s.cipher)
         };
         let direct = path.direct();
         let hardware = direct && decode_ms.is_none();
@@ -950,15 +950,12 @@ impl SessionWindow {
                         stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
                         stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
-                        stats_row(
-                            ui,
-                            "控制通道",
-                            if secure {
-                                "WSS 中继转发（TLS）"
-                            } else {
-                                "WS 中继转发（未加密）"
-                            },
-                        );
+                        if let Some(cipher)=cipher {
+                            stats_row(ui, "控制通道", "中继转发（端到端加密）");
+                            stats_row(ui, "设备认证", "双向证书 · OPAQUE");
+                            stats_row(ui, "会话加密", cipher);
+                            stats_row(ui, "中继信令", if secure {"WSS"} else {"WS（未加密）"});
+                        }
                         stats_row(ui, "画面通道", path.label());
                         stats_row(
                             ui,
@@ -979,9 +976,9 @@ impl SessionWindow {
                                 1 => "DXGI · NVENC",
                                 3 => "DXGI · 硬件 MFT",
                                 2 => "SCK · VideoToolbox",
-                                _ => "原生 H.264",
+                                _ => "原生视频",
                             });
-                            stats_row(ui,"H.264 解码",if n.openh264 {"OpenH264 · 软解"} else if n.software {"系统软解"} else if cfg!(windows) {"D3D11"} else {"VideoToolbox"});
+                            stats_row(ui,&format!("{} 解码",n.codec.label()),if n.nvdec {"NVDEC · 硬解"} else if n.openh264 {"OpenH264 · 软解"} else if n.software {"系统软解"} else if cfg!(windows) {"D3D11"} else {"VideoToolbox"});
                             if let Some(reason) = n.fallback {
                                 stats_row(ui,"切换原因",reason);
                             }

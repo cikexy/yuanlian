@@ -29,7 +29,9 @@ pub struct SavedDevice {
     pub connect_count: u32,
     pub favorite: bool,
     /// Last password that successfully connected to this device. Empty when unknown.
-    pub password: String,
+    #[serde(skip_serializing)]
+    password: String,
+    remembered: bool,
 }
 
 impl SavedDevice {
@@ -50,6 +52,7 @@ impl SavedDevice {
 #[serde(rename_all = "camelCase", default)]
 struct HistoryData {
     devices: Vec<SavedDevice>,
+    pins: std::collections::BTreeMap<String, String>,
     // Unknown legacy fields (e.g. `records` written by older versions) are
     // ignored by serde and disappear the next time the file is saved.
 }
@@ -64,7 +67,7 @@ impl HistoryStore {
     /// Loads saved devices from `path`. Missing or corrupt files start empty; a
     /// corrupt file is kept as `history.json.bak` so it is not silently lost.
     pub fn load(path: PathBuf) -> Self {
-        let data = match fs::read_to_string(&path) {
+        let mut data = match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<HistoryData>(&text) {
                 Ok(mut data) => {
                     data.sanitize();
@@ -78,6 +81,17 @@ impl HistoryStore {
             },
             Err(_) => HistoryData::default(),
         };
+        for d in &mut data.devices {
+            let key = crate::vault::account(&path, &d.id);
+            if !d.password.is_empty() {
+                d.remembered = crate::vault::put(&key, Some(&d.password)).is_ok();
+                if !d.remembered {
+                    eprintln!("[warn] 无法迁移已保存密码，请解锁凭据库后重新连接");
+                }
+            } else if d.remembered {
+                d.password = crate::vault::get(&key).ok().flatten().unwrap_or_default();
+            }
+        }
         let store = Self {
             path,
             inner: Mutex::new(data),
@@ -89,7 +103,12 @@ impl HistoryStore {
 
     /// Saved devices sorted with favourites first, then most recently connected.
     pub fn devices(&self) -> Vec<SavedDevice> {
-        let mut devices = self.inner.lock().unwrap_or_else(|e| e.into_inner()).devices.clone();
+        let mut devices = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .clone();
         devices.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
@@ -113,7 +132,8 @@ impl HistoryStore {
     pub fn add_device(&self, id: &str, alias: &str) -> SavedDevice {
         let alias = alias.trim().chars().take(32).collect::<String>();
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let device = if let Some(existing) = data.devices.iter_mut().find(|device| device.id == id) {
+        let device = if let Some(existing) = data.devices.iter_mut().find(|device| device.id == id)
+        {
             existing.alias = alias;
             existing.clone()
         } else {
@@ -173,7 +193,12 @@ impl HistoryStore {
             return;
         }
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::vault::put(&crate::vault::account(&self.path, id), Some(&password)).is_err() {
+            eprintln!("[warn] 无法记住密码，系统凭据库不可用");
+            return;
+        }
         if let Some(device) = data.devices.iter_mut().find(|device| device.id == id) {
+            device.remembered = true;
             if device.password == password {
                 return;
             }
@@ -182,6 +207,7 @@ impl HistoryStore {
             data.devices.push(SavedDevice {
                 id: id.to_string(),
                 password,
+                remembered: true,
                 ..SavedDevice::default()
             });
             trim_devices(&mut data);
@@ -209,9 +235,62 @@ impl HistoryStore {
         let removed = data.devices.len() != before;
         drop(data);
         if removed {
+            let _ = crate::vault::put(&crate::vault::account(&self.path, id), None);
             self.save();
         }
         removed
+    }
+
+    pub fn check_pin(&self, server: &str, id: &str, fingerprint: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::protocol::valid_device_id(id).as_deref() == Some(id),
+            "设备 ID 无效"
+        );
+        let data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = data.pins.get(&format!("{server} · {id}")) {
+            anyhow::ensure!(
+                old == fingerprint,
+                "设备 {id} 的证书已变化，已阻止连接。核实对方身份后可在设置中移除旧记录。"
+            );
+        }
+        Ok(())
+    }
+    pub fn pin(&self, server: &str, id: &str, fingerprint: &str) -> anyhow::Result<()> {
+        self.check_pin(server, id, fingerprint)?;
+        let key = format!("{server} · {id}");
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = data.pins.get(&key) {
+            anyhow::ensure!(
+                old == fingerprint,
+                "设备 {id} 的证书已变化，已阻止连接。核实对方身份后可在设置中移除旧记录。"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(data.pins.len() < 500, "请先清理可信设备记录");
+        data.pins.insert(key.clone(), fingerprint.into());
+        drop(data);
+        if let Err(e) = self.try_save() {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pins
+                .remove(&key);
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn pins(&self) -> std::collections::BTreeMap<String, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pins
+            .clone()
+    }
+    pub fn unpin(&self, key: &str) {
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        data.pins.remove(key);
+        drop(data);
+        self.save();
     }
 
     pub fn toggle_favorite(&self, id: &str) -> Option<bool> {
@@ -225,36 +304,26 @@ impl HistoryStore {
     }
 
     fn save(&self) {
+        if let Err(e) = self.try_save() {
+            eprintln!("[warn] 无法保存设备列表：{e}");
+        }
+    }
+    fn try_save(&self) -> anyhow::Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let json = {
-            let data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match serde_json::to_string_pretty(&*data) {
-                Ok(json) => json,
-                Err(error) => {
-                    eprintln!("[warn] 无法序列化设备列表：{error}");
-                    return;
-                }
-            }
-        };
+        let json =
+            serde_json::to_string_pretty(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
         if let Some(parent) = self.path.parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                eprintln!("[warn] 无法创建配置目录 {}：{error}", parent.display());
-                return;
-            }
+            fs::create_dir_all(parent)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        if let Err(error) = fs::write(&tmp, json) {
-            eprintln!("[warn] 无法写入设备列表 {}：{error}", tmp.display());
-            return;
-        }
+        fs::write(&tmp, json)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         }
-        if let Err(error) = fs::rename(&tmp, &self.path) {
-            eprintln!("[warn] 无法保存设备列表 {}：{error}", self.path.display());
-        }
+        fs::rename(tmp, &self.path)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -267,10 +336,30 @@ impl HistoryData {
     fn sanitize(&mut self) {
         self.devices.retain(|device| !device.id.is_empty());
         for device in &mut self.devices {
-            device.id = device.id.chars().filter(|ch| ch.is_ascii_digit()).take(24).collect();
-            device.name = device.name.chars().filter(|ch| !ch.is_control()).take(48).collect();
-            device.alias = device.alias.chars().filter(|ch| !ch.is_control()).take(32).collect();
-            device.platform = device.platform.chars().filter(|ch| !ch.is_control()).take(24).collect();
+            device.id = device
+                .id
+                .chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .take(24)
+                .collect();
+            device.name = device
+                .name
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(48)
+                .collect();
+            device.alias = device
+                .alias
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(32)
+                .collect();
+            device.platform = device
+                .platform
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(24)
+                .collect();
             device.password = device
                 .password
                 .trim()
@@ -380,7 +469,10 @@ mod tests {
         // Manual devices and remarks.
         let added = store.add_device("555666777", "  办公室备用机  ");
         assert_eq!(added.alias, "办公室备用机");
-        assert_eq!(store.device("555666777").unwrap().display_name(), "办公室备用机");
+        assert_eq!(
+            store.device("555666777").unwrap().display_name(),
+            "办公室备用机"
+        );
         let renamed = store.add_device("555666777", "研发机");
         assert_eq!(renamed.alias, "研发机");
         assert_eq!(store.devices().len(), 3);
@@ -399,6 +491,30 @@ mod tests {
     }
 
     #[test]
+    fn old_password_is_migrated_without_plaintext() {
+        let path = temp_path("legacy-vault");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"devices":[{"id":"123456789","password":"migrate-me"}]}"#,
+        )
+        .unwrap();
+        let store = HistoryStore::load(path.clone());
+        assert_eq!(
+            store.password_for("123456789").as_deref(),
+            Some("migrate-me")
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("migrate-me"));
+        assert_eq!(
+            HistoryStore::load(path.clone())
+                .password_for("123456789")
+                .as_deref(),
+            Some("migrate-me")
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn remembers_device_passwords_across_reloads() {
         let path = temp_path("passwords");
         let store = HistoryStore::load(path.clone());
@@ -406,7 +522,10 @@ mod tests {
         assert_eq!(store.password_for("123456789"), None);
 
         store.remember_password("123456789", "  s3cret-pw  ");
-        assert_eq!(store.password_for("123456789").as_deref(), Some("s3cret-pw"));
+        assert_eq!(
+            store.password_for("123456789").as_deref(),
+            Some("s3cret-pw")
+        );
         // Unknown devices are added when their password becomes known.
         store.remember_password("222333444", "other-pw");
         assert_eq!(store.password_for("222333444").as_deref(), Some("other-pw"));
@@ -415,9 +534,18 @@ mod tests {
         store.remember_password("123456789", "new-pw");
         assert_eq!(store.password_for("123456789").as_deref(), Some("new-pw"));
 
+        assert!(!fs::read_to_string(&path).unwrap().contains("new-pw"));
+        store.pin("ws://local", "123456789", "one").unwrap();
         let reloaded = HistoryStore::load(path.clone());
-        assert_eq!(reloaded.password_for("123456789").as_deref(), Some("new-pw"));
-        assert_eq!(reloaded.password_for("222333444").as_deref(), Some("other-pw"));
+        assert!(reloaded.pin("ws://local", "123456789", "two").is_err());
+        assert_eq!(
+            reloaded.password_for("123456789").as_deref(),
+            Some("new-pw")
+        );
+        assert_eq!(
+            reloaded.password_for("222333444").as_deref(),
+            Some("other-pw")
+        );
 
         // Removing a device forgets its password too.
         assert!(reloaded.remove_device("123456789"));
@@ -457,7 +585,10 @@ mod tests {
         assert_eq!(store.devices().len(), 1);
         assert_eq!(store.password_for("123456789").as_deref(), Some("pw-1234"));
         let saved = fs::read_to_string(&path).unwrap();
-        assert!(!saved.contains("records"), "legacy records should be removed: {saved}");
+        assert!(
+            !saved.contains("records"),
+            "legacy records should be removed: {saved}"
+        );
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -479,7 +610,11 @@ mod tests {
 
     #[test]
     fn formats_timestamps() {
-        assert!(format_timestamp(0).contains("1970") || format_timestamp(0) == "—" || format_timestamp(0).contains('-'));
+        assert!(
+            format_timestamp(0).contains("1970")
+                || format_timestamp(0) == "—"
+                || format_timestamp(0).contains('-')
+        );
         let now = now_ms();
         let text = format_timestamp(now);
         assert!(text.starts_with("今天 "), "unexpected timestamp: {text}");

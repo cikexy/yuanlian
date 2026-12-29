@@ -21,9 +21,10 @@ pub struct Config {
     pub allow_input: bool,
     pub allow_assistance: bool,
     pub require_approval: bool,
-    /// Fixed connection password. When None a random password is generated and
-    /// rotated automatically after every session.
+    /// Only deserialized from pre-0.15 files for one-time migration.
+    #[serde(skip_serializing)]
     pub custom_password: Option<String>,
+    pub verifier: Option<crate::secure::Verifier>,
     /// Share the host's system audio with the controller.
     pub send_audio: bool,
     /// Synchronize plain-text clipboard contents both ways during a session.
@@ -46,6 +47,7 @@ impl Default for Config {
             allow_assistance: true,
             require_approval: false,
             custom_password: None,
+            verifier: None,
             send_audio: true,
             sync_clipboard: true,
             mac_keys: Default::default(),
@@ -57,7 +59,8 @@ impl Config {
     /// Clamp settings coming from an old or hand-edited config file.
     pub fn sanitize(&mut self) {
         self.server = normalize_server(&self.server).unwrap_or_else(|_| "ws://127.0.0.1:18080".to_string());
-        let name = self.name.trim();
+        let name = self.name.chars().filter(|c|!c.is_control()).collect::<String>();
+        let name = name.trim();
         self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };
         self.quality = self.quality.clamp(30, 95);
         self.max_fps = self.max_fps.clamp(5, 120);

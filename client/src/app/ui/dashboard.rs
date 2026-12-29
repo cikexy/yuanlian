@@ -235,7 +235,7 @@ impl App {
             return;
         }
         let id = protocol::format_device_id(cfg.id.as_deref().unwrap_or_default());
-        let fixed = cfg.custom_password.is_some();
+        let fixed = cfg.verifier.is_some();
         let busy = rt.connected.is_some();
         let (panel, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 106.0), Sense::hover());
@@ -288,7 +288,7 @@ impl App {
             },
         );
         let visible = self.show_local_password && !busy;
-        let value = if visible {
+        let value = if fixed { "已设置" } else if visible {
             rt.password.as_str()
         } else {
             "••••••••"
@@ -301,7 +301,7 @@ impl App {
             galley,
             TEXT,
         );
-        if field_icon(
+        if !fixed && field_icon(
             ui,
             mid,
             if visible { Icon::EyeOff } else { Icon::Eye },
@@ -345,11 +345,12 @@ impl App {
         ui.painter().text(
             share.center() + Vec2::new(13.0, 0.0),
             Align2::CENTER_CENTER,
-            "复制分享信息",
+            if fixed { "复制设备 ID" } else { "复制分享信息" },
             FontId::proportional(17.0),
             ACCENT,
         );
         if response.clicked() {
+            if fixed { ctx.copy_text(id.clone().to_string()); self.ui.toast("已复制设备 ID，固定密码请另行告知",false); return; }
             ctx.copy_text(format!("远联设备 ID：{id}\n验证码：{}", rt.password));
             self.ui.toast("已复制设备 ID 和验证码", false);
         }

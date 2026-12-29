@@ -1,0 +1,81 @@
+//! Per-profile secrets. Never fall back to writing a password to a file.
+use anyhow::Result;
+use std::path::Path;
+
+pub fn account(path: &Path, name: &str) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, path.to_string_lossy().as_bytes());
+    format!(
+        "{}-{name}",
+        data_encoding::HEXLOWER.encode(&hash.as_ref()[..16])
+    )
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn native_get(id: &str) -> Result<Option<String>> {
+    match keyring::Entry::new("io.yuanlian.remote", id)?.get_password() {
+        Ok(s) => Ok(Some(s)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub fn native_put(id: &str, value: Option<&str>) -> Result<()> {
+    let entry = keyring::Entry::new("io.yuanlian.remote", id)?;
+    match value {
+        Some(password) => entry.set_password(password)?,
+        None => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => (),
+            Err(e) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+pub fn get(_: &str) -> Result<Option<String>> {
+    Ok(None)
+}
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+pub fn put(_: &str, _: Option<&str>) -> Result<()> {
+    anyhow::bail!("系统凭据库不可用")
+}
+
+#[cfg(test)]
+static MOCK: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub fn get(id: &str) -> Result<Option<String>> {
+    Ok(MOCK.lock().unwrap().get(id).cloned())
+}
+#[cfg(test)]
+pub fn put(id: &str, value: Option<&str>) -> Result<()> {
+    let mut store = MOCK.lock().unwrap();
+    if let Some(v) = value {
+        store.insert(id.into(), v.into());
+    } else {
+        store.remove(id);
+    }
+    Ok(())
+}
+
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
+pub use {native_get as get, native_put as put};
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+#[ignore = "requires an unlocked native credential store, uses a disposable random test record"]
+fn isolated_native_vault_roundtrip() -> Result<()> {
+    let name = format!("vault-test-{}", rand::random::<u128>());
+    let first = "密".repeat(950);
+    assert_eq!(native_get(&name)?, None);
+    native_put(&name, Some(&first))?;
+    let result = (|| -> Result<()> {
+        anyhow::ensure!(native_get(&name)?.as_deref() == Some(first.as_str()));
+        native_put(&name, Some("更新后的测试验证码"))?;
+        anyhow::ensure!(native_get(&name)?.as_deref() == Some("更新后的测试验证码"));
+        Ok(())
+    })();
+    native_put(&name, None)?;
+    assert_eq!(native_get(&name)?, None);
+    result
+}

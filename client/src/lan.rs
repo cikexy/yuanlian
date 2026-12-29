@@ -415,6 +415,7 @@ async fn connect_on(
 pub async fn receive(
     local: IpAddr,
     value: serde_json::Value,
+    feedback: crate::native::Feedback,
     display: impl FnMut(video::Decoded),
     native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
@@ -433,16 +434,17 @@ pub async fn receive(
     if mode != 2 {
         return receive_stream(stream, decoder, display).await;
     }
-    receive_native(stream, Some(HANDSHAKE), native_display).await
+    receive_native(stream, Some(HANDSHAKE), feedback, native_display).await
 }
 
 pub(crate) async fn receive_native(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     idle_timeout: Option<Duration>,
+    feedback: crate::native::Feedback,
     mut native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
     ensure!(timeout(HANDSHAKE, stream.read_u8()).await?? == 2);
-    let (input, mut frames) = crate::native::worker(true);
+    let (input, mut frames) = crate::native::worker(true, feedback);
     let read = async {
         loop {
             // QUIC keepalives detect a dead path even when a minimized window
@@ -684,7 +686,7 @@ mod tests {
         let (mut sender, receiver) = tokio::io::duplex(16);
         sender.write_u8(2).await.unwrap();
         sender.write_u32(u32::MAX).await.unwrap();
-        let result = receive_native(receiver, Some(HANDSHAKE), |_| panic!("unexpected frame")).await;
+        let result = receive_native(receiver, Some(HANDSHAKE), None, |_| panic!("unexpected frame")).await;
         assert!(result.unwrap_err().to_string().contains("oversized"));
     }
 
@@ -707,7 +709,7 @@ mod tests {
         ensure!(mode == 2);
         sender.write_u8(mode).await?;
         let (ready, mut output) = mpsc::channel(1);
-        let reader = tokio::spawn(receive_native(client, Some(HANDSHAKE), move |p| {
+        let reader = tokio::spawn(receive_native(client, Some(HANDSHAKE), None, move |p| {
             let _ = ready.try_send(p);
         }));
         for seq in 0u32..4 {

@@ -45,7 +45,7 @@ impl VideoPath {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Relay => "中继转发",
+            Self::Relay => "中继转发（端到端加密）",
             Self::Lan => "局域网直连（TLS）",
             Self::Quic4 => "P2P 直连（QUIC · IPv4）",
             Self::Quic6 => "P2P 直连（QUIC · IPv6）",
@@ -58,6 +58,7 @@ pub struct Shared {
     pub files: Option<crate::transfer::Endpoint>,
     pub video_path: VideoPath,
     pub lan_note: Option<&'static str>,
+    pub cipher: Option<&'static str>,
     pub codec_note: Option<String>,
     pub host_version: Option<String>,
     pub video_target: Option<(u32, u32)>,
@@ -97,6 +98,7 @@ pub fn new_state() -> State {
         files: None,
         video_path: VideoPath::Relay,
         lan_note: None,
+        cipher: None,
         codec_note: None,
         host_version: None,
         video_target: None,
@@ -201,6 +203,7 @@ pub fn connect(
         guard.video_path = VideoPath::Relay;
         guard.lan_note = None;
         guard.codec_note = None;
+        guard.cipher = None;
         guard.host_version = None;
         guard.video_target = None;
         guard.video_error = None;
@@ -317,7 +320,7 @@ async fn run_attempt(
 ) {
     let ConnectRequest { server, id, password, sync_clipboard, viewer } = request;
     let url = match protocol::control_ws_url(&server, &id) {
-        Ok(url) => url,
+        Ok(url) => format!("{url}&e2ee=1"),
         Err(error) => {
             let detail = format!("中继服务器地址无效：{error}");
             fail(&shared, attempt, "无法建立连接", detail);
@@ -332,6 +335,7 @@ async fn run_attempt(
         };
     });
 
+    let mut capabilities=tokio::task::spawn_blocking(crate::native::codec::decoders);
     let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)).await {
         Err(_) => {
             let detail = "连接中继服务器超时，请检查网络或服务器地址。".to_string();
@@ -377,26 +381,31 @@ async fn run_attempt(
     let mut offers = 0;
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (signal_tx,mut signal_rx)=mpsc::unbounded_channel::<Message>();
+    let mut exchange:Option<crate::secure::Exchange>=None;
+    let channel=Arc::new(std::sync::OnceLock::<Arc<crate::secure::Channel>>::new());
+    let encryption=channel.clone();
     let writer = tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
+        loop {
+            let message=tokio::select!{
+                biased;
+                Some(signal)=signal_rx.recv()=>signal,
+                msg=out_rx.recv()=>match msg{
+                    Some(close @ Message::Close(_))=>close,
+                    Some(msg)=>{
+                        let Some(c)=encryption.get() else {break};
+                        let Ok(wire)=c.seal(msg) else {break};
+                        wire
+                    }
+                    None=>break,
+                }
+            };
             if sink.send(message).await.is_err() {
                 break;
             }
         }
         let _ = sink.close().await;
     });
-
-    // Announce who is connecting so the remote host can show and record it.
-    if let Some(viewer) = &viewer {
-        let hello = json!({
-            "type": "hello",
-            "clipboard": sync_clipboard,
-            "id": viewer.id,
-            "name": viewer.name,
-            "platform": viewer.platform,
-        });
-        let _ = out_tx.send(Message::Text(hello.to_string().into()));
-    }
 
     // Video decoding runs on its own task and always picks up the newest
     // frame, so JPEG decoding at 4K / high frame rates never blocks incoming
@@ -406,7 +415,7 @@ async fn run_attempt(
         shared.clone(), attempt, frame_rx, decode_video,
     )));
 
-    let mut auth_sent = false;
+    let mut handshake_id=String::new();
     let mut connected = false;
     let mut audio: Option<crate::audio::AudioPlayer> = None;
     let mut audio_failed = false;
@@ -465,6 +474,7 @@ async fn run_attempt(
                             let _ = out_tx.send(Message::Text(msg.to_string().into()));
                         }
                     }
+                    Some(Command::Json(_) | Command::Binary(_)) if !connected => continue,
                     Some(Command::Json(text)) => {
                         let _ = out_tx.send(Message::Text(text.into()));
                     }
@@ -498,6 +508,17 @@ async fn run_attempt(
                     drop(out_tx);
                     let _ = writer.await;
                     return;
+                };
+                let encrypted=matches!(incoming,Ok(Message::Binary(_)));
+                let incoming=match incoming {
+                    Ok(Message::Binary(bytes))=>{
+                        let Some(c)=channel.get() else {fail(&shared,attempt,"连接被阻止",crate::secure::UPGRADE.into());return;};
+                        match c.open(&bytes){
+                            Ok(msg)=>Ok(msg),
+                            Err(_)=>{fail(&shared,attempt,"已断开","收到无法验证的会话数据".into());return;}
+                        }
+                    }
+                    other=>other
                 };
                 match incoming {
                     Err(error) => {
@@ -572,12 +593,12 @@ async fn run_attempt(
                             if bytes.starts_with(crate::native::MAGIC) {
                                 if !relay_native || lock(&shared).video_path.direct() {continue;}
                                 let input=hw_input.get_or_insert_with(||{
-                                    let (tx,rx)=crate::native::worker(false);
+                                    let (tx,rx)=crate::native::worker(false,Some(out_tx.downgrade()));
                                     hw_output=rx;
                                     tx
                                 });
                                 if let Err(reason) = input.relay(&bytes) {
-                                    fallback(if reason == "H.264 解码中断" {input.failure()} else {reason});
+                                    fallback(if reason == "视频解码中断" {input.failure()} else {reason});
                                     relay_native=false;
                                     hw_input=None;
                                 }
@@ -593,25 +614,46 @@ async fn run_attempt(
                     Ok(Message::Text(text)) => {
                         let Ok(mut value) = serde_json::from_str::<Value>(text.as_str()) else { continue; };
                         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                        let signal=matches!(kind,"requesting"|"auth"|"connected"|"auth_result"|"p2p_start"|"p2p_peer"|"error");
+                        if encrypted==signal || (!encrypted && connected && !matches!(kind,"p2p_start"|"p2p_peer"|"error")) {continue;}
                         match kind {
-                            "requesting" => {
-                                if !auth_sent {
-                                    if let Some(request_id) = value.get("requestId").and_then(Value::as_str) {
-                                        auth_sent = true;
-                                        let auth = json!({"type": "auth", "requestId": request_id, "password": password, "files": true, "nativeVideo": crate::native::enabled(), "p2p": p2p_host.is_some()});
-                                        let _ = out_tx.send(Message::Text(auth.to_string().into()));
-                                        update(&shared, attempt, |s| {
-                                            if matches!(s.status, Status::Connecting { .. }) {
-                                                s.status = Status::Connecting {
-                                                    title: "正在验证连接密码…".to_string(),
-                                                    detail: "如果对方开启了连接确认，请让对方在客户端上点击「允许」".to_string(),
-                                                };
-                                            }
-                                        });
+                            "requesting" if exchange.is_none() && !connected => {
+                                if value["e2ee"]!=1 {fail(&shared,attempt,"需要升级",crate::secure::UPGRADE.into());return;}
+                                handshake_id=value["requestId"].as_str().unwrap_or("").to_owned();
+                                let mut identity=json!(viewer);
+                                identity["clipboard"]=json!(sync_clipboard);
+                                identity["videoCodecs"]=json!(tokio::time::timeout(Duration::from_millis(400), &mut capabilities).await.ok().and_then(|v|v.ok()).unwrap_or(0));
+                                match crate::secure::Exchange::viewer(&id,&handshake_id,identity,&password) {
+                                    Ok((x,data))=>{
+                                        exchange=Some(x);
+                                        let auth=json!({"type":"auth","requestId":handshake_id,"data":data,"files":true,"nativeVideo":crate::native::enabled(),"p2p":p2p_host.is_some(),"clipboard":sync_clipboard});
+                                        let _=signal_tx.send(Message::text(auth.to_string()));
+                                        update(&shared,attempt,|s|s.status=Status::Connecting{title:"正在验证设备…".into(),detail:"正在建立端到端加密连接，如需确认请在对方设备上点允许".into()});
                                     }
+                                    Err(e)=>{fail(&shared,attempt,"设备验证失败",e.to_string());return;}
+                                }
+                            }
+                            "auth" if !connected && value["requestId"]==handshake_id=>{
+                                let Some(x)=exchange.as_mut() else {continue;};
+                                match x.step(value["data"].as_str().unwrap_or(""),None,&password){
+                                    Ok(Some(data))=>{
+                                        let _=signal_tx.send(Message::text(json!({"type":"auth","requestId":handshake_id,"data":data}).to_string()));
+                                    }
+                                    _=>{fail(&shared,attempt,"验证失败","密码错误或设备身份不匹配，已停止连接".into());return;}
                                 }
                             }
                             "connected" if !connected => {
+                                let Some(c)=exchange.take().and_then(|x|x.channel) else {
+                                    fail(&shared,attempt,"未通过安全验证",crate::secure::UPGRADE.into());return;
+                                };
+                                if value["requestId"]!=handshake_id || value["host"]["id"]!=id || c.verify(&value["proof"],value["host"]["name"].as_str().unwrap_or(""),value["host"]["platform"].as_str().unwrap_or("")).is_err() {
+                                    fail(&shared,attempt,"未通过安全验证","设备身份或授权信息不匹配".into());return;
+                                }
+                                if let Some(store)=&history_store && let Err(e)=store.pin(&server,&id,&c.fingerprint){
+                                    fail(&shared,attempt,"证书变化",e.to_string());return;
+                                }
+                                update(&shared,attempt,|s|s.cipher=Some(c.cipher));
+                                let _=channel.set(c);
                                 connected = true;
                                 relay_native=crate::native::enabled() && value["nativeVideo"]==true;
                                 if !relay_native || value["p2p"] != true { p2p_host = None; }
@@ -651,11 +693,11 @@ async fn run_attempt(
                                     s.codec_note = Some((if !crate::native::enabled() {
                                         "本机硬解未启用"
                                     } else if value["nativeVideo"].is_null() {
-                                        "中继未报告 H.264 支持"
+                                        "中继未报告原生视频支持"
                                     } else if !relay_native {
                                         "对方未启用原生视频"
                                     } else {
-                                        "已协商，等待 H.264"
+                                        "已协商，等待视频"
                                     }).to_owned());
                                     s.lan_note = Some("未收到直连邀请");
                                     s.status = Status::Connected { peer_name, platform };
@@ -713,21 +755,26 @@ async fn run_attempt(
                             "p2p_start" if connected && relay_native && p2p_host.is_some()
                                 && request_id.is_some() && request_id.as_deref() == value["requestId"].as_str() => {
                                 if lock(&shared).video_path.direct() {continue;}
+                                let c=channel.get().unwrap();
+                                let Ok(cert)=serde_json::from_value::<Vec<u8>>(value["certificate"].take()) else {continue;};
+                                let Ok(cert)=c.check_offer(cert) else {continue;};
+                                let certificate=json!(cert);
                                 if let Some(mut previous) = lan_task.take() {
                                     previous.0.abort();
                                     let _ = (&mut previous.0).await;
                                 }
-                                let (mut tx, attempt_p2p) = crate::p2p::session(p2p_host.take().unwrap());
+                                let (mut tx, attempt_p2p) = crate::p2p::session(p2p_host.take().unwrap(),c.token());
                                 tx.deliver(&value);
                                 signals = Some(tx);
-                                let certificate = value["certificate"].take();
+
                                 let session = shared.clone();
                                 update(&session, attempt, |s| {
                                     s.video_path = VideoPath::Relay;
                                     s.lan_note = Some("正在尝试跨网 P2P");
                                 });
+                                let feedback=Some(out_tx.downgrade());
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
-                                    let _ = crate::p2p::receive(attempt_p2p, certificate, |p, v6| {
+                                    let _ = crate::p2p::receive(attempt_p2p, certificate, feedback, |p, v6| {
                                         let path = if v6 { VideoPath::Quic6 } else { VideoPath::Quic4 };
                                         show_native(&session, attempt, p, path);
                                     }).await;
@@ -755,8 +802,9 @@ async fn run_attempt(
                                 let session = shared.clone();
                                 let offer = value["offer"].clone();
                                 update(&shared,attempt,|s|s.lan_note=Some("正在尝试直连"));
+                                let feedback=Some(out_tx.downgrade());
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
-                                    let result = crate::lan::receive(ip, offer, |decoded| {
+                                    let result = crate::lan::receive(ip, offer, feedback, |decoded| {
                                         let (width, height) = decoded.image.dimensions();
                                         let image = Arc::new(FrameImage {native:None,width, height, rgba: decoded.image.into_raw()});
                                         update(&session, attempt, |s| {
@@ -1002,6 +1050,66 @@ mod tests {
 
     use super::*;
 
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    type WireError = tokio_tungstenite::tungstenite::Error;
+    struct TestPeer {
+        ws: Socket,
+        auth: Value,
+        channel: Option<Arc<crate::secure::Channel>>,
+    }
+    impl Stream for TestPeer {
+        type Item=Result<Message,WireError>;
+        fn poll_next(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Option<Self::Item>>{
+            use std::task::Poll;
+            match std::pin::Pin::new(&mut self.ws).poll_next(cx){
+                Poll::Ready(Some(Ok(Message::Binary(b))))=>Poll::Ready(Some(Ok(self.channel.as_ref().unwrap().open(&b).unwrap()))),
+                Poll::Ready(Some(Ok(Message::Text(t))))=>{
+                    assert!(self.channel.is_none(),"application data was sent in plaintext");
+                    let msg:Value=serde_json::from_str(&t).unwrap();
+                    if msg["type"]=="auth" {self.auth=msg;}
+                    Poll::Ready(Some(Ok(Message::Text(t))))
+                }
+                other=>other
+            }
+        }
+    }
+    impl TestPeer {
+        async fn close(&mut self,frame:Option<CloseFrame>)->Result<(),WireError>{self.ws.close(frame).await}
+        async fn send(&mut self,msg:Message)->Result<(),WireError>{
+            if let Some(c)=&self.channel{return self.ws.send(c.seal(msg).unwrap()).await;}
+            if let Message::Text(t)=&msg {
+                let mut v:Value=serde_json::from_str(t).unwrap();
+                if v["type"]=="requesting"{v["e2ee"]=json!(1);return self.ws.send(Message::text(v.to_string())).await;}
+                if v["type"]=="connected" {
+                    let req=v["requestId"].as_str().unwrap_or("dual").to_owned();
+                    let id=v["host"]["id"].as_str().unwrap_or("123456789").to_owned();
+                    if self.auth.is_null(){
+                        self.ws.send(Message::text(json!({"type":"requesting","requestId":req,"e2ee":1}).to_string())).await?;
+                        let _=next_text(self).await;
+                    }
+                    let p=match req.as_str(){"req-7"=>"pw-secret","dual"=>"test-only",_=>"pw"};
+                    let verifier=crate::secure::Verifier::new(p).unwrap();
+                    let mut x=crate::secure::Exchange::host(&id,&req).unwrap();
+                    let mut data=self.auth["data"].as_str().unwrap().to_owned();
+                    while let Some(out)=x.step(&data,Some(&verifier),"").unwrap(){
+                        self.ws.send(Message::text(json!({"type":"auth","requestId":req,"data":out}).to_string())).await?;
+                        let reply:Value=serde_json::from_str(&next_text(&mut self.ws).await).unwrap();
+                        data=reply["data"].as_str().unwrap().to_owned();
+                    }
+                    self.channel=x.channel;
+                    v["proof"]=json!(self.channel.as_ref().unwrap().approval(v["host"]["name"].as_str().unwrap_or(""),v["host"]["platform"].as_str().unwrap_or("")));
+                    v["requestId"]=json!(req);
+                    v["host"]["id"]=json!(id);
+                    return self.ws.send(Message::text(v.to_string())).await;
+                }
+            }
+            self.ws.send(msg).await
+        }
+    }
+    async fn test_peer(stream:tokio::net::TcpStream)->TestPeer{
+        TestPeer{ws:tokio_tungstenite::accept_async(stream).await.unwrap(),auth:Value::Null,channel:None}
+    }
+
     async fn wait_until(state: &State, what: &str, pred: impl Fn(&Shared) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
@@ -1069,7 +1177,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(json!({"type":"requesting","requestId":"current"}).to_string().into())).await.unwrap();
             let _auth = next_text(&mut ws).await;
             for msg in [
@@ -1095,7 +1203,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(json!({"type":"requesting","requestId":"new"}).to_string().into())).await.unwrap();
             let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
             assert_eq!(auth["files"], true);
@@ -1167,9 +1275,7 @@ mod tests {
             (state, connection)
         };
         let (first, a) = open("123456789");
-        let mut peer_a = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
+        let mut peer_a = test_peer(listener.accept().await.unwrap().0).await;
         let paired = Message::Text(json!({"type":"connected"}).to_string().into());
         peer_a.send(paired.clone()).await.unwrap();
         let _: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
@@ -1186,10 +1292,8 @@ mod tests {
         );
 
         let (second, b) = open("987654321");
-        let mut peer_b = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
-        peer_b.send(paired).await.unwrap();
+        let mut peer_b = test_peer(listener.accept().await.unwrap().0).await;
+        peer_b.send(Message::text(json!({"type":"connected","host":{"id":"987654321"}}).to_string())).await.unwrap();
         wait_until(&second, "second session", |s| s.status.is_connected()).await;
         peer_a
             .send(Message::Binary(frame.clone().into()))
@@ -1236,7 +1340,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
 
             ws.send(Message::Text(
                 json!({"type": "requesting", "requestId": "req-7"}).to_string().into(),
@@ -1246,7 +1350,8 @@ mod tests {
             let auth: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
             assert_eq!(auth["type"], "auth");
             assert_eq!(auth["requestId"], "req-7");
-            assert_eq!(auth["password"], "pw-secret");
+            assert!(auth.get("password").is_none());
+            assert!(!auth.to_string().contains("pw-secret"));
 
             ws.send(Message::Text(
                 json!({
@@ -1357,7 +1462,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(
                 json!({"type": "requesting", "requestId": "req-1"}).to_string().into(),
             ))
@@ -1397,7 +1502,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(
                 json!({"type": "error", "code": "host_offline", "message": "被控设备已离线"})
                     .to_string()
@@ -1425,7 +1530,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(json!({"type": "error", "code": "invalid_id"}).to_string().into()))
                 .await
                 .unwrap();
@@ -1460,7 +1565,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ws = test_peer(stream).await;
                 let _ = ws.send(Message::Close(Some(frame))).await;
                 drain_until_close(&mut ws).await;
             });
@@ -1493,25 +1598,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(json!({"type": "requesting", "requestId": "req-h"}).to_string().into()))
                 .await
                 .unwrap();
-            let mut saw_hello = false;
-            let mut saw_auth = false;
-            while !(saw_hello && saw_auth) {
-                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
-                match value["type"].as_str().unwrap_or("") {
-                    "hello" => {
-                        assert_eq!(value["id"], "952897884");
-                        assert_eq!(value["name"], "家里的 Mac");
-                        assert_eq!(value["platform"], "macos");
-                        saw_hello = true;
-                    }
-                    "auth" => saw_auth = true,
-                    other => panic!("unexpected message: {other}"),
-                }
-            }
+            let first:Value=serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            let identity:Value=serde_json::from_str(first["data"].as_str().unwrap()).unwrap();
+            assert_eq!(identity[2]["id"],"952897884");
+            assert_eq!(identity[2]["name"],"家里的 Mac");
+            assert_eq!(identity[2]["platform"],"macos");
             ws.send(Message::Text(
                 json!({
                     "type": "connected",
@@ -1563,7 +1658,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(
                 json!({"type": "error", "code": "host_offline", "message": "被控设备不在线"}).to_string().into(),
             ))
@@ -1610,24 +1705,15 @@ mod tests {
         let remote_expected = remote_text.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(
                 json!({"type": "requesting", "requestId": "req-clip"}).to_string().into(),
             ))
             .await
             .unwrap();
-            let (mut hello, mut auth) = (false, false);
-            while !(hello && auth) {
-                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
-                match value["type"].as_str() {
-                    Some("hello") => {
-                        assert_eq!(value["clipboard"], true);
-                        hello = true;
-                    }
-                    Some("auth") => auth = true,
-                    _ => {}
-                }
-            }
+            let first:Value=serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(first["type"],"auth");
+            assert_eq!(first["clipboard"],true);
             ws.send(Message::Text(
                 json!({
                     "type": "connected",
@@ -1744,19 +1830,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = test_peer(stream).await;
             ws.send(Message::Text(json!({"type": "requesting", "requestId": "req-img"}).to_string().into()))
                 .await
                 .unwrap();
-            let (mut saw_auth, mut saw_hello) = (false, false);
-            while !(saw_auth && saw_hello) {
-                let value: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
-                match value["type"].as_str() {
-                    Some("auth") => saw_auth = true,
-                    Some("hello") => saw_hello = true,
-                    _ => {}
-                }
-            }
+            let first:Value=serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(first["type"],"auth");
+            assert_eq!(first["clipboard"],true);
             ws.send(Message::Text(
                 json!({
                     "type": "connected",

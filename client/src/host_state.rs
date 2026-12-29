@@ -27,20 +27,6 @@ pub fn generate_password() -> String {
         .collect()
 }
 
-/// Constant-time comparison for the short temporary password.
-pub fn password_matches(expected: &str, candidate: &str) -> bool {
-    let a = expected.as_bytes();
-    let b = candidate.as_bytes();
-    let mut diff = (a.len() ^ b.len()) as u8;
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let x = *a.get(i).unwrap_or(&0);
-        let y = *b.get(i).unwrap_or(&0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
@@ -170,13 +156,8 @@ impl HostState {
     /// repeated failures. A user-defined fixed password never rotates; the
     /// random temporary password is regenerated every time.
     pub fn rotate_password(&self, reason: &str) -> String {
-        if let Some(custom) = self.config_snapshot().custom_password {
-            {
-                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.password = custom.clone();
-            }
-            self.log("info", format!("当前使用自定义密码，{reason}后保持不变"));
-            return custom;
+        if self.config_snapshot().verifier.is_some() {
+            return String::new();
         }
         let password = generate_password();
         {
@@ -229,13 +210,4 @@ mod tests {
         assert!(!a.chars().any(|c| matches!(c, '0' | 'o' | '1' | 'l' | 'i')));
     }
 
-    #[test]
-    fn password_comparison_is_exact() {
-        assert!(password_matches("abcd2345", "abcd2345"));
-        assert!(!password_matches("abcd2345", "abcd2346"));
-        assert!(!password_matches("abcd2345", "abcd234"));
-        assert!(!password_matches("abcd2345", "abcd23456"));
-        assert!(!password_matches("", "x"));
-        assert!(password_matches("", ""));
-    }
 }

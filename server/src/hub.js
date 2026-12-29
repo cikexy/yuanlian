@@ -3,29 +3,32 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { isValidHostId } from './registry.js';
 import { Rendezvous } from './p2p.js';
 
-// 4K JPEG frames can be a few MB each; keep enough socket headroom for them
-// while still dropping video under sustained backpressure (never buffering unbounded).
-const MAX_BUFFERED_FRAMES = 8 * 1024 * 1024;
-// Generous ceiling for host -> viewer JSON (clipboard, pong, status). Input
-// text is still capped separately at 4096 characters.
-const MAX_CONTROL_TEXT = 256 * 1024;
-const FILE_OPS = new Set(['offer', 'accept', 'chunk', 'ack', 'finish', 'saved', 'cancel']);
-function fileMessage(msg, ctrl) {
-  const data = msg.data;
-  if (!ctrl.files || msg.requestId !== ctrl.id || !FILE_OPS.has(data?.op)
-      || !Number.isInteger(data.id) || data.id < 0 || data.id > 0xffffffff) return false;
-  if (data.op === 'chunk') return typeof data.bytes === 'string' && data.bytes.length <= 131072;
-  return JSON.stringify(data).length <= 1024;
+// Application data is an ordered TLS 1.3 stream. Only endpoints can
+// classify frames. Never drop a record: disconnect a stalled peer instead.
+const MAX_QUEUED = 40 * 1024 * 1024;
+const MAX_SIGNAL = 24 * 1024;
+function forwardRecord(ws, data) {
+  if (ws.readyState !== WebSocket.OPEN || data.length < 22
+    || data[0] !== 23 || data[1] !== 3 || data[2] !== 3) return;
+  if (ws.bufferedAmount > MAX_QUEUED) { ws.terminate(); return; }
+  try { ws.send(data, { binary: true }); } catch { ws.terminate(); }
 }
-const MAX_INPUT_TEXT = 4096;
-// 32768 Unicode characters can be up to 65536 UTF-16 code units in JS.
-const MAX_CLIPBOARD_CHARS = 64 * 1024;
-// YLI1 = clipboard image (PNG). Kept below the 32 MB WebSocket payload limit.
-const CLIPBOARD_IMAGE_MAGIC = Buffer.from('YLI1');
-const MAX_CLIPBOARD_IMAGE_BYTES = 24 * 1024 * 1024;
-const MAX_AUTH_ATTEMPTS = 5;
-const MAX_PASSWORD_LENGTH = 128;
-const INPUT_KINDS = new Set(['mouse_move', 'mouse_button', 'wheel', 'key', 'text']);
+
+function handshake(ctrl, msg, fromHost) {
+  if (!ctrl || ctrl.state !== 'pending' || ctrl.id !== msg.requestId
+    || ctrl.step >= 5 || (ctrl.step % 2 === 1) !== fromHost
+    || typeof msg.data !== 'string' || !msg.data.length || msg.data.length > 16384
+    || 'password' in msg) return;
+  if (!ctrl.step) {
+    ctrl.files = msg.files === true;
+    ctrl.nativeVideo = msg.nativeVideo === true;
+    ctrl.p2p = msg.p2p === true;
+    ctrl.clipboard = msg.clipboard === true;
+  }
+  ctrl.step += 1;
+  sendJson(fromHost ? ctrl.ws : ctrl.host.ws,
+    { type: 'auth', requestId: ctrl.id, data: msg.data, step: ctrl.step });
+}
 
 class SlidingWindowLimiter {
   constructor(limit, windowMs) {
@@ -86,7 +89,7 @@ function normalizeIp(address = '') {
 
 function textField(value, maxLength) {
   if (typeof value !== 'string') return '';
-  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLength);
+  return [...value.replace(/[\u0000-\u001f\u007f]/g, '').trim()].slice(0, maxLength).join('');
 }
 
 export class Hub {
@@ -226,19 +229,25 @@ export class Hub {
 
     ws.on('message', (data, isBinary) => {
       if (!host) {
-        if (isBinary) return;
+        if (isBinary || data.length > MAX_SIGNAL) return;
         let msg;
         try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
         if (!msg || msg.type !== 'register') return;
         clearTimeout(registrationTimer);
+        if (msg.e2ee !== 1) {
+          sendJson(ws, { type: 'error', code: 'upgrade_required', message: '请升级到 v0.15.0 或更高版本' });
+          ws.close(4009, 'upgrade_required');
+          return;
+        }
         host = this.#registerHost(ws, ip, msg);
         return;
       }
 
       if (isBinary) {
-        this.#fromHostBinary(host, data);
+        if (host.controller) forwardRecord(host.controller.ws, data);
         return;
       }
+      if (data.length > MAX_SIGNAL) return;
       let msg;
       try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
       if (!msg || typeof msg.type !== 'string') return;
@@ -273,12 +282,13 @@ export class Hub {
     };
     this.hosts.set(host.id, host);
 
-    sendJson(ws, { type: 'registered', id: host.id, secret: credentials.secret });
+    sendJson(ws, { type: 'registered', e2ee: 1, id: host.id, secret: credentials.secret });
     this.logger.info?.(`[hub] host online id=${host.id} ip=${ip} platform=${host.platform} reused=${credentials.reused}`);
     return host;
   }
 
   #fromHost(host, msg) {
+    if (msg.type === 'auth') return handshake(host.pending, msg, true);
     if (msg.type === 'auth_result') {
       this.#handleAuthResult(host, msg);
       return;
@@ -315,46 +325,12 @@ export class Hub {
         });
       return;
     }
-    if (msg.type === 'p2p_start' || msg.type === 'p2p_peer' || msg.type === 'connected') return;
-    if (msg.type === 'lan_video' && msg.requestId !== ctrl.id) return;
-    if (msg.type === 'file' && !fileMessage(msg, ctrl)) return;
-    if (msg.type === 'clipboard' && (!ctrl.clipboard || typeof msg.text !== 'string'
-      || !msg.text.length || msg.text.length > MAX_CLIPBOARD_CHARS)) return;
-    if (msg.type === 'pong') {
-      sendJson(ctrl.ws, { type: 'pong', t: msg.t });
-      return;
-    }
-
-    // Forward small control/status JSON from host to the paired viewer.
-    const encoded = JSON.stringify(msg);
-    if (encoded.length > MAX_CONTROL_TEXT) return;
-    if (ctrl.ws.readyState === WebSocket.OPEN) {
-      try { ctrl.ws.send(encoded); } catch { /* close handler cleans up */ }
-    }
-  }
-
-  #fromHostBinary(host, data) {
-    const ctrl = host.controller;
-    if (!ctrl || ctrl.ws.readyState !== WebSocket.OPEN) return;
-    // YLF1 = JPEG video frame, YLA1 = PCM system-audio packet. Only video is
-    // dropped under backpressure; audio packets are tiny and keep flowing so
-    // sound never cuts out just because the video link is congested.
-    const isAudio = data.length >= 4
-      && data[0] === 0x59 && data[1] === 0x4c && data[2] === 0x41 && data[3] === 0x31;
-    const isClipboardImage = data.length >= 4 && data.subarray(0, 4).equals(CLIPBOARD_IMAGE_MAGIC);
-    if (isClipboardImage && (!ctrl.clipboard || data.length > MAX_CLIPBOARD_IMAGE_BYTES)) return;
-    if (!isAudio && !isClipboardImage && ctrl.ws.bufferedAmount > MAX_BUFFERED_FRAMES) return;
-    try {
-      ctrl.ws.send(data, { binary: true });
-    } catch {
-      /* close handler cleans up */
-    }
   }
 
   #handleAuthResult(host, msg) {
     const ctrl = host.pending;
     if (!ctrl || msg.requestId !== ctrl.id) return;
-    ctrl.authInFlight = false;
+    if (msg.ok === true && (ctrl.step !== 5 || typeof msg.proof !== 'string' || msg.proof.length !== 44)) return;
 
     if (msg.ok === true) {
       if (host.controller) {
@@ -371,7 +347,7 @@ export class Hub {
       ctrl.p2p = Boolean(this.p2p.port && ctrl.nativeVideo && ctrl.p2p && msg.p2p === true);
       ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
-        type: 'connected',
+        type: 'connected', proof: msg.proof,
         files: ctrl.files,
         nativeVideo: ctrl.nativeVideo,
         p2p: ctrl.p2p,
@@ -385,13 +361,9 @@ export class Hub {
     }
 
     const reason = textField(msg.reason, 120) || '认证失败';
-    ctrl.failedAttempts += 1;
-    ctrl.authAttempts += 1;
-    if (ctrl.failedAttempts >= MAX_AUTH_ATTEMPTS) {
-      this.#failControl(ctrl, 4003, 'auth_failed', '密码错误次数过多，请重新连接');
-      return;
-    }
     sendJson(ctrl.ws, { type: 'auth_result', ok: false, reason });
+    ctrl.state = 'closing';
+    ctrl.ws.close(4003, 'auth_failed');
   }
 
   #hostClosed(host) {
@@ -449,12 +421,9 @@ export class Hub {
       targetId,
       host: null,
       state: 'new',
-      failedAttempts: 0,
-      authAttempts: 0,
-      authInFlight: false,
+      step: 0,
       authTimer: null,
       connectedAt: Date.now(),
-      viewer: null,
     };
     this.controls.set(ctrl.id, ctrl);
 
@@ -464,6 +433,10 @@ export class Hub {
     ws.on('close', () => this.#detachController(ctrl));
     ws.on('message', (data, isBinary) => this.#fromControl(ctrl, data, isBinary));
 
+    if (url.searchParams.get('e2ee') !== '1') {
+      this.#failControl(ctrl, 4009, 'upgrade_required', '请升级到 v0.15.0 或更高版本');
+      return;
+    }
     if (!isValidHostId(targetId)) {
       this.#failControl(ctrl, 4000, 'invalid_id', '设备 ID 格式不正确');
       return;
@@ -491,88 +464,24 @@ export class Hub {
     }, this.config.pendingTimeoutMs);
     ctrl.authTimer.unref?.();
 
-    sendJson(ctrl.ws, { type: 'requesting', requestId: ctrl.id });
-    sendJson(host.ws, { type: 'incoming', requestId: ctrl.id, viewer: ctrl.viewer });
+    sendJson(ctrl.ws, { type: 'requesting', e2ee: 1, requestId: ctrl.id });
+    sendJson(host.ws, { type: 'incoming', requestId: ctrl.id });
   }
 
   #fromControl(ctrl, data, isBinary) {
     if (isBinary) {
-      // Binary clipboard image (screenshot) from viewer to host.
-      if (ctrl.state !== 'paired' || !ctrl.clipboard) return;
-      if (data.length <= 12 || data.length > MAX_CLIPBOARD_IMAGE_BYTES) return;
-      if (!data.subarray(0, 4).equals(CLIPBOARD_IMAGE_MAGIC)) return;
-      const host = ctrl.host;
-      if (!host || host.controller !== ctrl || host.ws.readyState !== WebSocket.OPEN) return;
-      try { host.ws.send(data, { binary: true }); } catch { /* close handler cleans up */ }
+      if (ctrl.state === 'paired' && ctrl.host?.controller === ctrl) forwardRecord(ctrl.host.ws, data);
       return;
     }
-    const raw = data.toString('utf8');
-    if (raw.length > MAX_CONTROL_TEXT) return;
+    if (data.length > MAX_SIGNAL || ctrl.state !== 'pending' || ctrl.host?.pending !== ctrl) return;
     let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
-    if (!msg || typeof msg.type !== 'string') return;
-
-    if (msg.type === 'hello' && ctrl.state === 'pending' && !ctrl.authInFlight) {
-      ctrl.clipboard = msg.clipboard !== false;
-      // Optional display identity of the viewer, forwarded to the host for
-      // connection history and approval prompts. Never trusted for auth.
-      ctrl.viewer = {
-        id: textField(msg.id, 24),
-        name: textField(msg.name, 48),
-        platform: textField(msg.platform, 24),
-      };
+    try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
+    if (msg?.type !== 'auth') return;
+    if ('password' in msg) {
+      this.#failControl(ctrl, 4009, 'upgrade_required', '禁止明文密码');
       return;
     }
-
-    if (ctrl.state === 'pending') {
-      if (msg.type !== 'auth') return;
-      if (ctrl.authInFlight) return;
-      if (typeof msg.password !== 'string' || msg.password.length === 0 || msg.password.length > MAX_PASSWORD_LENGTH) {
-        sendJson(ctrl.ws, { type: 'auth_result', ok: false, reason: '密码格式不正确' });
-        return;
-      }
-      const host = ctrl.host;
-      if (!host || host.pending !== ctrl || host.ws.readyState !== WebSocket.OPEN) {
-        this.#failControl(ctrl, 4004, 'host_offline', '被控设备已离线');
-        return;
-      }
-      ctrl.authInFlight = true;
-      ctrl.files = msg.files === true;
-      ctrl.nativeVideo = msg.nativeVideo === true;
-      ctrl.p2p = msg.p2p === true;
-      sendJson(host.ws, { type: 'auth', requestId: ctrl.id, password: msg.password, viewer: ctrl.viewer });
-      return;
-    }
-
-    if (ctrl.state !== 'paired') return;
-    const host = ctrl.host;
-    if (!host || host.controller !== ctrl || host.ws.readyState !== WebSocket.OPEN) return;
-
-    if (msg.type === 'file') {
-      if (fileMessage(msg, ctrl)) sendJson(host.ws, { type: 'file', requestId: ctrl.id, data: msg.data });
-    } else if (msg.type === 'input') {
-      if (!INPUT_KINDS.has(msg.kind)) return;
-      if (msg.kind === 'text' && (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_INPUT_TEXT)) return;
-      sendJson(host.ws, msg);
-    } else if (msg.type === 'clipboard' && ctrl.clipboard) {
-      // Plain-text clipboard sync from viewer to host.
-      if (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > MAX_CLIPBOARD_CHARS) return;
-      sendJson(host.ws, { type: 'clipboard', text: msg.text });
-    } else if (msg.type === 'control') {
-      // Whitelisted 控制中心 commands from the paired viewer to the host.
-      if (msg.action === 'video_fallback' && ctrl.nativeVideo) {
-        ctrl.nativeVideo = false;
-        sendJson(host.ws, { type: 'control', action: 'video_fallback' });
-      } else if (msg.action === 'visibility' && typeof msg.active === 'boolean') {
-        sendJson(host.ws, { type: 'control', action: 'visibility', active: msg.active });
-      } else if (msg.action === 'next_monitor') {
-        sendJson(host.ws, { type: 'control', action: 'next_monitor' });
-      } else if (msg.action === 'quality' && ['auto', 'original', 'balanced', 'smooth'].includes(msg.preset)) {
-        sendJson(host.ws, { type: 'control', action: 'quality', preset: msg.preset });
-      }
-    } else if (msg.type === 'ping') {
-      sendJson(host.ws, { type: 'ping', t: msg.t });
-    }
+    handshake(ctrl, msg, false);
   }
 
   #detachController(ctrl) {

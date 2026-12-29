@@ -1,4 +1,7 @@
-//! Native H.264 access units. Contexts never cross worker threads.
+//! Native H.264, HEVC and AV1 access units. Contexts never cross worker threads.
+pub mod codec;
+use codec::Codec;
+use std::sync::atomic::AtomicU32;
 mod low_delay;
 mod pacing;
 use anyhow::{Result, bail, ensure};
@@ -46,6 +49,8 @@ pub struct Settings {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
+    pub codec: Codec,
+    pub nvdec: bool,
     pub input_fps: Option<u32>,
     pub fallback: Option<&'static str>,
     pub software: bool,
@@ -120,12 +125,16 @@ mod ffi {
             fps: u32,
             q: u32,
             #[cfg(target_os = "macos")] capture_cursor: u32,
+            codec: u32,
             info: *mut u32,
         ) -> *mut c_void;
         pub fn yl_encoder_next(enc: *mut c_void, packet: *mut *const u8, times: *mut u32) -> i32;
         pub fn yl_encoder_rate(enc: *mut c_void, bps: u32) -> i32;
         pub fn yl_encoder_close(enc: *mut c_void);
-        pub fn yl_decoder_open(w: u32, h: u32, cpu: u32) -> *mut c_void;
+        pub fn yl_video_codecs() -> u32;
+        #[cfg(windows)]
+        pub fn yl_nvdec(d: *mut c_void) -> u32;
+        pub fn yl_decoder_open(w: u32, h: u32, cpu: u32, codec: u32) -> *mut c_void;
         pub fn yl_decode(dec: *mut c_void, data: *const u8, n: u32, out: *mut u8) -> i32;
         pub fn yl_decoder_close(dec: *mut c_void);
         pub fn yl_take_surface(dec: *mut c_void) -> *mut c_void;
@@ -135,6 +144,7 @@ mod ffi {
 }
 
 pub struct Encoder {
+    codec: Codec,
     pacing: pacing::Pacing,
     handle: *mut std::ffi::c_void,
     info: [u32; 3],
@@ -150,7 +160,7 @@ impl Drop for Encoder {
     }
 }
 impl Encoder {
-    pub fn open(settings: Settings) -> Result<Self> {
+    fn with_codec(settings: Settings, codec: Codec) -> Result<Self> {
         ensure!(enabled(), "native video unavailable");
         let mut info = [0; 3];
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
@@ -162,6 +172,7 @@ impl Encoder {
                 settings.quality.into(),
                 #[cfg(target_os = "macos")]
                 settings.capture_cursor.into(),
+                codec as u32,
                 info.as_mut_ptr(),
             )
         };
@@ -172,6 +183,7 @@ impl Encoder {
         }
         ensure!(!handle.is_null(), "hardware encoder unavailable");
         let encoder = Self {
+            codec,
             pacing: pacing::Pacing::new(settings, info[0], info[1]),
             handle,
             info,
@@ -211,7 +223,7 @@ impl Encoder {
         buf.extend_from_slice(MAGIC);
         for field in [
             self.info[0] << 16 | self.info[1],
-            self.info[2],
+            self.info[2] | ((self.codec as u32) << 8),
             self.seq,
             times[0],
             times[1],
@@ -219,7 +231,13 @@ impl Encoder {
             buf.extend_from_slice(&field.to_be_bytes());
         }
         let access = unsafe { std::slice::from_raw_parts(data, len as usize) };
-        if self.info[2] == 2 {
+        if self.codec != Codec::H264 && self.seq == 0 {
+            ensure!(
+                self.codec.inspect(access)?.1,
+                "missing initial codec headers"
+            );
+        }
+        if self.codec == Codec::H264 && self.info[2] == 2 {
             buf.extend_from_slice(&low_delay::videotoolbox(access));
         } else {
             buf.extend_from_slice(access);
@@ -389,6 +407,8 @@ fn decode_openh264(
 
 #[derive(Default)]
 pub struct Decoder {
+    codec: Codec,
+    nvdec: bool,
     share: bool,
     rate: Option<(Instant, u32)>,
     input_fps: Option<u32>,
@@ -460,7 +480,17 @@ impl Decoder {
         }
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         unsafe {
-            self.handle = ffi::yl_decoder_open(self.size.0, self.size.1, self.software.into());
+            self.handle = ffi::yl_decoder_open(
+                self.size.0,
+                self.size.1,
+                self.software.into(),
+                self.codec as u32,
+            );
+            #[cfg(windows)]
+            {
+                self.nvdec = !self.handle.is_null() && ffi::yl_nvdec(self.handle) != 0;
+                self.share &= !self.nvdec && !crate::windows_startup::compatible();
+            }
         }
     }
 
@@ -553,18 +583,27 @@ impl Decoder {
     pub fn decode(&mut self, packet: &[u8], read_us: Option<u32>) -> Result<Option<Picture>> {
         ensure!(
             packet.starts_with(MAGIC) && packet.len() > HEADER && packet.len() <= LIMIT,
-            "H.264 包长度或标识异常"
+            "视频包长度或标识异常"
         );
         let field = |i: usize| u32::from_be_bytes(packet[i..i + 4].try_into().unwrap());
         let (w, h) = (field(4) >> 16, field(4) & 65535);
-        check_size(w, h).map_err(|_| anyhow::anyhow!("H.264 分辨率异常"))?;
+        check_size(w, h).map_err(|_| anyhow::anyhow!("视频分辨率异常"))?;
+        let codec = Codec::from_backend(field(8))?;
         let seq = field(12);
         let data = &packet[HEADER..];
         ensure!(
-            data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]),
+            codec != Codec::H264 || data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]),
             "H.264 帧格式异常"
         );
         let start = Instant::now();
+        if self.codec != codec {
+            self.close();
+            self.codec = codec;
+            self.software = false;
+            self.skip_independent = false;
+            self.fallback = None;
+            self.size = (0, 0);
+        }
         if seq == 0 || self.size != (w, h) {
             self.close();
             self.recovering = None;
@@ -581,13 +620,28 @@ impl Decoder {
             self.recover("缺帧后未等到关键帧");
         }
         self.next = seq.wrapping_add(1);
-        let unit = self.params.inspect(data)?;
+        let unit = if codec == Codec::H264 {
+            self.params.inspect(data)?
+        } else {
+            let (picture, idr) = codec.inspect(data)?;
+            AccessUnit {
+                picture,
+                idr,
+                sps: true,
+                pps: true,
+            }
+        };
         self.received = self.received.saturating_add(1);
         self.keyframes = self.keyframes.saturating_add(u32::from(unit.idr));
-        if !unit.picture || (!self.is_open() && (!unit.idr || !self.params.complete())) {
+        if !unit.picture
+            || (!self.is_open() && (!unit.idr || (codec == Codec::H264 && !self.params.complete())))
+        {
             let (since, reason) = *self.recovering.get_or_insert((start, "未收到完整关键帧"));
             if since.elapsed() >= RECOVERY_LIMIT {
-                if !self.params.complete() && (unit.idr || reason == "未收到完整关键帧") {
+                if codec == Codec::H264
+                    && !self.params.complete()
+                    && (unit.idr || reason == "未收到完整关键帧")
+                {
                     bail!("缺少 SPS/PPS 解码参数");
                 }
                 bail!(reason);
@@ -602,7 +656,11 @@ impl Decoder {
                 Some((count.saturating_sub(1) as f32 / elapsed.as_secs_f32()).round() as u32);
             self.rate = Some((start, 1));
         }
-        let data = self.params.with_headers(&unit, data);
+        let data = if codec == Codec::H264 {
+            self.params.with_headers(&unit, data)
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
         // Older Mac hosts did not signal zero reorder depth.
         #[cfg(windows)]
         let data = if field(8) == 2 && unit.idr {
@@ -612,10 +670,15 @@ impl Decoder {
         };
         if !self.is_open() {
             #[cfg(windows)]
-            if std::env::var_os("YUANLIAN_FORCE_OPENH264").is_some() {
+            if codec == Codec::H264 && std::env::var_os("YUANLIAN_FORCE_OPENH264").is_some() {
                 self.software = true;
             }
             self.open();
+            ensure!(
+                codec == Codec::H264 || self.is_open(),
+                "{} 硬件解码不可用",
+                codec.label()
+            );
             if !self.is_open() && !self.software {
                 self.fallback = Some("硬解初始化失败");
                 self.software = true;
@@ -631,6 +694,14 @@ impl Decoder {
         };
         let mut result = self.feed(&data, &mut nv12);
         if result <= 0 && !self.software {
+            if codec != Codec::H264 {
+                ensure!(
+                    result == 0 && self.misses < 8,
+                    "{} 硬解失败，改用 H.264",
+                    codec.label()
+                );
+                return Ok(None);
+            }
             self.startup.remember(&data, unit.idr);
             if result == 0 && self.misses < 8 {
                 return Ok(None);
@@ -668,7 +739,9 @@ impl Decoder {
             software: self.software,
             openh264: self.using_openh264(),
             recoveries: self.recoveries,
-            backend: field(8),
+            backend: field(8) & 255,
+            codec,
+            nvdec: self.nvdec,
             capture_us: field(16),
             encode_us: field(20),
             read_us,
@@ -709,6 +782,37 @@ mod tests {
         }
         p.extend_from_slice(stream);
         p
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn downgrade_once_without_closing_video() -> Result<()> {
+        for direct in [true, false] {
+            let (tx, mut messages) = mpsc::unbounded_channel();
+            let (input, mut frames) = worker(direct, Some(tx.downgrade()));
+            let mut broken = packet(0, &[0x0a, 0xff]);
+            broken[10] = 2;
+            for _ in 0..3 {
+                input.direct(broken.clone(), 0).await?;
+            }
+            let msg = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await?
+                .unwrap();
+            let action: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+            assert_eq!(action["action"], "codec_fallback");
+            #[cfg(windows)]
+            {
+                for seq in 0..4 {
+                    input
+                        .direct(packet(seq, include_bytes!("testdata/green.h264")), 0)
+                        .await?;
+                }
+                tokio::time::timeout(Duration::from_secs(5), frames.changed()).await??;
+                assert_eq!(frames.borrow().as_ref().unwrap().stats.codec, Codec::H264);
+            }
+            assert!(messages.try_recv().is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1043,13 +1147,27 @@ mod tests {
     fn desktop_roundtrip() -> Result<()> {
         let (monitor, _) = crate::host_capture::resolve_monitor(None)?;
         let start = Instant::now();
-        let mut enc = Encoder::open(Settings {
-            display: monitor.id()?,
-            width: 1920,
-            fps: 60,
-            quality: 72,
-            capture_cursor: false,
-        })?;
+        let codec = match std::env::var("YUANLIAN_TEST_CODEC").as_deref() {
+            Ok("hevc") => Codec::Hevc,
+            Ok("av1") => Codec::Av1,
+            _ => Codec::H264,
+        };
+        if codec != Codec::H264 {
+            ensure!(
+                codec::decoders() & codec as u32 != 0,
+                "decoder not advertised"
+            );
+        }
+        let mut enc = Encoder::with_codec(
+            Settings {
+                display: monitor.id()?,
+                width: 1920,
+                fps: 60,
+                quality: 72,
+                capture_cursor: false,
+            },
+            codec,
+        )?;
         eprintln!("encoder ready {:?} {:?}", enc.info, start.elapsed());
         let mut dec = Decoder::default();
         let mut frames = 0;
@@ -1057,7 +1175,9 @@ mod tests {
             if let Some(packet) = enc.next()? {
                 if let Some(p) = dec.decode(&packet, None)? {
                     ensure!(
-                        p.nv12.len() == (p.w * p.h * 3 / 2) as usize
+                        p.stats.codec == codec
+                            && (codec == Codec::H264 || !p.stats.software)
+                            && p.nv12.len() == (p.w * p.h * 3 / 2) as usize
                             && p.nv12.iter().any(|x| *x != 0)
                     );
                     if frames == 0 || frames == 9 {
@@ -1136,6 +1256,7 @@ fn congestion_skips_capture_without_losing_references() {
 pub struct Pipeline {
     pub route: watch::Receiver<Option<mpsc::Sender<Vec<u8>>>>,
     pub relay: Arc<AtomicBool>,
+    codecs: Arc<AtomicU32>,
     blocked: bool,
     current: Option<(Settings, bool, Encoder)>,
 }
@@ -1148,10 +1269,12 @@ impl Pipeline {
     pub fn new(
         route: watch::Receiver<Option<mpsc::Sender<Vec<u8>>>>,
         relay: Arc<AtomicBool>,
+        codecs: Arc<AtomicU32>,
     ) -> Self {
         Self {
             route,
             relay,
+            codecs,
             current: None,
             blocked: false,
         }
@@ -1171,6 +1294,10 @@ impl Pipeline {
             .clone()
             .filter(|s| !s.is_closed());
         if changed {
+            // If a direct decoder went away, resume with the baseline codec.
+            if direct.is_none() {
+                self.codecs.store(0, Ordering::Release);
+            }
             self.blocked = false;
         }
         let lan = direct.is_some();
@@ -1179,6 +1306,9 @@ impl Pipeline {
             return Ok(false);
         }
         if changed
+            || self.current.as_ref().is_some_and(|(_, _, e)| {
+                e.codec != Codec::best(self.codecs.load(Ordering::Acquire))
+            })
             || !self
                 .current
                 .as_ref()
@@ -1188,7 +1318,19 @@ impl Pipeline {
         }
         let result = (|| -> Result<bool> {
             if self.current.is_none() {
-                self.current = Some((settings, lan, Encoder::open(settings)?));
+                loop {
+                    let codec = Codec::best(self.codecs.load(Ordering::Acquire));
+                    match Encoder::with_codec(settings, codec) {
+                        Ok(enc) => {
+                            self.current = Some((settings, lan, enc));
+                            break;
+                        }
+                        Err(e) if codec == Codec::H264 => return Err(e),
+                        Err(_) => {
+                            self.codecs.fetch_and(!(codec as u32), Ordering::AcqRel);
+                        }
+                    }
+                }
             }
             let (free, capacity) = match &direct {
                 Some(channel) => (channel.capacity(), channel.max_capacity()),
@@ -1220,7 +1362,12 @@ impl Pipeline {
             Ok(true)
         })();
         if result.is_err() {
-            self.current = None;
+            if let Some((_, _, enc)) = self.current.take()
+                && enc.codec != Codec::H264
+            {
+                self.codecs.fetch_and(!(enc.codec as u32), Ordering::AcqRel);
+                return Ok(true);
+            }
             self.relay.store(false, Ordering::Release);
             if let Some(channel) = direct {
                 let _ = channel.try_send(Vec::new());
@@ -1258,10 +1405,10 @@ impl Input {
     /// Ok(false) drops a burst packet. The decoder resumes at the next IDR.
     pub fn relay(&self, data: &[u8]) -> Result<bool, &'static str> {
         if data.len() > LIMIT {
-            return Err("H.264 画面包过大");
+            return Err("视频包过大");
         }
         if self.tx.is_closed() {
-            return Err("H.264 解码中断");
+            return Err("视频解码中断");
         }
         if self.ready.load(Ordering::Acquire)
             && self.tx.capacity() <= STARTUP_PACKETS - RUNNING_PACKETS
@@ -1278,7 +1425,7 @@ impl Input {
         match self.tx.try_send((data.to_vec(), None, Some(permit))) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err("H.264 解码中断"),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("视频解码中断"),
         }
     }
     pub async fn direct(&self, packet: Vec<u8>, elapsed: u32) -> Result<()> {
@@ -1300,16 +1447,29 @@ fn queue(size: usize) -> (Input, mpsc::Receiver<Packet>) {
         rx,
     )
 }
-pub fn worker(direct: bool) -> (Input, watch::Receiver<Option<Arc<Picture>>>) {
+// The weak sender lets the video worker request an in-place downgrade over
+// the authenticated control channel without keeping the session alive.
+pub type Feedback = Option<mpsc::WeakUnboundedSender<tokio_tungstenite::tungstenite::Message>>;
+pub fn worker(direct: bool, feedback: Feedback) -> (Input, watch::Receiver<Option<Arc<Picture>>>) {
     let (tx, mut rx) = queue(if direct { 4 } else { STARTUP_PACKETS });
     let ready = tx.ready.clone();
     let failure = tx.failure.clone();
     let (frames, out) = watch::channel(None);
     tokio::task::spawn_blocking(move || {
         let mut d = Decoder::default();
+        let mut downgrade: Option<Instant> = None;
         while let Some((packet, read, _permit)) = rx.blocking_recv() {
             if frames.is_closed() {
                 break;
+            }
+            if let Some(since) = downgrade {
+                if packet.get(8..11) != Some(&[0, 0, 0]) {
+                    if since.elapsed() < Duration::from_secs(4) {
+                        continue;
+                    }
+                    let _ = failure.set("等待 H.264 回退超时".into());
+                    break;
+                }
             }
             match d.decode(&packet, read) {
                 Ok(Some(p)) => {
@@ -1322,6 +1482,25 @@ pub fn worker(direct: bool) -> (Input, watch::Receiver<Option<Arc<Picture>>>) {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    if d.codec != Codec::H264 {
+                        let msg = serde_json::json!({"type":"control","action":"codec_fallback"});
+                        let Some(tx) = feedback.as_ref().and_then(|weak| weak.upgrade()) else {
+                            break;
+                        };
+                        if tx
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                msg.to_string().into(),
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        downgrade = Some(Instant::now());
+                        d = Decoder::default();
+                        d.fallback = Some("新编码硬解失败，已改用 H.264");
+                        ready.store(false, Ordering::Release);
+                        continue;
+                    }
                     let parameters = match (d.params.sps.is_empty(), d.params.pps.is_empty()) {
                         (false, false) => "参数齐全",
                         (true, true) => "缺 SPS/PPS",

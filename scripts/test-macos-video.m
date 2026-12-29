@@ -45,15 +45,20 @@ static void check_import(CVPixelBufferRef frame) {
     CGLReleaseContext(ctx);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
+        BOOL hevc=argc>1 && !strcmp(argv[1],"hevc");
+        const uint8_t obus[]={0x12,0,0x0a,4,0,0,0,0x44};
+        const uint8_t expected[]={0x81,8,0x8c,0,0x0a,4,0,0,0,0x44};
+        assert([av1Configuration(obus,sizeof(obus)) isEqualToData:[NSData dataWithBytes:expected length:sizeof(expected)]]);
+        assert(!av1Configuration(obus,sizeof(obus)-1));
         VTCompressionSessionRef encoder=NULL;
         const int w=1920,h=1080;
         NSDictionary *spec=@{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:@YES};
-        assert(!VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder));
+        assert(!VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder));
         assert(setVT(encoder,kVTCompressionPropertyKey_RealTime,@YES));
         assert(setVT(encoder,kVTCompressionPropertyKey_AllowFrameReordering,@NO));
-        assert(setVT(encoder,kVTCompressionPropertyKey_ProfileLevel,(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel));
+        assert(setVT(encoder,kVTCompressionPropertyKey_ProfileLevel,(__bridge NSString *)(hevc?kVTProfileLevel_HEVC_Main_AutoLevel:kVTProfileLevel_H264_High_AutoLevel)));
         assert(setVT(encoder,kVTCompressionPropertyKey_AverageBitRate,@15000000));
         setVT(encoder,kVTCompressionPropertyKey_ExpectedFrameRate,@60);
         setVT(encoder,kVTCompressionPropertyKey_MaxKeyFrameInterval,@60);
@@ -69,7 +74,7 @@ int main(void) {
         screen->frameReady=dispatch_semaphore_create(0);
         screen->fps=60;
         screen.pending=[NSMutableArray arrayWithCapacity:2];
-        void *decoder=yl_decoder_open(w,h,0);
+        void *decoder=yl_decoder_open(w,h,0,hevc);
         uint8_t *buf=malloc(w*h*3/2);
         int decoded=0;
         uint64_t started=nowUs();

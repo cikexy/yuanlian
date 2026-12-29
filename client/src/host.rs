@@ -15,8 +15,7 @@ use crate::host_config::platform_name;
 use crate::host_input::InputCmd;
 use crate::host_protocol::InputEvent;
 use crate::host_state::{
-    APPROVAL_TIMEOUT_SECS, HostState, ConnectedInfo, HostCommand, PendingApprovalInfo, now_ms,
-    password_matches,
+    APPROVAL_TIMEOUT_SECS, ConnectedInfo, HostCommand, HostState, PendingApprovalInfo, now_ms,
 };
 use crate::protocol::PeerInfo;
 
@@ -30,7 +29,26 @@ const AUDIO_QUEUE: usize = 64;
 const CTRL_QUEUE: usize = 128;
 const REPLACED_BACKOFF_SECS: u64 = 60;
 const MAX_BACKOFF_SECS: u64 = 30;
-const MAX_PASSWORD_FAILURES: u32 = 5;
+// A failed OPAQUE login may disconnect before sending the final proof.
+// Count challenges across request IDs and relay reconnects.
+static CHALLENGES: std::sync::Mutex<Vec<Instant>> = std::sync::Mutex::new(Vec::new());
+
+fn protect(channel: &crate::secure::Channel, msg: Message) -> anyhow::Result<Message> {
+    if let Message::Text(t) = &msg
+        && t.contains("p2p_offer")
+    {
+        let v: Value = serde_json::from_str(t)?;
+        if v["type"] == "p2p_offer" {
+            let mut cert: Vec<u8> = serde_json::from_value(v["certificate"].clone())?;
+            channel.bind_offer(&mut cert);
+            return Ok(Message::text(
+                json!({"type":"p2p_offer","requestId":v["requestId"],"certificate":cert})
+                    .to_string(),
+            ));
+        }
+    }
+    channel.seal(msg)
+}
 
 #[derive(Debug, Default)]
 struct ConnEnd {
@@ -41,7 +59,11 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    channel: Arc<crate::secure::Channel>,
+    pump: JoinHandle<()>,
+    ctrl: mpsc::Sender<Message>,
     p2p: Option<crate::p2p::Signals>,
+    codecs: Arc<std::sync::atomic::AtomicU32>,
     relay_native: Arc<std::sync::atomic::AtomicBool>,
     files: Option<crate::transfer::Session>,
     visible: Arc<std::sync::atomic::AtomicBool>,
@@ -62,7 +84,9 @@ struct ActiveSession {
 
 struct PendingAuth {
     request_id: String,
-    failed_attempts: u32,
+    exchange: crate::secure::Exchange,
+    credential: Option<crate::secure::Verifier>,
+    temporary: String,
     approved_sent: bool,
     approval_deadline: Option<Instant>,
     /// Display identity of the requesting viewer, when the relay forwarded it.
@@ -75,8 +99,7 @@ struct Connection {
     state: Arc<HostState>,
     input_tx: mpsc::UnboundedSender<InputCmd>,
     ctrl_tx: mpsc::Sender<Message>,
-    frame_tx: mpsc::Sender<Message>,
-    audio_tx: mpsc::Sender<Message>,
+    outbound: mpsc::Sender<Message>,
     session: Option<ActiveSession>,
     pending: Option<PendingAuth>,
 }
@@ -166,7 +189,12 @@ async fn run_connection(
         }
     };
 
-    let mut ws: Ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(url.as_str(), None, true)).await {
+    let mut ws: Ws = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_with_config(url.as_str(), None, true),
+    )
+    .await
+    {
         Ok(Ok((ws, _response))) => ws,
         Ok(Err(error)) => {
             end.message = format!("无法连接中继服务器（{url}）：{}", describe_ws_error(&error));
@@ -181,6 +209,7 @@ async fn run_connection(
     // ------------------------------------------------------------ registration
     let register = json!({
         "type": "register",
+        "e2ee": 1,
         "id": cfg.id,
         "secret": cfg.secret,
         "name": cfg.name,
@@ -211,6 +240,7 @@ async fn run_connection(
                         let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue; };
                         match value.get("type").and_then(Value::as_str) {
                             Some("registered") => {
+                                if value["e2ee"] != 1 {end.message=crate::secure::UPGRADE.into();return end;}
                                 let Some(id) = value.get("id").and_then(Value::as_str) else {
                                     end.message = "中继注册响应缺少设备 ID".to_string();
                                     return end;
@@ -283,45 +313,41 @@ async fn run_connection(
 
     end.registered = true;
     state.set_status("online", None);
-    state.log("info", format!("已连接中继服务器，设备 ID：{registered_id}（{}）", cfg.server));
+    state.log(
+        "info",
+        format!(
+            "已连接中继服务器，设备 ID：{registered_id}（{}）",
+            cfg.server
+        ),
+    );
 
     // ------------------------------------------------------- writer + reader loop
-    let local_ip = ws.get_ref().get_ref().local_addr().map(|a| a.ip()).unwrap_or([0; 4].into());
+    let local_ip = ws
+        .get_ref()
+        .get_ref()
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or([0; 4].into());
     let (mut sink, mut stream) = ws.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(FRAME_QUEUE);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(AUDIO_QUEUE);
+    let (outbound, mut encrypted) = mpsc::channel::<Message>(2);
     let (dead_tx, mut dead_rx) = watch::channel::<Option<String>>(None);
-
     let writer = tokio::spawn(async move {
-        let mut ctrl_open = true;
-        let mut audio_open = true;
-        let mut frame_open = true;
         let error: Option<String> = loop {
-            // Priority: control JSON > audio > video frames. Video is dropped
-            // eagerly when the socket is slow so sound stays continuous.
             let msg = tokio::select! {
                 biased;
-                msg = ctrl_rx.recv(), if ctrl_open => match msg {
-                    Some(msg) => msg,
-                    None => { ctrl_open = false; continue; }
-                },
-                msg = audio_rx.recv(), if audio_open => match msg {
-                    Some(msg) => msg,
-                    None => { audio_open = false; continue; }
-                },
-                msg = frame_rx.recv(), if frame_open => match msg {
-                    Some(msg) => newest_queued_frame(msg, &mut frame_rx),
-                    None => { frame_open = false; continue; }
-                },
-                else => break None,
+                Some(m)=ctrl_rx.recv()=>m,
+                Some(m)=encrypted.recv()=>m,
+                else=>break None,
             };
             if let Err(error) = sink.send(msg).await {
                 break Some(format!("向中继发送数据失败：{error}"));
             }
         };
         let _ = sink.close().await;
-        let _ = dead_tx.send(Some(error.unwrap_or_else(|| "与中继的连接已关闭".to_string())));
+        let _ = dead_tx.send(Some(
+            error.unwrap_or_else(|| "与中继的连接已关闭".to_string()),
+        ));
     });
 
     let mut conn = Connection {
@@ -330,8 +356,7 @@ async fn run_connection(
         state: state.clone(),
         input_tx: state.input_tx.clone(),
         ctrl_tx,
-        frame_tx,
-        audio_tx,
+        outbound,
         session: None,
         pending: None,
     };
@@ -372,11 +397,23 @@ async fn run_connection(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
-                            conn.handle_message(value).await;
+                            if matches!(value["type"].as_str(),Some("incoming"|"auth"|"peer_connected"|"peer_disconnected"|"request_cancelled"|"kicked"|"p2p_start"|"p2p_peer")) {
+                                conn.handle_message(value).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        conn.handle_binary(&bytes).await;
+                        let Some(session)=conn.session.as_ref() else {continue};
+                        match session.channel.open(&bytes){
+                            Ok(Message::Binary(data))=>conn.handle_binary(&data).await,
+                            Ok(Message::Text(t))=>{
+                                if let Ok(v)=serde_json::from_str::<Value>(&t)
+                                    && matches!(v["type"].as_str(),Some("control"|"input"|"file"|"clipboard"|"ping")) {
+                                    conn.handle_message(v).await;
+                                }
+                            }
+                            _=>{end.message="会话数据验证失败，已断开连接".into();break;}
+                        }
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let (code, reason) = close_parts(frame.as_ref());
@@ -411,7 +448,9 @@ async fn run_connection(
 // Bound the drain so a busy capture thread cannot starve input/control/audio.
 fn newest_queued_frame(mut frame: Message, queue: &mut mpsc::Receiver<Message>) -> Message {
     for _ in 1..FRAME_QUEUE {
-        if matches!(&frame, Message::Binary(b) if b.starts_with(crate::native::MAGIC)) { break; }
+        if matches!(&frame, Message::Binary(b) if b.starts_with(crate::native::MAGIC)) {
+            break;
+        }
         match queue.try_recv() {
             Ok(next) => frame = next,
             Err(_) => break,
@@ -426,23 +465,30 @@ mod queue_tests {
 
     #[test]
     fn preserve_h264_references_when_draining_jpeg_queue() {
-        let (tx,mut rx)=mpsc::channel(FRAME_QUEUE);
-        let first=Message::Binary(b"YLV2-0".to_vec().into());
-        let next=Message::Binary(b"YLV2-1".to_vec().into());
+        let (tx, mut rx) = mpsc::channel(FRAME_QUEUE);
+        let first = Message::Binary(b"YLV2-0".to_vec().into());
+        let next = Message::Binary(b"YLV2-1".to_vec().into());
         tx.try_send(first.clone()).unwrap();
         tx.try_send(next.clone()).unwrap();
-        assert_eq!(newest_queued_frame(Message::Binary(vec![1].into()),&mut rx),first);
-        assert_eq!(rx.try_recv().unwrap(),next);
+        assert_eq!(
+            newest_queued_frame(Message::Binary(vec![1].into()), &mut rx),
+            first
+        );
+        assert_eq!(rx.try_recv().unwrap(), next);
     }
 
     #[test]
     fn slow_socket_sends_newest_waiting_frame() {
         let (tx, mut rx) = mpsc::channel(FRAME_QUEUE);
         for sequence in 0..FRAME_QUEUE {
-            tx.try_send(Message::Binary(vec![sequence as u8].into())).unwrap();
+            tx.try_send(Message::Binary(vec![sequence as u8].into()))
+                .unwrap();
         }
         let first = rx.try_recv().unwrap();
-        assert_eq!(newest_queued_frame(first, &mut rx), Message::Binary(vec![(FRAME_QUEUE - 1) as u8].into()));
+        assert_eq!(
+            newest_queued_frame(first, &mut rx),
+            Message::Binary(vec![(FRAME_QUEUE - 1) as u8].into())
+        );
         assert!(rx.try_recv().is_err());
     }
 }
@@ -450,7 +496,14 @@ mod queue_tests {
 impl Connection {
     fn send_json(&self, value: Value) {
         let text = value.to_string();
-        if let Err(error) = self.ctrl_tx.try_send(Message::Text(text.into())) {
+        let tx = match value["type"].as_str() {
+            Some("auth_result" | "auth" | "kick") => &self.ctrl_tx,
+            _ => {
+                let Some(s) = &self.session else { return };
+                &s.ctrl
+            }
+        };
+        if let Err(error) = tx.try_send(Message::Text(text.into())) {
             self.state.log("warn", format!("控制消息排队失败：{error}"));
         }
     }
@@ -465,7 +518,11 @@ impl Connection {
     }
 
     async fn handle_message(&mut self, mut value: Value) {
-        let msg_type = value.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let msg_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         match msg_type.as_str() {
             "incoming" => {
                 let Some(request_id) = str_field(&value, "requestId").map(str::to_string) else {
@@ -474,58 +531,114 @@ impl Connection {
                 if self.session.is_some() {
                     return;
                 }
-                let viewer = parse_viewer(&value);
+                if self.pending.is_some() {
+                    return;
+                }
+                let cfg = self.state.config_snapshot();
+                let exchange = match crate::secure::Exchange::host(
+                    cfg.id.as_deref().unwrap_or(""),
+                    &request_id,
+                ) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.reject(&request_id, &e.to_string());
+                        return;
+                    }
+                };
                 self.pending = Some(PendingAuth {
                     request_id,
-                    failed_attempts: 0,
+                    exchange,
+                    credential: cfg.verifier,
+                    temporary: self.state.runtime.lock().unwrap().password.clone(),
                     approved_sent: false,
                     approval_deadline: None,
-                    viewer: viewer.clone(),
+                    viewer: None,
                 });
-                if let Some(viewer) = &viewer {
-                    self.state.log("info", format!("收到来自 {} 的连接请求，等待对方验证连接密码", describe_viewer(viewer)));
-                } else {
-                    self.state.log("info", "收到新的连接请求，等待对方验证连接密码");
-                }
             }
             "auth" => {
-                let Some(request_id) = str_field(&value, "requestId") else { return; };
-                let Some(password) = str_field(&value, "password") else { return; };
-                if let Some(viewer) = parse_viewer(&value) {
-                    if let Some(pending) = self.pending.as_mut() {
-                        pending.viewer = Some(viewer);
+                let Some(id) = str_field(&value, "requestId") else {
+                    return;
+                };
+                let Some(p) = self.pending.as_ref() else {
+                    return;
+                };
+                if p.request_id != id || p.approved_sent || p.approval_deadline.is_some() {
+                    return;
+                }
+                match self.authenticate(value["data"].as_str().unwrap_or(""), value["step"] == 1) {
+                    Ok(Some(data)) => {
+                        self.send_json(json!({"type":"auth","requestId":id,"data":data}))
+                    }
+                    Ok(None) => self.handle_auth(id),
+                    Err(e) => {
+                        self.pending = None;
+                        self.reject(id, &e.to_string());
                     }
                 }
-                self.handle_auth(request_id, password);
             }
             "peer_connected" => {
-                let Some(request_id) = str_field(&value, "requestId") else { return; };
-                let ready = self.pending.as_ref().is_some_and(|p| {
-                    p.request_id == request_id && p.approved_sent
-                });
+                let Some(request_id) = str_field(&value, "requestId") else {
+                    return;
+                };
+                let ready = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id && p.approved_sent);
                 if ready && self.session.is_none() {
-                    let viewer = self.pending.take().and_then(|pending| pending.viewer);
+                    let pending = self.pending.take().unwrap();
+                    if !self.current(&pending) {
+                        self.send_json(json!({"type":"kick"}));
+                        return;
+                    }
+                    let Some(channel) = pending.exchange.channel else {
+                        return;
+                    };
+                    let peer_clipboard =
+                        pending.exchange.viewer["clipboard"] == true && value["clipboard"] == true;
+                    let codecs = (pending.exchange.viewer["videoCodecs"].as_u64().unwrap_or(0) as u32)
+                        & crate::native::codec::local_mask();
+                    let viewer = pending.viewer;
                     let request_id = request_id.to_string();
-                    self.start_session(&request_id, viewer, value["clipboard"] != false, value["files"] == true, value["nativeVideo"] == true, value["p2p"] == true);
+                    self.start_session(
+                        channel,
+                        &request_id,
+                        viewer,
+                        peer_clipboard,
+                        codecs,
+                        value["files"] == true,
+                        value["nativeVideo"] == true,
+                        value["p2p"] == true,
+                    );
                 }
             }
             "p2p_start" | "p2p_peer" => {
                 if let Some(session) = &mut self.session
                     && value["requestId"].as_str() == Some(session.request_id.as_str())
-                    && let Some(signals) = &mut session.p2p {
+                    && let Some(signals) = &mut session.p2p
+                {
                     signals.deliver(&value);
                 }
             }
             "peer_disconnected" => {
-                let Some(request_id) = str_field(&value, "requestId") else { return; };
-                let matches = self.session.as_ref().is_some_and(|s| s.request_id == request_id);
+                let Some(request_id) = str_field(&value, "requestId") else {
+                    return;
+                };
+                let matches = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id);
                 if matches {
                     self.end_session(Some("对方已断开连接"));
                 }
             }
             "request_cancelled" => {
-                let Some(request_id) = str_field(&value, "requestId") else { return; };
-                let matches = self.pending.as_ref().is_some_and(|p| p.request_id == request_id);
+                let Some(request_id) = str_field(&value, "requestId") else {
+                    return;
+                };
+                let matches = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id);
                 if matches {
                     self.pending = None;
                     self.clear_pending_runtime();
@@ -533,8 +646,13 @@ impl Connection {
                 }
             }
             "kicked" => {
-                let Some(request_id) = str_field(&value, "requestId") else { return; };
-                let matches = self.session.as_ref().is_some_and(|s| s.request_id == request_id);
+                let Some(request_id) = str_field(&value, "requestId") else {
+                    return;
+                };
+                let matches = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id);
                 if matches {
                     self.end_session(Some("已断开对方的连接"));
                 }
@@ -546,7 +664,9 @@ impl Connection {
             "file" => {
                 if let Some(session) = &self.session {
                     if value["requestId"] == session.request_id {
-                        let Some(files) = &session.files else { return; };
+                        let Some(files) = &session.files else {
+                            return;
+                        };
                         if value["data"]["op"] == "offer" {
                             let _ = self.input_tx.send(InputCmd::ReleaseAll);
                         }
@@ -555,14 +675,23 @@ impl Connection {
                 }
             }
             "input" => {
-                let Some(session) = self.session.as_mut() else { return; };
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
                 // A remote click must not accept its own transfer request.
-                if session.files.as_ref().is_some_and(|f| f.blocks_input()) { return; }
-                if session.clipboard_failed && value["code"] == "KeyV" && value["action"] == "down" {
+                if session.files.as_ref().is_some_and(|f| f.blocks_input()) {
+                    return;
+                }
+                if session.clipboard_failed && value["code"] == "KeyV" && value["action"] == "down"
+                {
                     session.clipboard_failed = false;
                     return;
                 }
                 if let Ok(event) = serde_json::from_value::<InputEvent>(value) {
+                    if matches!(&event,InputEvent::Text{text} if text.is_empty() || text.chars().count()>4096)
+                    {
+                        return;
+                    }
                     let _ = self.input_tx.send(InputCmd::Event(event));
                 }
             }
@@ -578,7 +707,8 @@ impl Connection {
                 }
                 if let Some(session) = self.session.as_mut() {
                     if let Some(tx) = &session.clipboard_tx {
-                        session.clipboard_failed = !crate::clipboard::apply_before_input(tx, text).await;
+                        session.clipboard_failed =
+                            !crate::clipboard::apply_before_input(tx, text).await;
                         if session.clipboard_failed {
                             self.send_json(json!({"type":"clipboard_error"}));
                         }
@@ -590,9 +720,16 @@ impl Connection {
                     return;
                 }
                 match value.get("action").and_then(Value::as_str).unwrap_or("") {
+                    "codec_fallback" => {
+                        if let Some(session) = &self.session {
+                            session.codecs.store(0, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     "video_fallback" => {
                         if let Some(session) = &self.session {
-                            session.relay_native.store(false, std::sync::atomic::Ordering::Release);
+                            session
+                                .relay_native
+                                .store(false, std::sync::atomic::Ordering::Release);
                         }
                     }
                     "visibility" => {
@@ -606,7 +743,11 @@ impl Connection {
                     }
                     "next_monitor" => self.handle_next_monitor().await,
                     "quality" => {
-                        let preset = value.get("preset").and_then(Value::as_str).unwrap_or("").to_string();
+                        let preset = value
+                            .get("preset")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         self.handle_quality(&preset);
                     }
                     _ => {}
@@ -676,19 +817,39 @@ impl Connection {
         let monitors = match listed {
             Ok(Ok(monitors)) => monitors,
             Ok(Err(error)) => {
-                self.send_control_status(false, format!("无法枚举被控端显示器：{error}"), "monitor", None, None);
+                self.send_control_status(
+                    false,
+                    format!("无法枚举被控端显示器：{error}"),
+                    "monitor",
+                    None,
+                    None,
+                );
                 return;
             }
             Err(_) => {
-                self.send_control_status(false, "无法枚举被控端显示器".to_string(), "monitor", None, None);
+                self.send_control_status(
+                    false,
+                    "无法枚举被控端显示器".to_string(),
+                    "monitor",
+                    None,
+                    None,
+                );
                 return;
             }
         };
         if monitors.len() <= 1 {
-            self.send_control_status(false, "被控端仅连接了一块显示屏，无法切换".to_string(), "monitor", None, None);
+            self.send_control_status(
+                false,
+                "被控端仅连接了一块显示屏，无法切换".to_string(),
+                "monitor",
+                None,
+                None,
+            );
             return;
         }
-        let Some(session) = self.session.as_mut() else { return; };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
         let current = session.monitor_tx.as_ref().and_then(|tx| *tx.borrow());
         let current_index = current
             .filter(|index| *index < monitors.len())
@@ -699,11 +860,22 @@ impl Connection {
             .as_ref()
             .is_some_and(|tx| tx.send(Some(next)).is_ok());
         if !sent {
-            self.send_control_status(false, "切换显示屏失败：投屏任务已结束".to_string(), "monitor", None, None);
+            self.send_control_status(
+                false,
+                "切换显示屏失败：投屏任务已结束".to_string(),
+                "monitor",
+                None,
+                None,
+            );
             return;
         }
         let monitor = &monitors[next];
-        let message = format!("已切换到显示器 {}（{}×{}）", next + 1, monitor.width, monitor.height);
+        let message = format!(
+            "已切换到显示器 {}（{}×{}）",
+            next + 1,
+            monitor.width,
+            monitor.height
+        );
         self.state.log("info", message.clone());
         self.send_control_status(true, message, "monitor", Some(next), None);
     }
@@ -727,80 +899,116 @@ impl Connection {
         self.send_control_status(true, message, "quality", None, Some(preset));
     }
 
-    fn handle_auth(&mut self, request_id: &str, password: &str) {
-        if !self.state.config_snapshot().allow_assistance { return; }
-        enum Decision {
-            Ignore,
-            Wrong(u32),
-            NeedsApproval,
-            Grant,
-        }
+    fn reject(&self, id: &str, reason: &str) {
+        self.state.log("warn", format!("安全验证失败：{reason}"));
+        self.send_json(json!({"type":"auth_result","requestId":id,"ok":false,"reason":"连接验证失败，请检查密码、设备证书或稍后重试"}));
+    }
 
-        let decision = {
-            let Some(pending) = self.pending.as_mut() else { return; };
-            if pending.request_id != request_id || pending.approved_sent || pending.approval_deadline.is_some() {
-                Decision::Ignore
+    fn current(&self, p: &PendingAuth) -> bool {
+        let cfg = self.state.config_snapshot();
+        cfg.allow_assistance
+            && p.credential == cfg.verifier
+            && p.temporary == self.state.runtime.lock().unwrap().password
+    }
+
+    fn authenticate(&mut self, data: &str, first: bool) -> anyhow::Result<Option<String>> {
+        let p = self.pending.as_ref().unwrap();
+        anyhow::ensure!(self.current(p), "密码或授权状态已变化");
+        let p = self.pending.as_mut().unwrap();
+        let temporary;
+        let verifier = if first {
+            let mut attempts = CHALLENGES.lock().unwrap();
+            attempts.retain(|t| t.elapsed() < Duration::from_secs(60));
+            anyhow::ensure!(attempts.len() < 5, "尝试次数过多，请稍后重试");
+            attempts.push(Instant::now());
+            drop(attempts);
+            if let Some(v) = &p.credential {
+                Some(v)
             } else {
-                let expected = {
-                    let rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    rt.password.clone()
-                };
-                if !password_matches(&expected, password) {
-                    pending.failed_attempts = pending.failed_attempts.saturating_add(1);
-                    Decision::Wrong(pending.failed_attempts)
-                } else {
-                    let require_approval = {
-                        let cfg = self.state.config_snapshot();
-                        cfg.require_approval
-                    };
-                    if require_approval {
-                        pending.approval_deadline =
-                            Some(Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS));
-                        Decision::NeedsApproval
-                    } else {
-                        pending.approved_sent = true;
-                        Decision::Grant
-                    }
-                }
+                temporary = crate::secure::Verifier::new(&p.temporary)?;
+                Some(&temporary)
             }
+        } else {
+            None
         };
+        let out = p.exchange.step(data, verifier, "")?;
+        if out.is_none() {
+            let channel = p.exchange.channel.as_ref().unwrap();
+            p.viewer = parse_viewer(&json!({"viewer":p.exchange.viewer}));
+            if let Some(peer) = &p.viewer
+                && !peer.id.is_empty()
+            {
+                self.state.history.check_pin(
+                    &self.state.config_snapshot().server,
+                    &peer.id,
+                    &channel.fingerprint,
+                )?;
+            }
+            CHALLENGES.lock().unwrap().clear();
+        }
+        Ok(out)
+    }
 
-        match decision {
-            Decision::Ignore => {}
-            Decision::Wrong(attempts) => {
-                self.send_json(json!({
-                    "type": "auth_result",
-                    "requestId": request_id,
-                    "ok": false,
-                    "reason": "连接密码不正确，请核对被控端显示的密码",
-                }));
-                self.state.log("warn", format!("对方提交的连接密码不正确（该请求第 {attempts} 次）"));
-                if attempts >= MAX_PASSWORD_FAILURES {
-                    self.pending = None;
-                    self.clear_pending_runtime();
-                    self.state.rotate_password("连续 5 次密码错误");
-                }
+    fn grant(&mut self, request_id: &str) {
+        let Some(p) = &self.pending else {
+            return;
+        };
+        if !self.current(p) {
+            self.pending = None;
+            self.reject(request_id, "密码已更换");
+            return;
+        }
+        let Some(channel) = p.exchange.channel.as_ref() else {
+            return;
+        };
+        if let Some(peer) = &p.viewer
+            && !peer.id.is_empty()
+            && let Err(e) = self.state.history.pin(
+                &self.state.config_snapshot().server,
+                &peer.id,
+                &channel.fingerprint,
+            )
+        {
+            self.pending = None;
+            self.reject(request_id, &e.to_string());
+            return;
+        }
+        let cfg = self.state.config_snapshot();
+        self.send_json(json!({"type":"auth_result","requestId":request_id,"ok":true,"proof":channel.approval(&cfg.name,platform_name()),
+            "files":true,"nativeVideo":crate::native::enabled(),"p2p":self.p2p_host.is_some(),"clipboard":self.state.config_snapshot().sync_clipboard}));
+    }
+
+    fn handle_auth(&mut self, request_id: &str) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        if self.state.config_snapshot().require_approval {
+            pending.approval_deadline =
+                Some(Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS));
+            let viewer = self.pending.as_ref().and_then(|p| p.viewer.clone());
+            {
+                let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.pending_approval = Some(PendingApprovalInfo {
+                    request_id: request_id.to_string(),
+                    since_ms: now_ms(),
+                    viewer: viewer.clone(),
+                });
             }
-            Decision::NeedsApproval => {
-                let viewer = self.pending.as_ref().and_then(|p| p.viewer.clone());
-                {
-                    let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    rt.pending_approval = Some(PendingApprovalInfo {
-                        request_id: request_id.to_string(),
-                        since_ms: now_ms(),
-                        viewer: viewer.clone(),
-                    });
-                }
-                if let Some(viewer) = &viewer {
-                    self.state.log("info", format!("{} 已通过密码验证，等待本机确认是否允许连接", describe_viewer(viewer)));
-                } else {
-                    self.state.log("info", "连接密码验证通过，等待本机确认是否允许连接");
-                }
+            if let Some(viewer) = &viewer {
+                self.state.log(
+                    "info",
+                    format!(
+                        "{} 已通过密码验证，等待本机确认是否允许连接",
+                        describe_viewer(viewer)
+                    ),
+                );
+            } else {
+                self.state
+                    .log("info", "连接密码验证通过，等待本机确认是否允许连接");
             }
-            Decision::Grant => {
-                self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "p2p": self.p2p_host.is_some(), "clipboard": self.state.config_snapshot().sync_clipboard }));
-                self.state.log("info", "连接密码验证通过，已允许对方连接");
-            }
+        } else {
+            pending.approved_sent = true;
+            self.grant(request_id);
         }
     }
 
@@ -824,7 +1032,7 @@ impl Connection {
         }
         self.clear_pending_runtime();
         if allow {
-            self.send_json(json!({ "type": "auth_result", "requestId": request_id, "ok": true, "files": true, "nativeVideo": crate::native::enabled(), "p2p": self.p2p_host.is_some(), "clipboard": self.state.config_snapshot().sync_clipboard }));
+            self.grant(request_id);
             self.state.log("info", "已允许对方连接");
         } else {
             self.send_json(json!({
@@ -839,7 +1047,9 @@ impl Connection {
     }
 
     fn handle_approval_timeout(&mut self) {
-        let Some(pending) = self.pending.as_ref() else { return; };
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
         if pending.approval_deadline.is_none() {
             return;
         }
@@ -865,14 +1075,68 @@ impl Connection {
         self.end_session(Some("本机已断开对方的连接"));
     }
 
-    fn start_session(&mut self, request_id: &str, viewer: Option<PeerInfo>, peer_clipboard: bool, allow_files: bool, native_video: bool, p2p_enabled: bool) {
+    fn start_session(
+        &mut self,
+        channel: Arc<crate::secure::Channel>,
+        request_id: &str,
+        viewer: Option<PeerInfo>,
+        peer_clipboard: bool,
+        codec_mask: u32,
+        allow_files: bool,
+        native_video: bool,
+        p2p_enabled: bool,
+    ) {
         if self.session.is_some() {
             return;
         }
-        let tx = self.ctrl_tx.downgrade();
-        let files = allow_files.then(|| crate::transfer::Session::start(request_id, move |msg| {
-            tx.upgrade().is_some_and(|tx| tx.try_send(msg).is_ok())
-        }));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(FRAME_QUEUE);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(AUDIO_QUEUE);
+
+        let encryption = channel.clone();
+        let outbound = self.outbound.clone();
+        let pump = tokio::spawn(async move {
+            let mut ctrl_open = true;
+            let mut audio_open = true;
+            let mut frame_open = true;
+            loop {
+                // Priority: control JSON > audio > video frames. Video is dropped
+                // eagerly when the socket is slow so sound stays continuous.
+                let msg = tokio::select! {
+                    biased;
+                    msg = ctrl_rx.recv(), if ctrl_open => match msg {
+                        Some(msg) => msg,
+                        None => { ctrl_open = false; continue; }
+                    },
+                    msg = audio_rx.recv(), if audio_open => match msg {
+                        Some(msg) => msg,
+                        None => { audio_open = false; continue; }
+                    },
+                    msg = frame_rx.recv(), if frame_open => match msg {
+                        Some(msg) => newest_queued_frame(msg, &mut frame_rx),
+                        None => { frame_open = false; continue; }
+                    },
+                    else => break,
+                };
+                let wire = match protect(&encryption, msg) {
+                    Ok(wire) => wire,
+                    Err(_) => {
+                        let _ = outbound.send(Message::Close(None)).await;
+                        break;
+                    }
+                };
+                if outbound.send(wire).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let tx = ctrl_tx.downgrade();
+        let files = allow_files.then(|| {
+            crate::transfer::Session::start(request_id, move |msg| {
+                tx.upgrade().is_some_and(|tx| tx.try_send(msg).is_ok())
+            })
+        });
         let started_at_ms = now_ms();
         let (frames_at_start, bytes_at_start) = {
             let mut rt = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -889,42 +1153,71 @@ impl Connection {
             (rt.frames_sent, rt.bytes_sent)
         };
         if let Some(viewer) = &viewer {
-            self.state.log("info", format!("{} 已连接，开始传输屏幕画面", describe_viewer(viewer)));
+            self.state.log(
+                "info",
+                format!("{} 已连接，开始传输屏幕画面", describe_viewer(viewer)),
+            );
         } else {
             self.state.log("info", "对方已连接，开始传输屏幕画面");
         }
 
         let cfg = self.state.config_snapshot();
         let capture_state = self.state.clone();
-        let frame_tx = self.frame_tx.clone();
+
         let (monitor_tx, monitor_rx) = tokio::sync::watch::channel(cfg.monitor);
         let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let capture_visible = visible.clone();
-        let relay_native = Arc::new(std::sync::atomic::AtomicBool::new(native_video && crate::native::enabled()));
+        let relay_native = Arc::new(std::sync::atomic::AtomicBool::new(
+            native_video && crate::native::enabled(),
+        ));
+        let codecs = Arc::new(std::sync::atomic::AtomicU32::new(if native_video {codec_mask} else {0}));
+        let capture_codecs = codecs.clone();
         let initial_video = relay_native.clone();
-        let (p2p, attempt) = self.p2p_host.clone()
+        let (p2p, attempt) = self
+            .p2p_host
+            .clone()
             .filter(|_| native_video && p2p_enabled)
-            .map(crate::p2p::session).unzip();
+            .map(|host| crate::p2p::session(host, channel.token()))
+            .unzip();
         let offer = crate::lan::Host {
             local_ip: self.local_ip,
             request: request_id.to_owned(),
-            control: self.ctrl_tx.clone(),
+            control: ctrl_tx.clone(),
         };
         let capture_task = tokio::spawn(async move {
-            crate::host_capture::run_capture(capture_state, frame_tx, monitor_rx, capture_visible, offer, initial_video, attempt)
-                .await;
+            #[cfg(test)]
+            if capture_state.config_snapshot().name == "loopback-e2ee-test" {
+                let frame = crate::host_protocol::build_frame(
+                    32,
+                    24,
+                    1,
+                    include_bytes!("testdata/sample.jpg"),
+                );
+                let _ = frame_tx.send(Message::binary(frame)).await;
+                return;
+            }
+            crate::host_capture::run_capture(
+                capture_state,
+                frame_tx,
+                monitor_rx,
+                capture_visible,
+                offer,
+                initial_video,
+                capture_codecs,
+                attempt,
+            )
+            .await;
         });
 
         // System audio (loopback) is sent on its own queue so backpressure on
         // video never stalls sound. Failures are logged and never block video.
         let audio = if cfg.send_audio {
-            Some(crate::audio::spawn_capture(self.state.clone(), self.audio_tx.clone()))
+            Some(crate::audio::spawn_capture(
+                self.state.clone(),
+                audio_tx.clone(),
+            ))
         } else {
-            crate::audio::announce_status(
-                &self.audio_tx,
-                false,
-                Some("对方已关闭系统声音共享"),
-            );
+            crate::audio::announce_status(&audio_tx, false, Some("对方已关闭系统声音共享"));
             None
         };
 
@@ -932,15 +1225,19 @@ impl Connection {
         // the same writer queue; remote text is applied to the local clipboard.
         let clipboard_tx = if cfg.sync_clipboard && peer_clipboard {
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = crate::clipboard::spawn_host_worker(self.state.clone(), self.ctrl_tx.clone(), rx);
+            let _ = crate::clipboard::spawn_host_worker(self.state.clone(), ctrl_tx.clone(), rx);
             Some(tx)
         } else {
             None
         };
 
         self.session = Some(ActiveSession {
+            channel,
+            pump,
+            ctrl: ctrl_tx,
             p2p,
             relay_native,
+            codecs,
             files,
             visible,
             request_id: request_id.to_string(),
@@ -960,7 +1257,10 @@ impl Connection {
         let selected = cfg.monitor;
         let input_tx = self.input_tx.clone();
         tokio::spawn(async move {
-            let rect = tokio::task::spawn_blocking(move || crate::host_capture::resolve_geometry(selected)).await;
+            let rect = tokio::task::spawn_blocking(move || {
+                crate::host_capture::resolve_geometry(selected)
+            })
+            .await;
             let rect = match rect {
                 Ok(Ok(rect)) => Some(rect),
                 _ => None,
@@ -970,7 +1270,10 @@ impl Connection {
     }
 
     fn end_session(&mut self, message: Option<&str>) {
-        let Some(mut session) = self.session.take() else { return; };
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        session.pump.abort();
         if let Some(task) = session.capture_task.take() {
             task.abort();
         }
@@ -1038,10 +1341,17 @@ fn parse_viewer(value: &Value) -> Option<PeerInfo> {
 /// "「办公室 Mac」（ID 123 456 789 · macOS）" style label for logs and prompts.
 pub fn describe_viewer(viewer: &PeerInfo) -> String {
     let name = viewer.name.trim();
-    let title = if name.is_empty() { "未知设备" } else { name };
+    let title = if name.is_empty() {
+        "未知设备"
+    } else {
+        name
+    };
     let mut details = Vec::new();
     if !viewer.id.trim().is_empty() {
-        details.push(format!("ID {}", crate::protocol::format_device_id(&viewer.id)));
+        details.push(format!(
+            "ID {}",
+            crate::protocol::format_device_id(&viewer.id)
+        ));
     }
     if !viewer.platform.trim().is_empty() {
         details.push(crate::protocol::platform_label(&viewer.platform));
@@ -1066,7 +1376,10 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn close_parts(frame: Option<&CloseFrame>) -> (Option<u16>, String) {
     match frame {
-        Some(frame) => (Some(u16::from(frame.code)), frame.reason.as_str().to_string()),
+        Some(frame) => (
+            Some(u16::from(frame.code)),
+            frame.reason.as_str().to_string(),
+        ),
         None => (None, String::new()),
     }
 }
@@ -1104,3 +1417,6 @@ fn describe_ws_error(error: &tokio_tungstenite::tungstenite::Error) -> String {
         other => other.to_string().chars().take(240).collect(),
     }
 }
+
+#[cfg(test)]
+mod integration;

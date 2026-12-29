@@ -69,15 +69,30 @@ static void compressed(void *ref,void *ctx,OSStatus status,VTEncodeInfoFlags fla
         if(status || !sample || !CMSampleBufferDataIsReady(sample)) return;
         NSMutableData *packet=(__bridge NSMutableData *)ctx;
         CMFormatDescriptionRef fmt=CMSampleBufferGetFormatDescription(sample);
-        const uint8_t *param;size_t size,count;int length;
-        if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,0,&param,&size,&count,&length) ||
-           (length!=1 && length!=2 && length!=4)) return;
+        CMVideoCodecType codec=CMFormatDescriptionGetMediaSubType(fmt);
         CMBlockBufferRef block=CMSampleBufferGetDataBuffer(sample);
         if(!block) return;
         size_t n=CMBlockBufferGetDataLength(block);
         NSMutableData *raw=[NSMutableData dataWithLength:n];
         if(CMBlockBufferCopyDataBytes(block,0,n,raw.mutableBytes)) return;
         const uint8_t *p=raw.bytes;
+        if(codec=='av01'){
+            // A sync sample may carry its sequence header only in av1C.
+            NSArray *attachments=(__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,false);
+            if(![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue]){
+                NSDictionary *atoms=(__bridge NSDictionary *)CMFormatDescriptionGetExtension(fmt,kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+                NSData *config=atoms[@"av1C"];
+                if([config isKindOfClass:NSData.class] && config.length>4)
+                    [packet appendBytes:(const uint8_t *)config.bytes+4 length:config.length-4];
+            }
+            [packet appendData:raw];
+            return;
+        }
+        BOOL hevc=codec==kCMVideoCodecType_HEVC;
+        const uint8_t *param;size_t size,count;int length;
+        __typeof__(&CMVideoFormatDescriptionGetH264ParameterSetAtIndex) getParam=hevc?
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex:CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+        if(getParam(fmt,0,&param,&size,&count,&length) || (length!=1 && length!=2 && length!=4)) return;
         BOOL picture=NO,idr=NO;
         NSUInteger headerOffset=0;
         while(n>=(size_t)length){
@@ -85,28 +100,30 @@ static void compressed(void *ref,void *ctx,OSStatus status,VTEncodeInfoFlags fla
             for(int j=0;j<length;j++) len=(len<<8)|p[j];
             p+=length;n-=length;
             if(!len || len>n){[packet setLength:0];return;}
-            uint8_t type=p[0]&31;
+            uint8_t type=hevc?(p[0]>>1)&63:p[0]&31;
             // The sync attachment alone cannot guarantee an IDR with headers.
-            if(type==5 && !idr){
-                BOOL sps=NO,pps=NO;
+            if((hevc?(type>=16 && type<=21):type==5) && !idr){
+                BOOL vps=!hevc,sps=NO,pps=NO;
                 NSMutableData *headers=[NSMutableData data];
                 for(size_t i=0;i<count;i++){
-                    if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt,i,&param,&size,NULL,NULL) || !size){
+                    if(getParam(fmt,i,&param,&size,NULL,NULL) || !size){
                         [packet setLength:0];return;
                     }
-                    if((param[0]&31)==7) sps=YES;
-                    if((param[0]&31)==8) pps=YES;
+                    uint8_t kind=hevc?(param[0]>>1)&63:param[0]&31;
+                    if(hevc && kind==32)vps=YES;
+                    if(kind==(hevc?33:7))sps=YES;
+                    if(kind==(hevc?34:8))pps=YES;
                     appendNAL(headers,param,size);
                 }
-                if(!sps || !pps){[packet setLength:0];return;}
+                if(!vps || !sps || !pps){[packet setLength:0];return;}
                 // Parameter sets must precede any SEI referencing them.
                 [packet replaceBytesInRange:NSMakeRange(headerOffset,0)
                                   withBytes:headers.bytes length:headers.length];
                 idr=YES;
             }
-            if(type>=1 && type<=5) picture=YES;
+            if(hevc?type<=31:(type>=1 && type<=5)) picture=YES;
             appendNAL(packet,p,len);
-            if(type==9) headerOffset=packet.length;
+            if(type==(hevc?35:9)) headerOffset=packet.length;
             p+=len;n-=len;
         }
         if(n || !picture) [packet setLength:0];
@@ -127,7 +144,14 @@ static SCStreamConfiguration *screenConfiguration(uint32_t w,uint32_t h,uint32_t
     cfg.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     return cfg;
 }
-void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t quality,uint32_t captureCursor,uint32_t *info) {
+uint32_t yl_video_codecs(void){
+    uint32_t mask=VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)?1:0;
+    if(@available(macOS 14.0,*)){
+        if(VTIsHardwareDecodeSupported('av01')) mask|=2;
+    }
+    return mask;
+}
+void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t quality,uint32_t captureCursor,uint32_t codec,uint32_t *info) {
     @autoreleasepool {
         // On failure distinguish ScreenCaptureKit setup from VideoToolbox.
         info[2]=2;
@@ -152,12 +176,13 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
             s->fps=fps;
             info[2]=0;
             NSDictionary *spec=@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
-            if(VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&s->encoder)) return NULL;
+            CMVideoCodecType format=codec==2?'av01':codec==1?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264;
+            if(VTCompressionSessionCreate(NULL,w,h,format,(__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&s->encoder)) return NULL;
             VTCompressionSessionRef e=s->encoder;
             uint64_t bps=MIN(80000000ull,MAX(1000000ull,(uint64_t)w*h*fps*quality/500));
             if(!setVT(e,kVTCompressionPropertyKey_RealTime,@YES) ||
                !setVT(e,kVTCompressionPropertyKey_AllowFrameReordering,@NO) ||
-               !setVT(e,kVTCompressionPropertyKey_ProfileLevel,(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel) ||
+               (codec!=2 && !setVT(e,kVTCompressionPropertyKey_ProfileLevel,(__bridge NSString *)(codec?kVTProfileLevel_HEVC_Main_AutoLevel:kVTProfileLevel_H264_High_AutoLevel))) ||
                !setVT(e,kVTCompressionPropertyKey_AverageBitRate,@(bps))) return NULL;
             setVT(e,kVTCompressionPropertyKey_ExpectedFrameRate,@(fps));
             setVT(e,kVTCompressionPropertyKey_MaxKeyFrameInterval,@(fps));
@@ -272,7 +297,7 @@ void yl_encoder_close(void *ref){
 }
 
 typedef struct {
-    uint32_t w,h,cpu;
+    uint32_t w,h,cpu,codec;
     VTDecompressionSessionRef decoder;
     CMVideoFormatDescriptionRef fmt;
     uint8_t *dst;
@@ -349,9 +374,10 @@ void yl_gl_end(YLBinding *binding) {
 void yl_gl_close(YLBinding *binding) {
     if(binding){retire(binding);free(binding);}
 }
-void *yl_decoder_open(uint32_t w,uint32_t h,uint32_t cpu){
+void *yl_decoder_open(uint32_t w,uint32_t h,uint32_t cpu,uint32_t codec){
+    if(codec>2 || (codec && cpu)) return NULL;
     YLDecoder *d=calloc(1,sizeof(*d));
-    if(d){d->w=w;d->h=h;d->cpu=cpu;}
+    if(d){d->w=w;d->h=h;d->cpu=cpu;d->codec=codec;}
     return d;
 }
 static size_t startCode(const uint8_t *p,size_t pos,size_t end){
@@ -361,23 +387,66 @@ static size_t startCode(const uint8_t *p,size_t pos,size_t end){
     }
     return end;
 }
+// NVENC low-overhead AV1, Main 8-bit 4:2:0. Preserve the original
+// sequence OBU in av1C. Reject unsupported timing syntax rather than
+// guessing the operating point and handing VT a malformed descriptor.
+static NSData *av1Configuration(const uint8_t *p,size_t n){
+    for(size_t i=0;i<n;){
+        size_t start=i;
+        uint8_t header=p[i++];
+        if((header&0x83)!=2)return nil;
+        if(header&4)i++;
+        uint64_t len=0;
+        for(unsigned j=0;;j++){
+            if(j>=8 || i>=n)return nil;
+            uint8_t b=p[i++];
+            len|=(uint64_t)(b&127)<<(7*j);
+            if(!(b&128))break;
+        }
+        if(len>n-i)return nil;
+        if(((header>>3)&15)==1){
+            if(len<4 || (p[i]&0xfc))return nil;
+            uint8_t level=p[i+3]>>3;
+            uint8_t tier=level>7 && (p[i+3]&4)?0x80:0;
+            uint8_t prefix[]={0x81,level,(uint8_t)(tier|0x0c),0};
+            NSMutableData *config=[NSMutableData dataWithBytes:prefix length:4];
+            [config appendBytes:p+start length:i-start+len];
+            return config;
+        }
+        i+=len;
+    }
+    return nil;
+}
 int yl_decode(void *ref,const uint8_t *p,uint32_t n,uint8_t *out){
     @autoreleasepool {
         YLDecoder *d=ref;
-        const uint8_t *params[2]={NULL,NULL};size_t sizes[2]={0,0};
+        BOOL hevc=d->codec==1,av1=d->codec==2;
+        const uint8_t *params[3]={0};size_t sizes[3]={0};
+        uint8_t first=hevc?32:7;
         NSMutableData *avcc=[NSMutableData dataWithCapacity:n];
-        for(size_t i=startCode(p,0,n);i<n;){
+        if(av1)[avcc appendBytes:p length:n];
+        else for(size_t i=startCode(p,0,n);i<n;){
             size_t begin=i+(p[i+2]==1?3:4);
             i=startCode(p,begin,n);
             if(i<=begin) return -1;
-            uint8_t type=p[begin]&31;
-            if(type==7 || type==8){params[type-7]=p+begin;sizes[type-7]=i-begin;continue;}
+            uint8_t type=hevc?(p[begin]>>1)&63:p[begin]&31;
+            if(type>=first && type<first+(hevc?3:2)){
+                params[type-first]=p+begin;sizes[type-first]=i-begin;continue;
+            }
             uint32_t len=CFSwapInt32HostToBig((uint32_t)(i-begin));
             [avcc appendBytes:&len length:4];
             [avcc appendBytes:p+begin length:i-begin];
         }
         if(!d->decoder){
-            if(!params[0] || !params[1] || CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL,2,params,sizes,4,&d->fmt)) return -1;
+            if(av1){
+                NSData *config=av1Configuration(p,n);
+                if(!config)return -1;
+                NSDictionary *ext=@{(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:@{@"av1C":config}};
+                if(CMVideoFormatDescriptionCreate(NULL,'av01',d->w,d->h,(__bridge CFDictionaryRef)ext,&d->fmt))return -1;
+            }else if(hevc){
+                if(!params[0] || !params[1] || !params[2] ||
+                   CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL,3,params,sizes,4,NULL,&d->fmt))return -1;
+            }else if(!params[0] || !params[1] || CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL,2,params,sizes,4,&d->fmt)) return -1;
             CMVideoDimensions size=CMVideoFormatDescriptionGetDimensions(d->fmt);
             if(size.width!=d->w || size.height!=d->h) return -1;
             NSDictionary *spec=d->cpu

@@ -41,16 +41,20 @@ async fn pair(host: &str, mode: &str) -> Result<(Path, Path, tokio::process::Chi
         .stdout(std::process::Stdio::piped())
         .spawn()?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (mut a, left) = session(host.into());
-    let (mut b, right) = session(host.into());
+    let (mut a, left) = session(host.into(), [1; 32]);
+    let (mut b, right) = session(
+        host.into(),
+        if mode == "wrong-token" {
+            [2; 32]
+        } else {
+            [1; 32]
+        },
+    );
     let (server, cert) = Role::host()?;
     let viewer = Role::viewer(cert)?;
     let signals = async {
         while let Some(line) = lines.next_line().await? {
-            let mut msg: Value = serde_json::from_str(&line)?;
-            if mode == "wrong-token" && msg["side"] == 1 && msg["type"] == "p2p_start" {
-                msg["config"]["token"] = serde_json::json!(vec![0; 32]);
-            }
+            let msg: Value = serde_json::from_str(&line)?;
             if msg["side"] == 0 {
                 a.deliver(&msg);
             } else {
@@ -121,7 +125,7 @@ async fn nat_video_decodes_and_releases_route_on_disconnect() -> Result<()> {
     let (route, mut routes) = tokio::sync::watch::channel(None);
     let (_, recv) = b.stream.take().unwrap();
     let (tx, mut picture) = mpsc::channel(1);
-    let reader = tokio::spawn(crate::lan::receive_native(recv, None, move |frame| {
+    let reader = tokio::spawn(crate::lan::receive_native(recv, None, None, move |frame| {
         let _ = tx.try_send(frame);
     }));
     let sender = tokio::spawn(async move { send_video(&mut a, &route, |_| {}).await });

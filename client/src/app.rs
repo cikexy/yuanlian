@@ -161,6 +161,7 @@ pub struct App {
     require_approval: bool,
     custom_password_input: String,
     show_custom_password: bool,
+    clear_password: bool,
     send_audio: bool,
     sync_clipboard: bool,
     mac_keys: input::MacKeys,
@@ -248,8 +249,9 @@ impl App {
             max_width: cfg.max_width,
             allow_input: cfg.allow_input,
             require_approval: cfg.require_approval,
-            custom_password_input: cfg.custom_password.clone().unwrap_or_default(),
+            custom_password_input: String::new(),
             show_custom_password: false,
+            clear_password: false,
             send_audio: cfg.send_audio,
             sync_clipboard: cfg.sync_clipboard,
             mac_keys: cfg.mac_keys,
@@ -334,7 +336,8 @@ impl App {
         self.max_width = cfg.max_width;
         self.allow_input = cfg.allow_input;
         self.require_approval = cfg.require_approval;
-        self.custom_password_input = cfg.custom_password.clone().unwrap_or_default();
+        self.custom_password_input.clear();
+        self.clear_password = false;
         self.send_audio = cfg.send_audio;
         self.sync_clipboard = cfg.sync_clipboard;
         self.mac_keys = cfg.mac_keys;
@@ -351,6 +354,7 @@ impl App {
             allow_input: self.allow_input,
             require_approval: self.require_approval,
             custom_password: self.custom_password_input.clone(),
+            clear_password: self.clear_password,
             send_audio: self.send_audio,
             sync_clipboard: self.sync_clipboard,
             mac_keys: self.mac_keys,

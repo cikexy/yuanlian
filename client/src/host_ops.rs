@@ -36,6 +36,7 @@ pub struct HostSettings {
     pub require_approval: bool,
     /// Empty string = use a random temporary password that rotates.
     pub custom_password: String,
+    pub clear_password: bool,
     pub send_audio: bool,
     pub sync_clipboard: bool,
     pub mac_keys: crate::input::MacKeys,
@@ -49,8 +50,13 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     if name.is_empty() {
         return Err(OpError::BadRequest("设备名称不能为空".to_string()));
     }
+    if name.chars().any(char::is_control) {
+        return Err(OpError::BadRequest("设备名称中不可含控制字符".into()));
+    }
     if name.chars().count() > 48 {
-        return Err(OpError::BadRequest("设备名称不能超过 48 个字符".to_string()));
+        return Err(OpError::BadRequest(
+            "设备名称不能超过 48 个字符".to_string(),
+        ));
     }
     if let Some(monitor) = payload.monitor {
         if monitor > 31 {
@@ -64,7 +70,9 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         return Err(OpError::BadRequest("帧率需在 5 到 120 之间".to_string()));
     }
     if !(640..=3840).contains(&payload.max_width) {
-        return Err(OpError::BadRequest("最大宽度需在 640 到 3840 之间".to_string()));
+        return Err(OpError::BadRequest(
+            "最大宽度需在 640 到 3840 之间".to_string(),
+        ));
     }
     let custom_password = if payload.custom_password.trim().is_empty() {
         None
@@ -78,13 +86,24 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     let previous = app.config_snapshot();
     let server_changed = previous.server != server;
     let name_changed = previous.name != name;
-    // Decide the active password before mutating anything so a failure can roll back cleanly.
-    let password_update: Option<String> = match (&custom_password, &previous.custom_password) {
-        (Some(new), Some(old)) if new == old => None,
-        (Some(new), _) => Some(new.clone()),
-        (None, Some(_)) => Some(generate_password()),
-        (None, None) => None,
+    let verifier = if let Some(p) = custom_password.as_ref() {
+        Some(
+            crate::secure::Verifier::new(p)
+                .map_err(|_| OpError::Internal("创建密码验证信息失败".into()))?,
+        )
+    } else if payload.clear_password {
+        None
+    } else {
+        previous.verifier.clone()
     };
+    let changed = previous.verifier != verifier;
+    let password_update = changed.then(|| {
+        if verifier.is_some() {
+            String::new()
+        } else {
+            generate_password()
+        }
+    });
 
     {
         let mut cfg = app.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,7 +115,7 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         cfg.max_width = payload.max_width;
         cfg.allow_input = payload.allow_input;
         cfg.require_approval = payload.require_approval;
-        cfg.custom_password = custom_password.clone();
+        cfg.verifier = verifier.clone();
         cfg.send_audio = payload.send_audio;
         cfg.sync_clipboard = payload.sync_clipboard;
         cfg.mac_keys = payload.mac_keys;
@@ -111,15 +130,25 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
             let mut rt = app.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.password = password;
         }
-        if custom_password.is_some() {
+        if verifier.is_some() {
             app.log("info", "已启用自定义连接密码（会话结束后保持不变）");
         } else {
             app.log("info", "已恢复随机临时密码（会话结束后自动更换）");
         }
     }
 
-    let sharing_changed = previous.sync_clipboard != payload.sync_clipboard || previous.send_audio != payload.send_audio;
-    let reconnect = server_changed || name_changed || (sharing_changed && app.runtime.lock().unwrap_or_else(|e| e.into_inner()).connected.is_some());
+    let sharing_changed = previous.sync_clipboard != payload.sync_clipboard
+        || previous.send_audio != payload.send_audio;
+    let reconnect = changed
+        || server_changed
+        || name_changed
+        || (sharing_changed
+            && app
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connected
+                .is_some());
     if reconnect {
         app.log("info", "设置已保存，正在重新连接中继服务器");
         app.notify_reconnect();
@@ -131,9 +160,15 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
 
 pub fn set_assistance(app: &Arc<HostState>, enabled: bool) -> Result<(), String> {
     let previous = app.config_snapshot().allow_assistance;
-    app.config.lock().unwrap_or_else(|e| e.into_inner()).allow_assistance = enabled;
+    app.config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow_assistance = enabled;
     if let Err(error) = app.save_config() {
-        app.config.lock().unwrap_or_else(|e| e.into_inner()).allow_assistance = previous;
+        app.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_assistance = previous;
         return Err(error);
     }
     app.notify_reconnect();
@@ -141,7 +176,7 @@ pub fn set_assistance(app: &Arc<HostState>, enabled: bool) -> Result<(), String>
 }
 
 pub fn regenerate_password(app: &Arc<HostState>) -> String {
-    if app.config_snapshot().custom_password.is_some() {
+    if app.config_snapshot().verifier.is_some() {
         app.log("info", "当前使用自定义密码，如需更换请在「设置」中修改");
         let rt = app.runtime.lock().unwrap_or_else(|e| e.into_inner());
         return rt.password.clone();
@@ -225,7 +260,8 @@ mod tests {
             max_width: cfg.max_width,
             allow_input: cfg.allow_input,
             require_approval: cfg.require_approval,
-            custom_password: cfg.custom_password.clone().unwrap_or_default(),
+            custom_password: String::new(),
+            clear_password: false,
             send_audio: cfg.send_audio,
             sync_clipboard: cfg.sync_clipboard,
             mac_keys: cfg.mac_keys,
@@ -291,24 +327,31 @@ mod tests {
         let mut p = payload(&host.config_snapshot());
         p.custom_password = "  my-secret-密码  ".to_string();
         apply_settings(&host, &p).unwrap();
-        assert_eq!(host.config_snapshot().custom_password.as_deref(), Some("my-secret-密码"));
-        assert_eq!(host.runtime.lock().unwrap().password, "my-secret-密码");
+        assert!(host.config_snapshot().verifier.is_some());
+        assert!(host.runtime.lock().unwrap().password.is_empty());
 
         // Session end / password rotation leaves the custom password untouched.
-        assert_eq!(host.rotate_password("会话结束"), "my-secret-密码");
-        assert_eq!(regenerate_password(&host), "my-secret-密码");
-        assert_eq!(host.runtime.lock().unwrap().password, "my-secret-密码");
+        assert!(host.rotate_password("会话结束").is_empty());
+        assert!(regenerate_password(&host).is_empty());
+        let before = host.config_snapshot().verifier;
+        let saved = std::fs::read_to_string(&host.config_path).unwrap();
+        assert!(!saved.contains("my-secret"));
+        assert_eq!(config::load_config(&host.config_path).verifier, before);
+        apply_settings(&host, &payload(&host.config_snapshot())).unwrap();
+        assert_eq!(host.config_snapshot().verifier, before);
+        assert!(host.runtime.lock().unwrap().password.is_empty());
 
         // Too-short custom passwords are rejected without changing state.
         let mut bad = p.clone();
         bad.custom_password = "abc".to_string();
         assert!(apply_settings(&host, &bad).is_err());
-        assert_eq!(host.config_snapshot().custom_password.as_deref(), Some("my-secret-密码"));
+        assert!(host.config_snapshot().verifier.is_some());
 
         // Clearing the field switches back to a freshly generated temporary password.
         p.custom_password = String::new();
+        p.clear_password = true;
         apply_settings(&host, &p).unwrap();
-        assert_eq!(host.config_snapshot().custom_password, None);
+        assert_eq!(host.config_snapshot().verifier, None);
         let fresh = host.runtime.lock().unwrap().password.clone();
         assert_ne!(fresh, "my-secret-密码");
         assert_ne!(fresh, original);

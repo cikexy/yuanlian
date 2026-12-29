@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.14.1"
+version = "0.16.0"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -34,11 +34,18 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 xcap = "0.11.0"
 
 ring = "0.17"
+opaque-ke = { version = "4", features = ["std"] }
+zeroize = "1"
+sha2 = "0.10"
+generic-array = "0.14"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 openh264 = "=0.9.10"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading",

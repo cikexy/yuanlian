@@ -170,6 +170,7 @@ pub async fn run_capture(
     visible: Arc<AtomicBool>,
     offer: crate::lan::Host,
     relay_native: Arc<AtomicBool>,
+    codecs: Arc<std::sync::atomic::AtomicU32>,
     p2p: Option<crate::p2p::Attempt>,
 ) {
     struct StopOnDrop(Arc<AtomicBool>);
@@ -196,8 +197,15 @@ pub async fn run_capture(
         let _ = control.try_send(Message::Text(status.to_string().into()));
     };
     report("starting", None);
+    #[cfg(test)]
+    if state.config_snapshot().name=="loopback-video-test" {
+        // Exercise the encrypted relay only. Do not open a LAN listener.
+        let _=tokio::task::spawn_blocking(move || capture_loop(state,tx,stop,monitor_rx,visible,direct,
+            crate::native::Pipeline::new(native_rx,relay_native,codecs),report)).await;
+        return;
+    }
     let connection = offer.serve(direct.clone(), state.clone(), route, p2p);
-    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native), report));
+    let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native, codecs), report));
     tokio::select! {
         _ = &mut capture => {}
         _ = connection => { let _ = capture.await; }

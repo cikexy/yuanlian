@@ -1,18 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod updater;
-#[cfg(windows)]
-mod windows_desktop;
-#[cfg(target_os = "macos")]
-mod macos_desktop;
-#[cfg(any(windows, target_os = "macos"))]
-mod tray;
 mod audio;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod autostart;
 mod clipboard;
 mod control;
+mod discovery;
 mod fonts;
 mod history;
 mod host;
@@ -25,14 +19,24 @@ mod host_state;
 mod input;
 mod keys;
 mod lan;
+#[cfg(target_os = "macos")]
+mod macos_desktop;
+mod native;
 mod p2p;
-mod discovery;
+mod protocol;
+mod secure;
 mod ssh;
 mod transfer;
+#[cfg(any(windows, target_os = "macos"))]
+mod tray;
+mod updater;
+mod vault;
 mod video;
-mod native;
 mod video_render;
-mod protocol;
+#[cfg(windows)]
+mod windows_desktop;
+#[cfg(windows)]
+mod windows_startup;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -42,8 +46,8 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::host_config as config;
-use crate::host_state::{HostCommand, HostState, Runtime, generate_password};
 use crate::host_input::InputCmd;
+use crate::host_state::{HostCommand, HostState, Runtime, generate_password};
 
 struct Cli {
     server: Option<String>,
@@ -111,7 +115,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let (flag, inline_value) = match arg.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name.to_string(), Some(value.to_string())),
+            Some((name, value)) if name.starts_with("--") => {
+                (name.to_string(), Some(value.to_string()))
+            }
             _ => (arg.clone(), None),
         };
         let mut take_value = |what: &str| -> Result<String, String> {
@@ -155,9 +161,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Parsed {
                 Err(error) => return Parsed::Error(error),
             },
             other => {
-                return Parsed::Error(format!(
-                    "无法识别的参数：{other}\n使用 --help 查看用法。"
-                ));
+                return Parsed::Error(format!("无法识别的参数：{other}\n使用 --help 查看用法。"));
             }
         }
     }
@@ -184,6 +188,10 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     let config_path = config::config_path();
     let mut cfg = config::load_config(&config_path);
     let mut needs_save = false;
+    if let Some(old) = cfg.custom_password.take() {
+        cfg.verifier = Some(secure::Verifier::new(&old)?);
+        needs_save = true;
+    }
 
     if cli.reset_id && (cfg.id.is_some() || cfg.secret.is_some()) {
         cfg.id = None;
@@ -221,10 +229,11 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let initial_password = cfg
-        .custom_password
-        .clone()
-        .unwrap_or_else(generate_password);
+    let initial_password = if cfg.verifier.is_some() {
+        String::new()
+    } else {
+        generate_password()
+    };
     let history_path = config_path
         .parent()
         .map(|dir| dir.join("history.json"))
@@ -241,12 +250,19 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
         save_lock: Mutex::new(()),
     });
 
-    println!("远联 客户端 v{}（{}）", env!("CARGO_PKG_VERSION"), config::platform_name());
+    println!(
+        "远联 客户端 v{}（{}）",
+        env!("CARGO_PKG_VERSION"),
+        config::platform_name()
+    );
     println!("中继服务器：{}", cfg.server);
     println!("本机名称：{}", cfg.name);
     println!(
         "配置目录：{}",
-        config_path.parent().map(|p| p.display().to_string()).unwrap_or_default()
+        config_path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
     );
 
     host_input::spawn_input_worker(state.clone(), input_rx);
@@ -275,17 +291,25 @@ fn window_icon() -> Arc<egui::IconData> {
         #[cfg(not(target_os = "macos"))]
         let png = include_bytes!("../assets/window.png");
         let image = image::load_from_memory(png)
-            .expect("bundled window icon").into_rgba8();
+            .expect("bundled window icon")
+            .into_rgba8();
         Arc::new(egui::IconData {
-            width: image.width(), height: image.height(), rgba: image.into_raw(),
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
         })
-    }).clone()
+    })
+    .clone()
 }
 
 #[test]
 fn dock_icon_matches_bundle_and_keeps_transparent_margins() {
     let bundle = include_bytes!("../assets/AppIcon.icns");
-    assert!(bundle.windows(DOCK_ICON.len()).any(|bytes| bytes == DOCK_ICON));
+    assert!(
+        bundle
+            .windows(DOCK_ICON.len())
+            .any(|bytes| bytes == DOCK_ICON)
+    );
     let image = image::load_from_memory(DOCK_ICON).unwrap().into_rgba8();
     assert_eq!(image.dimensions(), (512, 512));
     for (x, y, pixel) in image.enumerate_pixels() {
@@ -303,9 +327,13 @@ fn dock_icon_matches_bundle_and_keeps_transparent_margins() {
 
 fn run(cli: Cli) -> Result<()> {
     #[cfg(windows)]
+    windows_startup::init();
+    #[cfg(windows)]
     if (std::env::args_os().len() == 1 || cli.tray)
         && std::env::var_os("YUANLIAN_CONFIG_DIR").is_none()
-        && windows_desktop::activate_existing(cli.tray) {
+        && windows_desktop::activate_existing(cli.tray)
+    {
+        windows_startup::log("requested activation of existing window");
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -314,6 +342,8 @@ fn run(cli: Cli) -> Result<()> {
         .enable_all()
         .build()?;
     let rt = runtime.handle().clone();
+    #[cfg(windows)]
+    windows_startup::log("loading configuration");
     let started = start_host(&cli, &rt)?;
     #[cfg(windows)]
     rt.spawn(windows_desktop::watch_helper(started.state.clone()));
@@ -345,6 +375,13 @@ fn run(cli: Cli) -> Result<()> {
         viewport,
         ..Default::default()
     };
+    #[cfg(windows)]
+    let options = {
+        let mut opts = options;
+        windows_startup::configure(&mut opts);
+        windows_startup::log("creating UI");
+        opts
+    };
     let app_options = app::Options {
         id: cli.id,
         password: cli.password,
@@ -355,12 +392,21 @@ fn run(cli: Cli) -> Result<()> {
     let result = eframe::run_native(
         "远联",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, rt, host_state, app_options)))),
+        Box::new(move |cc| {
+            let app = app::App::new(cc, rt, host_state, app_options);
+            #[cfg(windows)]
+            windows_startup::log("UI initialized");
+            Ok(Box::new(app))
+        }),
     );
 
     let _ = shutdown_tx.send(true);
     runtime.shutdown_timeout(Duration::from_secs(2));
-    result.map_err(|error| anyhow::anyhow!("图形界面启动失败：{error}"))
+    result.map_err(|error| {
+        #[cfg(windows)]
+        windows_startup::log(&format!("renderer error: {error}"));
+        anyhow::anyhow!("图形界面启动失败：{error}")
+    })
 }
 
 fn main() -> ExitCode {
@@ -373,12 +419,23 @@ fn main() -> ExitCode {
             eprintln!("错误：{error}");
             ExitCode::from(2)
         }
-        Parsed::Run(cli) => match run(cli) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("错误：{error}");
-                ExitCode::FAILURE
+        Parsed::Run(cli) => {
+            #[cfg(windows)]
+            let quiet = cli.tray;
+            #[cfg(windows)]
+            let result = std::panic::catch_unwind(|| run(cli))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("程序异常退出，请检查启动日志。")));
+            #[cfg(not(windows))]
+            let result = run(cli);
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("错误：{error}");
+                    #[cfg(windows)]
+                    windows_startup::report(&format!("{error:#}"), quiet);
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
     }
 }

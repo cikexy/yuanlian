@@ -33,6 +33,8 @@ fn main() {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             println!("cargo:rerun-if-changed=src/windows_video.cpp");
             println!("cargo:rerun-if-changed=src/windows_gl.h");
+            println!("cargo:rerun-if-changed=src/windows_nvdec.h");
+            println!("cargo:rerun-if-changed=vendor/nv-codec-headers");
             println!("cargo:rerun-if-changed=vendor/nv-codec-headers/nvEncodeAPI.h");
             cc::Build::new()
                 .cpp(true)
@@ -44,6 +46,7 @@ fn main() {
                 "d3d11",
                 "opengl32",
                 "dxgi",
+                "dxguid",
                 "mfuuid",
                 "wmcodecdspuuid",
                 "strmiids",

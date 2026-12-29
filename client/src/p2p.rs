@@ -80,6 +80,7 @@ struct Config {
     binding_key: [u8; 32],
     local: IceCreds,
     remote: IceCreds,
+    #[serde(skip)]
     token: [u8; 32],
 }
 #[derive(Deserialize)]
@@ -91,6 +92,7 @@ struct Tickets {
 }
 
 pub struct Signals {
+    token: [u8; 32],
     start: Option<oneshot::Sender<Config>>,
     v4: Option<oneshot::Sender<SocketAddr>>,
     v6: Option<oneshot::Sender<SocketAddr>>,
@@ -102,12 +104,13 @@ pub struct Attempt {
     v6: oneshot::Receiver<SocketAddr>,
 }
 
-pub fn session(host: String) -> (Signals, Attempt) {
+pub fn session(host: String, token: [u8; 32]) -> (Signals, Attempt) {
     let (start, config) = oneshot::channel();
     let (v4, rx4) = oneshot::channel();
     let (v6, rx6) = oneshot::channel();
     (
         Signals {
+            token,
             start: Some(start),
             v4: Some(v4),
             v6: Some(v6),
@@ -125,8 +128,10 @@ impl Signals {
     pub fn deliver(&mut self, msg: &Value) {
         if msg["type"] == "p2p_start" {
             if let Some(tx) = self.start.take()
-                && let Ok(config) = serde_json::from_value(msg["config"].clone())
+                && let Ok(mut config) = serde_json::from_value::<Config>(msg["config"].clone())
             {
+                // Only the authenticated TLS peers know this token.
+                config.token = self.token;
                 let _ = tx.send(config);
             }
         } else if msg["type"] == "p2p_peer"
@@ -487,13 +492,14 @@ async fn send_video(
 pub async fn receive(
     attempt: Attempt,
     certificate: Value,
+    feedback: native::Feedback,
     mut show: impl FnMut(Arc<native::Picture>, bool),
 ) -> Result<()> {
     let role = Role::viewer(serde_json::from_value(certificate)?)?;
     let mut path = timeout(SETUP, attempt.connect(role)).await??;
     let v6 = path.connection.remote_address().is_ipv6();
     let (_send, recv) = path.stream.take().unwrap();
-    let result = crate::lan::receive_native(recv, None, |p| show(p, v6)).await;
+    let result = crate::lan::receive_native(recv, None, feedback, |p| show(p, v6)).await;
     path.connection.close(0u8.into(), b"relay");
     result
 }

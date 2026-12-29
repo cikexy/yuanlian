@@ -100,7 +100,7 @@ async function makeServer(overrides = {}, dataDir) {
     app,
     dir,
     base,
-    controlUrl: (id) => `ws://${base}/ws/control?id=${encodeURIComponent(id)}`,
+    controlUrl: (id) => `ws://${base}/ws/control?id=${encodeURIComponent(id)}&e2ee=1`,
     agentUrl: `ws://${base}/ws/agent`,
     cleanup: async ({ keepDir = false } = {}) => {
       await app.close();
@@ -112,7 +112,7 @@ async function makeServer(overrides = {}, dataDir) {
 async function registerHost(env, overrides = {}) {
   const client = await Client.connect(env.agentUrl);
   client.sendJson({
-    type: 'register',
+    type: 'register', e2ee: 1,
     name: 'Test Mac',
     platform: 'macos',
     version: '0.1.0',
@@ -122,16 +122,23 @@ async function registerHost(env, overrides = {}) {
   return { client, id: registered.id, secret: registered.secret };
 }
 
-async function startSession(env, host, { password = 'secret-pass', name = 'Viewer', files = false, nativeHost = false, nativeViewer = false, p2p = false } = {}) {
+async function startSession(env, host, { clipboard = true, files = false, nativeHost = false, nativeViewer = false, p2p = false } = {}) {
   const ctrl = await Client.connect(env.controlUrl(host.id));
   const requesting = await ctrl.nextJson('requesting');
   const incoming = await host.client.nextJson('incoming');
   assert.equal(incoming.requestId, requesting.requestId);
-  ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password, files, nativeVideo: nativeViewer, p2p });
-  const auth = await host.client.nextJson('auth');
-  assert.equal(auth.password, password);
-  host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true, files, nativeVideo: nativeHost, p2p });
+  assert.equal(requesting.e2ee, 1);
+  const requestId = requesting.requestId;
+  for (let step = 1; step <= 5; ++step) {
+    const [from, to] = step % 2 ? [ctrl, host.client] : [host.client, ctrl];
+    const data = JSON.stringify(['opaque-or-tls', step]);
+    from.sendJson({ type: 'auth', requestId, data, files, nativeVideo: nativeViewer, p2p, clipboard });
+    assert.deepEqual(await to.nextJson('auth'), { type: 'auth', step, requestId, data });
+  }
+  const proof = 'A'.repeat(44);
+  host.client.sendJson({ type: 'auth_result', requestId, proof, ok: true, files, nativeVideo: nativeHost, p2p, clipboard });
   const connected = await ctrl.nextJson('connected');
+  assert.equal(connected.proof, proof);
   const peerConnected = await host.client.nextJson('peer_connected');
   return { ctrl, requestId: requesting.requestId, connected, peerConnected };
 }
@@ -169,7 +176,7 @@ test('registration issues a stable 9-digit ID and persists it across restarts', 
   fs.rmSync(env.dir, { recursive: true, force: true });
 });
 
-test('complete session: auth, frames, input, ping, busy rejection and host kick', async () => {
+test('complete session: auth, TLS records, busy rejection and host kick', async () => {
   const env = await makeServer();
   try {
     const host = await registerHost(env);
@@ -179,32 +186,11 @@ test('complete session: auth, frames, input, ping, busy rejection and host kick'
     assert.equal(peerConnected.requestId, requestId);
     assert.equal(env.app.hub.stats().activeSessions, 1);
 
-    host.client.sendJson({ type: 'lan_video', requestId: 'old-session' });
-    const offer = { type: 'lan_video', requestId, offer: { address: '192.168.1.9:50001' } };
-    host.client.sendJson(offer);
-    assert.deepEqual(await ctrl.nextJson('lan_video'), offer);
-
-    const frame = Buffer.concat([Buffer.from('YLF1'), Buffer.from([0, 0, 0, 1]), Buffer.from([0xff, 0xd8, 0xff, 0xd9])]);
-    host.client.sendBinary(frame);
-    assert.deepEqual(await ctrl.nextBinary(), frame);
-
-    ctrl.sendJson({ type: 'input', kind: 'mouse_move', x: 0.25, y: 0.75 });
-    const move = await host.client.nextJson('input');
-    assert.deepEqual(move, { type: 'input', kind: 'mouse_move', x: 0.25, y: 0.75 });
-
-    ctrl.sendJson({ type: 'input', kind: 'bogus', x: 1 });
-    ctrl.sendJson({ type: 'input', kind: 'text', text: '' });
-    ctrl.sendJson({ type: 'input', kind: 'key', code: 'KeyA', action: 'down' });
-    const key = await host.client.nextJson('input');
-    assert.equal(key.code, 'KeyA');
-
-    ctrl.sendJson({ type: 'ping', t: 12345 });
-    const ping = await host.client.nextJson('ping');
-    assert.equal(ping.t, 12345);
-    host.client.sendJson({ type: 'pong', t: 12345 });
-    const pong = await ctrl.nextJson('pong');
-    assert.equal(pong.t, 12345);
-
+    const packet = Buffer.concat([Buffer.from([23, 3, 3, 0, 32]), Buffer.alloc(32, 77)]);
+    host.client.sendBinary(packet);
+    assert.deepEqual(await ctrl.nextBinary(), packet);
+    ctrl.sendBinary(packet);
+    assert.deepEqual(await host.client.nextBinary(), packet);
     // A second viewer is rejected while a session is active.
     const busy = await Client.connect(env.controlUrl(host.id));
     const busyError = await busy.nextJson('error');
@@ -220,7 +206,7 @@ test('complete session: auth, frames, input, ping, busy rejection and host kick'
     assert.equal(env.app.hub.stats().activeSessions, 0);
 
     // The host can accept a new viewer after kicking.
-    await startSession(env, host, { password: 'another-pass' });
+    await startSession(env, host);
     assert.equal(env.app.hub.stats().activeSessions, 1);
     host.client.close();
   } finally {
@@ -228,47 +214,32 @@ test('complete session: auth, frames, input, ping, busy rejection and host kick'
   }
 });
 
-test('wrong passwords are rejected and the viewer is closed after five failures', async () => {
+test('legacy endpoints are rejected before a password is requested', async () => {
+  const env = await makeServer();
+  try {
+    const old = await Client.connect(env.agentUrl);
+    old.sendJson({ type: 'register' });
+    assert.equal((await old.nextJson('error')).code, 'upgrade_required');
+    assert.equal((await old.closed).code, 4009);
+    const host = await registerHost(env);
+    const ctrl = await Client.connect(env.controlUrl(host.id).split('&')[0]);
+    assert.equal((await ctrl.nextJson('error')).code, 'upgrade_required');
+    await assert.rejects(host.client.nextJson('incoming', 60));
+  } finally { await env.cleanup(); }
+});
+
+test('raw passwords and premature approvals cannot open a session', async () => {
   const env = await makeServer();
   try {
     const host = await registerHost(env);
     const ctrl = await Client.connect(env.controlUrl(host.id));
     const { requestId } = await ctrl.nextJson('requesting');
-    await host.client.nextJson('incoming');
-
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      ctrl.sendJson({ type: 'auth', requestId, password: `wrong-${attempt}` });
-      const auth = await host.client.nextJson('auth');
-      assert.equal(auth.password, `wrong-${attempt}`);
-      host.client.sendJson({ type: 'auth_result', requestId, ok: false, reason: '密码错误' });
-      const result = await ctrl.nextJson('auth_result');
-      assert.deepEqual(result, { type: 'auth_result', ok: false, reason: '密码错误' });
-    }
-
-    ctrl.close();
-    await host.client.nextJson('request_cancelled');
-    await ctrl.closed;
-
-    const ctrl2 = await Client.connect(env.controlUrl(host.id));
-    const req2 = await ctrl2.nextJson('requesting');
-    await host.client.nextJson('incoming');
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      ctrl2.sendJson({ type: 'auth', requestId: req2.requestId, password: 'nope' });
-      await host.client.nextJson('auth');
-      host.client.sendJson({ type: 'auth_result', requestId: req2.requestId, ok: false, reason: '密码错误' });
-      if (attempt < 5) await ctrl2.nextJson('auth_result');
-    }
-    const error = await ctrl2.nextJson('error');
-    assert.equal(error.code, 'auth_failed');
-    const closed = await ctrl2.closed;
-    assert.equal(closed.code, 4003);
-    const cancelled = await host.client.nextJson('request_cancelled');
-    assert.equal(cancelled.requestId, req2.requestId);
-    assert.equal(env.app.hub.stats().pending, 0);
-    host.client.close();
-  } finally {
-    await env.cleanup();
-  }
+    host.client.sendJson({ type: 'auth_result', requestId, ok: true, proof: 'a'.repeat(44) });
+    ctrl.sendJson({ type: 'auth', requestId, password: 'forbidden' });
+    assert.equal((await ctrl.nextJson('error')).code, 'upgrade_required');
+    await assert.rejects(host.client.nextJson('auth', 60));
+    assert.equal(env.app.hub.stats().activeSessions, 0);
+  } finally { await env.cleanup(); }
 });
 
 test('disconnects in both directions propagate cleanly and free the host', async () => {
@@ -361,87 +332,20 @@ test('invalid IDs, cross-origin browsers and abusive connection rates are reject
   }
 });
 
-test('forwards audio frames and clipboard text both ways with size limits', async () => {
+test('plaintext session data is discarded in both directions', async () => {
   const env = await makeServer();
   try {
     const host = await registerHost(env);
-    const { ctrl } = await startSession(env, host);
-
-    // Audio packets (YLA1) share the binary channel with YLF1 video frames.
-    const audio = Buffer.concat([
-      Buffer.from('YLA1'),
-      Buffer.from([0, 0, 0, 1]),
-      Buffer.from([0, 0, 0xbb, 0x80]),
-      Buffer.from([0, 2, 0, 0]),
-      Buffer.alloc(16 * 2, 0x11),
-    ]);
-    host.client.sendBinary(audio);
-    assert.deepEqual(await ctrl.nextBinary(), audio);
-
-    // Viewer -> host clipboard text.
-    const toHost = '复制自控制端：'.repeat(200);
-    ctrl.sendJson({ type: 'clipboard', text: toHost });
-    const hostClip = await host.client.nextJson('clipboard');
-    assert.deepEqual(hostClip, { type: 'clipboard', text: toHost });
-
-    // Host -> viewer clipboard text larger than the old 16 KB control limit.
-    const toViewer = '被控端原文🙂'.repeat(3300);
-    assert.ok(toViewer.length > 16384 && toViewer.length <= 32768);
-    host.client.sendJson({ type: 'clipboard', text: toViewer });
-    const viewerClip = await ctrl.nextJson('clipboard');
-    assert.equal(viewerClip.text, toViewer);
-
-    // 32768 emoji are 65536 UTF-16 code units and must still pass the relay.
-    const emoji = '🙂'.repeat(32768);
-    ctrl.sendJson({ type: 'clipboard', text: emoji });
-    assert.equal((await host.client.nextJson('clipboard')).text, emoji);
-
-    // Over-limit/empty clipboard payloads and input text over 4096 chars are dropped.
-    ctrl.sendJson({ type: 'clipboard', text: 'x'.repeat(65537) });
-    ctrl.sendJson({ type: 'clipboard', text: '' });
-    ctrl.sendJson({ type: 'input', kind: 'text', text: 'y'.repeat(4097) });
-    ctrl.sendJson({ type: 'clipboard', text: 'marker-after-invalid' });
-    assert.equal((await host.client.nextJson('clipboard')).text, 'marker-after-invalid');
-
-    host.client.close();
-  } finally {
-    await env.cleanup();
-  }
-});
-
-test('forwards whitelisted control center commands and notices', async () => {
-  const env = await makeServer();
-  try {
-    const host = await registerHost(env);
-    const { ctrl } = await startSession(env, host);
-
-    ctrl.sendJson({ type: 'control', action: 'next_monitor' });
-    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'next_monitor' });
-
-    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'balanced' });
-    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'quality', preset: 'balanced' });
-
-    ctrl.sendJson({ type: 'control', action: 'visibility', active: 'no' });
-    for (const active of [false, true]) {
-      ctrl.sendJson({ type: 'control', action: 'visibility', active });
-      assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'visibility', active });
+    const { ctrl, requestId } = await startSession(env, host);
+    for (const from of [ctrl, host.client]) {
+      for (const type of ['clipboard', 'control', 'input', 'lan_video', 'file', 'ping', 'pong']) {
+        from.sendJson({ type, requestId, text: 'private', kind: 'key', action: 'next_monitor' });
+      }
+      from.sendBinary(Buffer.from('YLI1-plaintext-screenshot'));
+      from.sendBinary(Buffer.from('YLF1-plaintext-JPEG'));
     }
-
-    // Unknown actions and out-of-range presets are dropped without reaching the host.
-    ctrl.sendJson({ type: 'control', action: 'run_shell' });
-    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'ultra' });
-    ctrl.sendJson({ type: 'control', action: 'quality', preset: 'auto', extra: 'ignored' });
-    assert.deepEqual(await host.client.nextJson('control'), { type: 'control', action: 'quality', preset: 'auto' });
-
-    host.client.sendJson({ type: 'control_status', action: 'monitor', ok: true, message: '已切换到显示器 2', displayIndex: 1 });
-    const notice = await ctrl.nextJson('control_status');
-    assert.equal(notice.message, '已切换到显示器 2');
-    assert.equal(notice.displayIndex, 1);
-
-    host.client.close();
-  } finally {
-    await env.cleanup();
-  }
+    await Promise.all([ctrl, host.client].map(c => assert.rejects(c.next(undefined, 90))));
+  } finally { await env.cleanup(); }
 });
 
 test('health endpoint reports version and live counters', async () => {
@@ -461,123 +365,40 @@ test('health endpoint reports version and live counters', async () => {
   }
 });
 
-test('either endpoint can disable clipboard sync for both directions', async () => {
-  for (const viewerEnabled of [true, false]) {
-    const env = await makeServer();
-    try {
-      const host = await registerHost(env);
-      const ctrl = await Client.connect(env.controlUrl(host.id));
-      const { requestId } = await ctrl.nextJson('requesting');
-      await host.client.nextJson('incoming');
-      ctrl.sendJson({ type: 'hello', clipboard: viewerEnabled });
-      ctrl.sendJson({ type: 'auth', requestId, password: 'pw' });
-      await host.client.nextJson('auth');
-      host.client.sendJson({ type: 'auth_result', requestId, ok: true, clipboard: !viewerEnabled });
-      assert.equal((await ctrl.nextJson('connected')).clipboard, false);
-      assert.equal((await host.client.nextJson('peer_connected')).clipboard, false);
-      ctrl.sendJson({ type: 'clipboard', text: 'disabled' });
-      ctrl.sendJson({ type: 'ping', t: 1 });
-      await host.client.nextJson('ping');
-      host.client.sendJson({ type: 'clipboard', text: 'disabled' });
-      host.client.sendJson({ type: 'pong', t: 1 });
-      await ctrl.nextJson('pong');
-      for (const client of [host.client, ctrl]) {
-        assert.ok(!client.queue.some(({ json }) => json?.type === 'clipboard'));
-      }
-    } finally { await env.cleanup(); }
-  }
-});
-
-test('viewer hello is sanitized and forwarded with auth; connected includes host id', async () => {
+test('wrong request, out-of-order and oversized handshake data are dropped', async () => {
   const env = await makeServer();
   try {
-    const host = await registerHost(env, { name: '办公室 Mac' });
+    const host = await registerHost(env);
     const ctrl = await Client.connect(env.controlUrl(host.id));
-    ctrl.sendJson({
-      type: 'hello',
-      id: '952 897 884',
-      name: '  家里的 Windows\u0007 ',
-      platform: 'windows',
-    });
-    const requesting = await ctrl.nextJson('requesting');
-    const incoming = await host.client.nextJson('incoming');
-    assert.equal(incoming.requestId, requesting.requestId);
-
-    ctrl.sendJson({ type: 'auth', requestId: requesting.requestId, password: 'pw' });
-    const auth = await host.client.nextJson('auth');
-    assert.deepEqual(auth.viewer, {
-      id: '952 897 884',
-      name: '家里的 Windows',
-      platform: 'windows',
-    });
-    host.client.sendJson({ type: 'auth_result', requestId: auth.requestId, ok: true });
-    const connected = await ctrl.nextJson('connected');
-    assert.deepEqual(connected.host, { id: host.id, name: '办公室 Mac', platform: 'macos' });
-    await host.client.nextJson('peer_connected');
-  } finally {
-    await env.cleanup();
-  }
+    const { requestId } = await ctrl.nextJson('requesting');
+    await host.client.nextJson('incoming');
+    host.client.sendJson({ type: 'auth', requestId, data: 'early' });
+    ctrl.sendJson({ type: 'auth', requestId: 'stale', data: 'old' });
+    ctrl.sendJson({ type: 'auth', requestId, data: 'x'.repeat(16385) });
+    await Promise.all([ctrl, host.client].map(c => assert.rejects(c.next(undefined, 60))));
+    ctrl.sendJson({ type: 'auth', requestId, data: 'valid' });
+    assert.equal((await host.client.nextJson('auth')).data, 'valid');
+    host.client.sendJson({ type: 'auth_result', requestId, ok: false, reason: 'denied' });
+    assert.equal((await ctrl.nextJson('auth_result')).ok, false);
+    assert.equal((await ctrl.closed).code, 4003);
+    await host.client.nextJson('request_cancelled');
+  } finally { await env.cleanup(); }
 });
 
-test('forwards binary clipboard images both ways and respects clipboard off', async () => {
-  for (const clipboard of [true, false]) {
-    const env = await makeServer();
-    try {
-      const host = await registerHost(env);
-      const ctrl = await Client.connect(env.controlUrl(host.id));
-      const { requestId } = await ctrl.nextJson('requesting');
-      await host.client.nextJson('incoming');
-      ctrl.sendJson({ type: 'hello', clipboard });
-      ctrl.sendJson({ type: 'auth', requestId, password: 'pw' });
-      await host.client.nextJson('auth');
-      host.client.sendJson({ type: 'auth_result', requestId, ok: true, clipboard });
-      assert.equal((await ctrl.nextJson('connected')).clipboard, clipboard);
-      await host.client.nextJson('peer_connected');
-      const image = Buffer.concat([Buffer.from('YLI1'), Buffer.from([0, 0, 0, 16, 0, 0, 0, 16]), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])]);
-      ctrl.sendBinary(image);
-      host.client.sendBinary(image);
-      if (clipboard) {
-        assert.deepEqual(await host.client.nextBinary(), image);
-        assert.deepEqual(await ctrl.nextBinary(), image);
-      } else {
-        ctrl.sendJson({ type: 'ping', t: 1 });
-        await host.client.nextJson('ping');
-        host.client.sendJson({ type: 'pong', t: 1 });
-        await ctrl.nextJson('pong');
-        assert.ok(!host.client.queue.some(({ isBinary }) => isBinary));
-        assert.ok(!ctrl.queue.some(({ isBinary }) => isBinary));
+test('negotiated session capabilities are limited to mutual support', async () => {
+  const env = await makeServer();
+  try {
+    const host = await registerHost(env);
+    for (const enabled of [false, true]) {
+      const {ctrl, connected, peerConnected} = await startSession(env, host, { files: enabled, clipboard: enabled });
+      for (const e of [connected, peerConnected]) {
+        assert.equal(e.files, enabled);
+        assert.equal(e.clipboard, enabled);
       }
-    } finally { await env.cleanup(); }
-  }
-});
-
-test('file messages require a paired session, mutual support, current request and bounded chunks', async () => {
-  for (const files of [false, true]) {
-    const env = await makeServer();
-    try {
-      const host = await registerHost(env);
-      const { ctrl, requestId, connected, peerConnected } = await startSession(env, host, { files });
-      assert.equal(connected.files, files);
-      assert.equal(peerConnected.files, files);
-      const offer = { type: 'file', requestId, data: { op: 'offer', id: 42, name: '测试.txt', size: 10 } };
-      const chunk = { type: 'file', requestId, data: { op: 'chunk', id: 42, offset: 0, bytes: 'A'.repeat(131072) } };
-      for (const [sender, receiver] of [[ctrl, host.client], [host.client, ctrl]]) {
-        sender.sendJson({ ...offer, requestId: 'stale' });
-        sender.sendJson({ ...offer, data: { op: 'unknown', id: 42 } });
-        sender.sendJson({ ...chunk, data: { ...chunk.data, bytes: chunk.data.bytes + 'A' } });
-        sender.sendJson(offer);
-        if (files) {
-          assert.deepEqual(await receiver.nextJson('file'), offer);
-          sender.sendJson(chunk);
-          assert.deepEqual(await receiver.nextJson('file'), chunk);
-        } else {
-          await assert.rejects(receiver.nextJson('file', 80));
-        }
-      }
-    } finally {
-      await env.cleanup();
+      ctrl.close();
+      await host.client.nextJson('peer_disconnected');
     }
-  }
+  } finally { await env.cleanup(); }
 });
 
 test('P2P only signals two verified UDP returns, once, for the matching sockets', () => {
@@ -631,7 +452,7 @@ test('P2P requires approval, a live session and relay-verified addresses', async
     assert.equal(b.requestId, requestId);
     assert.deepEqual(b.certificate, certificate);
     assert.deepEqual(a.config.local, b.config.remote);
-    assert.deepEqual(a.config.token, b.config.token);
+    assert.ok(!('token' in a.config) && !('token' in b.config));
     assert.notEqual(a.config.tickets.IPv4, b.config.tickets.IPv4);
     assert.equal(rendezvous.pending.size, 8);
     await assert.rejects(ctrl.nextJson('p2p_peer', 80));
@@ -643,7 +464,7 @@ test('P2P requires approval, a live session and relay-verified addresses', async
   }
 });
 
-test('native video requires mutual support and the decoder can request JPEG', async () => {
+test('native video requires mutual support', async () => {
   for (const [nativeHost, nativeViewer] of [[false,true], [true,false], [true,true]]) {
     const env = await makeServer();
     try {
@@ -653,12 +474,7 @@ test('native video requires mutual support and the decoder can request JPEG', as
       assert.equal(connected.p2p, false);
       assert.equal(connected.nativeVideo, supported);
       assert.equal(peerConnected.nativeVideo, supported);
-      ctrl.sendJson({ type:'control', action:'video_fallback', extra:'ignored' });
-      ctrl.sendJson({ type:'control', action:'next_monitor' });
-      if (supported) {
-        assert.deepEqual(await host.client.nextJson('control'), { type:'control', action:'video_fallback' });
-      }
-      assert.equal((await host.client.nextJson('control')).action, 'next_monitor');
+      ctrl.close();
     } finally {
       await env.cleanup();
     }

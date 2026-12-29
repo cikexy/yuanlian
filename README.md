@@ -1,13 +1,32 @@
 # 远联
 
+## v0.16.0 硬件视频与服务器启动兼容性
+
+两端升级到 v0.16.0 后，程序根据控制端的硬解能力和被控端可用的硬件编码器，依次尝试 AV1、HEVC、H.264。点击会话窗口的信号图标可查看实际编码和解码器。中继至少需要 v0.15.0，使用 v0.15.0 客户端时沿用旧视频格式。
+
+- Windows 优先尝试 NVIDIA NVENC 和 NVDEC，其他设备尝试兼容的 Media Foundation 硬件组件。Mac 使用 VideoToolbox。能播放 AV1 的设备不一定能编码 AV1。
+- 新编码仅使用 8 位 4:2:0。硬解失败时，控制端会请求在原连接内改发 H.264。排查兼容问题时，可设置 `YUANLIAN_VIDEO_CODEC=h264` 后重启，也可用 hevc 或 av1 限制优先尝试的格式。
+- Windows Server 或 RDP 会话启动时使用 DirectX 12，支持 Windows 软件渲染。若窗口未出现，请查看 `%APPDATA%\yuanlian\remote\config\startup.log`。设置 `YUANLIAN_RENDERER=warp` 后启动可强制用 CPU 绘制窗口。普通桌面默认使用 OpenGL。
+
+## v0.15.0 端到端加密
+
+请在同一个维护窗口内升级中继、Windows 和 Mac 客户端。先部署新版 `server`，检查 `/api/health` 的版本，再升级两端。旧版无法接入新版中继，新版客户端也不会向旧中继提交连接密码。正在进行的会话会在中继重启时断开。
+
+- 连接时照常填写 ID 和验证码。两端通过 OPAQUE 验证密码，再用设备证书建立双向 TLS 1.3。点击会话顶栏的信号图标，可分别查看会话加密、设备认证和中继信令。
+- 局域网视频邀请经加密通道传递。跨网 QUIC 视频使用会话绑定的证书和令牌。直连失败后，视频回到加密的中继通道。
+- 设置中的「设备身份」可查看本机证书指纹。已记录设备的证书变化时会阻止连接。请通过独立方式核实对方的新指纹，确认后再移除旧记录。首次验证依赖密码，设备名称和 9 位 ID 本身不能证明身份。
+- 升级前请确认自己知道固定密码。旧配置会转换为 OPAQUE 验证记录，无法从新版界面找回原密码。控制端的记住密码功能改用系统凭据库。请妥善处理旧备份，不要与旧版共用配置目录。
+
+会话内容包括画面、声音、键鼠、剪贴板和文件。中继仍可看到注册信息、设备标识、握手及路由元数据、流量大小和时间。公网请使用 WSS，避免在网络上暴露注册凭据。SSH 工具仍由操作系统的 SSH 客户端独立验证。
+
 ## v0.14.1 Windows 启动兼容性
 
-Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时无法启动的问题。Media Foundation 改为按需加载，缺少该组件时仍可尝试软件解码。中继继续使用 v0.14.0。
+Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时无法启动的问题。Media Foundation 改为按需加载，缺少该组件时仍可尝试软件解码。该历史版本仅适用于旧中继。
 
 ## v0.14.0 跨网画面直连
 
 - Windows 和 macOS 先显示中继画面。局域网 TLS 直连优先，局域网不可用时，支持新版的两端可通过自建中继探测公网地址，再用 ICE 检查 IPv4 和 IPv6 路径。控制端选择先完成证书验证的 QUIC 连接。信号面板在收到并解码第一帧后显示实际通道。
-- 仅 H.264 画面走跨网直连。声音、键鼠、剪贴板和文件仍走中继。双方需要信任中继，它负责验证配对状态并传送本次会话的证书和令牌。对方会获知参与直连的公网地址。若不希望进行公网地址探测，可设置 `YUANLIAN_DISABLE_P2P=1` 并重启客户端。
+- 仅 H.264 画面走跨网直连。声音、键鼠、剪贴板和文件仍走中继。中继协助双方发现地址，直连令牌由两端从加密会话派生。对方会获知参与直连的公网地址。若不希望进行公网地址探测，可设置 `YUANLIAN_DISABLE_P2P=1` 并重启客户端。
 - 修复 Mac 应用启动后 Dock 图标变大的问题，运行时和安装包复用相同的带透明边距图标。
 
 ## v0.13.0 视频优化
@@ -56,7 +75,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 
 - **统一客户端（原生桌面软件）**：Rust + egui/eframe 直接绘制窗口，不依赖浏览器或 WebView；Windows / macOS / Linux 编译为单个可执行文件。
 - **免注册免登录**：首次启动自动向中继注册并分配固定 9 位设备 ID；凭据（`id` + `secret`）保存在本机配置文件，服务端只保存 `secret` 的 SHA-256 哈希。
-- **随机临时密码 / 自定义密码**：默认启动时随机生成 8 位易读密码，仅存在内存，每次会话结束自动更换，也可在首页手动更换；在「设置」中填写 4–64 个字符即可改用固定的自定义密码（会话结束、连续 5 次错误都不再自动更换），清空后恢复随机临时密码。
+- **随机临时密码 / 自定义密码**：默认启动时随机生成 8 位易读密码，仅存在内存，每次会话结束自动更换，也可在首页手动更换；在「设置」中填写 4–64 个字符即可改用固定的自定义密码（会话结束、连续 5 次错误都不再自动更换），勾选清除固定密码后可恢复临时密码。
 - **远程协助首页与会话**
   - 白色首页左侧是设备 ID 和验证码输入框，右侧是本机 ID、协助开关和分享按钮。验证码默认隐藏，点击眼睛可查看。
   - 侧栏可进入远程协助、全部设备、收藏设备和设置。中继状态菜单提供重新连接、配置目录和关于远联等操作。
@@ -66,18 +85,18 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
     - 选项均实际生效：切换被控端下一块显示器、临时切换本次会话画质档位（跟随被控端 / 清晰优先 / 均衡 / 省流）、全屏与最大化、静音/恢复远程声音、发送文字到远程、打开配置文件夹、打开网络详情/关于远联、退出远控；执行结果通过底部提示条反馈；
 - **网络详情卡片**：点击顶栏信号格或计时器，查看画面通道、编解码器、分辨率、帧率、带宽和控制通道往返时间。硬件流水线暂无单帧解码计时，显示为「—」。控制通道延时不代表画面端到端延时。
 - **我的设备 / 收藏设备（设备列表）**：成功连接过的电脑自动保存（名称、平台、上次连接时间、成功连接次数）；支持手动添加 9 位设备 ID、设置/覆盖备注名（别名）、收藏置顶、搜索与移除；备注名只保存在本机。「全部设备」页顶部为「已保存设备 N 台」+ 白色圆角列表卡片（平台图标、名称、设备 ID/平台/上次连接/次数，右侧「连接」「收藏星标」「移除」按钮），下方为「添加设备」卡片（设备 ID 与备注名两列输入 + 胶囊保存按钮）；「收藏设备」页结构与筛选一致。
-- **记住验证码（连接成功后自动保存）**：连接成功后按对方设备 ID 把已验证的验证码保存在本机 `history.json`（Unix 权限 `0600`，与 `config.json` 同级）；下次在「我的设备」点「连接」即直接连接，点选设备/粘贴分享信息/在首页填入该设备 ID 或命令行 `--id`（不传 `--password`）都会自动带入。连接失败不会新增设备或覆盖已记住的验证码；新验证码连接成功后会更新；在「我的设备」移除设备会同时删除其记住的验证码。验证码为**本机明文保存**，请勿把 `history.json` 或配置目录交给他人，公用电脑请及时移除设备。
+- **记住验证码**。仅在对方验证并同意后，才尝试保存到 Windows 凭据管理器或 macOS 钥匙串。系统凭据库不可用时不会回退到明文文件。移除设备时同时请求删除对应的凭据。
 - **已移除的功能**：设置页的「运行日志」、侧栏与首页的「连接记录」「最近连接」、设备页说明文字均已去掉；连接记录不再写入或展示，旧版 `history.json` 中的 `records` 会在下次保存时自动清除。
 - **被控能力内嵌**：同一个客户端后台运行本机服务，接收连接请求、校验连接密码、采集屏幕、编码 JPEG 或 H.264、采集系统声音、同步文本/截图剪贴板、注入键鼠与文本、统计流量。
 - **系统声音共享（被控端 → 控制端）**：被控端对默认输出设备做系统回环采集（macOS CoreAudio 进程 Tap / Windows WASAPI loopback），重采样为 48 kHz 立体声 PCM，以独立高优先级队列随中继转发（控制端队列上限 1 秒，约 20 ms 一包）；控制端通过自己的默认输出设备低延迟播放，不占用麦克风。**Windows 控制端优先使用 WinMM `waveOut`（48 kHz 立体声 16-bit PCM，与 v0.6.0 一致）**，WinMM 无法打开时自动回退到 cpal/WASAPI 播放；控制端播放设备打开失败会每 3 秒自动重试（切换/热插拔输出设备后可恢复）并自动清除错误提示。**macOS 被控端共享系统声音需要「音频录制 / Audio Capture」权限**（macOS 26+ 起由系统 TCC 管控；应用包 Info.plist 已声明 `NSAudioCaptureUsageDescription`，首次开始或接受共享声音的会话时 macOS 会弹出授权提示，请点「允许」；若未授权或拒绝，CoreAudio 进程 Tap 会返回全零采样，控制端听到的是静音）。Windows/macOS/Linux 被控端采集失败会每 2 秒自动重试（例如默认输出设备暂时缺失、切换设备或音频服务重启），并通过 `audio_status` 告知控制端具体原因；被控端关闭系统声音共享时会发送「对方已关闭系统声音共享」，控制端 6 秒内未收到任何声音包也会提示确认被控端已开启共享且正在播放。播放失败或对方无法采集时，控制端会弹出中文提示（如「无法播放远程声音：…」「对方未能共享系统声音：…」），控制中心也会显示「对方未共享系统声音」；点击会话顶栏扬声器图标或控制中心「静音远程声音」都会提示已静音/已恢复。
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.14.1-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.14.1-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.14.1-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.16.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.16.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.16.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
-- **安全机制**：同一设备同一时间只允许一个控制会话；连续 5 次密码错误断开（随机临时密码会更换，自定义密码保持不变）；随机临时密码和自定义密码都不打印日志。
+- **安全机制**。每台被控设备同一时间只接受一位控制者。每分钟最多发起五次未完成验证的密码握手，验证成功后计数清零。
 - **轻量中继**：服务端不保存画面，仅负责设备注册、在线状态、认证撮合和数据转发；无数据库，单条 JSON 控制消息上限 256 KB，剪贴板 32768 个字符（UTF-16 上限 65536），单条 WebSocket 消息上限 32 MB，画面帧在积压时丢弃、声音包优先，按 IP 限速。
 
 ---
@@ -91,12 +110,12 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 │  · 远程协助 UI（去控制）    │  控制(JSON) / 帧 / 音频   │  · 远程协助 UI（去控制）    │
 └──────────────┬─────────────┘                         └─────────────┬──────────────┘
                │  WSS /ws/agent（本机服务注册、收请求）               │
-               │  WSS /ws/control?id=<对方9位ID>（发起控制）          │
+               │  WSS /ws/control?id=<对方9位ID>&e2ee=1（发起控制）          │
                ▼                                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────────────┐
 │                   远联 服务端（Docker 部署，Node.js + ws）                  │
 │  · /api/health 健康检查                                                             │
-│  · 设备注册/凭据校验 · 在线状态 · 密码验证转发 · 人工确认 · 单会话配对 · 限速/心跳     │
+│  · 设备注册/凭据校验 · 在线状态 · 握手消息转发 · 人工确认 · 单会话配对 · 限速/心跳     │
 │  · 无数据库：仅 DATA_DIR/agents.json 保存 设备ID -> sha256(secret)                  │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -104,7 +123,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 - **统一客户端**：同一个进程里同时包含「本机服务」（host 角色，旧的 `/ws/agent` 通道）和「远程协助」（controller 角色，`/ws/control` 通道）。两台电脑装完全相同的程序。
 - **连接流程**：协助方输入对方设备 ID 和连接密码 → 服务端找到对方并转发 `incoming`/`auth` → 对方本机校验密码（或等待人工允许）→ 服务端配对 → 对方采集屏幕逐帧发送给协助方，同时按设置共享系统声音、同步文本剪贴板；协助方的键鼠/文本输入与剪贴板内容沿同一会话转发回来注入或写入。
 - **局域网画面直连**：验证通过后先显示中继画面。双方使用新版客户端，且有可用网卡处于同一私有 IPv4 子网（按网卡掩码判断，范围最大 /16）时，可切换至加密直连。声音、键鼠和剪贴板继续通过中继传送。
-- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。旧版连接仍给局域网 3 秒。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
+- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
 
 ### 目录结构
 
@@ -275,7 +294,7 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 
 - 表单分为「常规」「安全与连接密码」「画面与显示」「权限与确认」「声音与剪贴板」「系统与启动」六组：
   - 常规：设备名称、中继服务器（`ws://` 明文时显示黄色提醒）；
-  - 安全与连接密码：连接密码（可选，4–64 个字符；留空 = 随机临时密码，填写后为固定自定义密码，可点「显示/隐藏」切换明文）；
+  - 安全与连接密码：连接密码（可选，4–64 个字符；已设置时留空会保留原密码，可勾选清除选项恢复临时密码）；
   - 画面与显示：共享显示器（下拉选择 + 刷新列表）、画质 30–95、帧率上限 5–120 fps、画面最大宽度 640–3840 px；
   - 权限与确认：允许对方控制鼠标和键盘（关闭为仅观看）、新连接需要人工确认；
   - 声音与剪贴板：共享本机系统声音给控制端、双向同步文本剪贴板；
@@ -297,7 +316,7 @@ HOME=/tmp/yl-b ./target/release/yuanlian --server ws://127.0.0.1:18080 --name "�
 | Windows | `%APPDATA%\yuanlian\remote\config\config.json` |
 | Linux | `~/.config/remote/config.json`（遵循 `XDG_CONFIG_HOME`） |
 
-Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json`（权限 `0600`）保存「我的设备」与**记住的验证码**：最多 100 台设备，每台保存 `id`、`name`、`alias`、`platform`、`lastConnectedAtMs`、`connectCount`、`favorite` 与 `password`；文件损坏时会保留为 `history.json.bak` 并重新创建。旧版写入的 `records`（连接记录）会被忽略并在下次保存时清除。**`history.json` 中的 `password` 是本机明文保存的验证码**（仅写入成功连接过的设备，不写入 `config.json`），请妥善保管该文件；移除设备会同时删除其验证码。
+`history.json` 记录设备列表、收藏、备注和按中继地址与设备 ID 区分的证书指纹。升级时会尝试将旧验证码迁移到系统凭据库，随后移除 JSON 中的原文。若凭据库不可用，需要重新输入。旧备份和旧版本生成的损坏文件副本不在迁移范围内。
 
 `config.json` 字段：
 
@@ -312,7 +331,7 @@ Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json
 | `monitor` | `null` | 共享显示器索引；`null` 表示主显示器（自动） |
 | `allow_input` | `true` | 是否允许对方注入键鼠；`false` 为仅观看模式 |
 | `require_approval` | `false` | 密码验证通过后是否需要本机点击「允许」 |
-| `custom_password` | `null` | 自定义固定密码（4–64 字符）；`null` 表示使用随机临时密码并在会话后轮换。以明文保存在权限 `0600` 的本机配置中 |
+| `verifier` | `null` | 固定密码的 OPAQUE 注册记录及服务端参数，含敏感信息，请妥善保管。未设置时使用随机临时密码。 |
 | `send_audio` | `true` | 被控会话开始时是否向控制端共享本机系统声音 |
 | `sync_clipboard` | `true` | 会话期间是否双向同步纯文本与截图/图片剪贴板（同时控制本机作为控制端时是否上报剪贴板变化） |
 
@@ -335,7 +354,7 @@ Unix 下文件权限为 `0600`，原子写入。同一目录下的 `history.json
 
 ### 启用跨网画面直连
 
-1. 双端和中继使用 v0.14.0 或更高版本。两端中继地址都使用同一台可信中继的 `wss://` 域名。已有的 `ws://` 配置仍支持局域网与中继。
+1. 双端和中继使用 v0.15.0 或更高版本。两端中继地址都使用同一台可信中继的 `wss://` 域名。已有的 `ws://` 配置仍支持局域网与中继。
 2. 使用仓库自带的 `deploy/docker-compose.caddy.yml` 时已配置 UDP 3478。若已有 WSS 反向代理并使用根目录 Compose，执行 `docker compose -f docker-compose.yml -f deploy/docker-compose.p2p.yml up -d --build`。直接运行 Node 时设置 `P2P_PORT=3478`，默认 0 关闭探测。
 3. 将同一域名的 UDP 3478 映射到该中继实例的 UDP 3478。HTTP 反向代理只承载 WSS。客户端分别尝试域名解析到的第一个公网 IPv4 和第一个公网 IPv6 地址。要支持 IPv6，UDP 路径也需要保持 IPv6 源地址。多个后端时，WebSocket 与 UDP 必须到达同一实例。
 4. `/api/health` 的 `p2pPort` 表示本机实际监听端口。它不保证公网可达。用两个网络连接，在信号面板检查「画面通道」。单次会话只发起一轮跨网协商。
@@ -397,21 +416,21 @@ docker compose -f docker-compose.caddy.yml up -d --build
 | `GET /` | 返回服务说明 JSON（提示使用桌面客户端） |
 | `GET /api/health` | `{ok, name, version, uptimeSeconds, onlineHosts, activeSessions, pending, registeredHosts}` |
 | `WS /ws/agent` | 客户端本机服务注册与长连接（host 角色） |
-| `WS /ws/control?id=<9位数字>` | 客户端发起远程协助（controller 角色） |
+| `WS /ws/control?id=<9位数字>&e2ee=1` | 客户端发起远程协助（controller 角色） |
 
 ---
 
 ## 安全机制说明
 
 - **设备身份**：首次注册由服务端分配随机 9 位 ID（首位非 0）和 64 位十六进制 `secret`；同 ID 重连校验 `sha256(secret)`。重复 ID 的旧连接被替换（关闭码 `4001`，客户端固定 60 秒退避）。
-- **连接密码**：随机临时密码由客户端本机生成且不落盘、不打印日志；自定义密码保存在本机 `config.json`（Unix 权限 `0600`，不打印日志、不上传服务端保存）。协助方在 `auth` 中提交后服务端原样转发给被协助方本机校验。连续错误 5 次断开（`4003`）；随机临时密码在断开、会话结束、手动更换时轮换，自定义密码保持不变；待认证/待确认超时 90 秒（`4010`）；人工确认超时 60 秒自动拒绝。
-- **记住验证码（协助方本机）**：仅在收到中继 `connected`（验证已通过）后，把该次使用的验证码与对方设备 ID 写入协助方本机 `history.json`（Unix 权限 `0600`，Windows 依赖用户配置目录 ACL）。**验证码在该文件中明文保存、不加密**，也不会同步到其他设备或上传服务端；失败尝试不新增设备也不覆盖旧验证码；设备被移除时一并删除。若在公用/共享电脑上使用，连接后请在「我的设备」移除设备，或不要保存敏感设备的验证码。
+- **连接验证**。每次注册密码使用随机生成的 OPAQUE 参数，密钥拉伸使用 PBKDF2-HMAC-SHA512（220000 次）。认证上下文绑定目标 ID、请求 ID、控制端信息及双方证书。通过后使用双向 TLS 1.3（X25519，AES-256-GCM 或 ChaCha20-Poly1305）。授权证明绑定本次 OPAQUE 与 TLS 会话。
+- **本机存储**。设备证书私钥与控制端记住的密码使用 Windows 凭据管理器或 macOS 钥匙串。凭据库锁定时可能需要解锁。固定密码只保留验证记录。Linux 暂无生产用凭据库适配。
 - **会话隔离**：同一设备同一时刻只允许一个控制者（忙碌返回 `4005`）；任一方断开另一方都会收到通知并结束会话。
-- **剪贴板**：只在已配对会话中转发 `{type:"clipboard", text}` 与 `YLI1` 截图/图片帧；文本上限客户端 32768 字符、中继 65536 个 UTF-16 码元，图片最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB；不转发文件/文件夹，不打印内容，不落盘。关闭 `sync_clipboard` 后两端都不读写剪贴板，服务端也双向丢弃剪贴板消息与图片帧。
+- **剪贴板**。客户端执行开关和大小限制，文本最多 32768 字符，图片最长边不超过 8192，单帧不超过 24 MB。
 - **客户端 Origin 校验**：`/ws/control` 没有 `Origin` 的原生客户端请求允许通过；带浏览器 Origin 的请求必须同源或在 `ALLOWED_ORIGINS` 中，防止恶意网页借用浏览器发起跨站连接。
-- **输入白名单**：服务端与本机服务仅接受 `mouse_move`、`mouse_button`、`wheel`、`key`、`text` 五类输入；`text` 最长 4096 字符；单条 JSON 控制消息上限 256 KB（剪贴板也受此上限约束），未知消息丢弃。
-- **音频**：`YLA1` 二进制包由中继原样转发给已配对的协助方；中继仅对积压中的画面帧限流（8 MB），不对声音包做丢弃。音频内容不落盘、不写日志；`audio_status` 只包含是否可采集与简短中文原因，不包含音频内容。
-- **日志脱敏**：客户端日志、服务端日志都不打印密码或记住的验证码；验证码只在被协助方本机窗口显示，以及在协助方本机 `history.json` 与输入框中回填。
+- **输入白名单**。被控端接收解密后的鼠标移动、按键、滚轮和文本输入，单次文本限制为 4096 个字符。
+- **流量控制**。加密前优先发送控制和声音。中继不能单独丢弃视频密文。目标套接字积压超过 40 MiB 时中止转发并断开连接。
+- **日志**。请勿把密码写入日志，也不建议通过命令行传递密码，以免保留在命令历史中。
 
 ---
 
@@ -420,9 +439,9 @@ docker compose -f docker-compose.caddy.yml up -d --build
 安装 Node 后，运行 `cargo test --locked --manifest-path client/Cargo.toml p2p::tests -- --include-ignored`，在回环网络测试双栈、模拟端口映射、阻断和会话令牌。Windows 和 Mac 还会检查 H.264 解码和断线后的路由释放。
 
 ```bash
-# 服务端集成测试（12 项，含 hello 设备信息脱敏与转发、connected 返回被控端设备 ID、
-# 任一端关闭剪贴板同步时文本与 YLI1 图片二进制双向禁止转发、
-# 控制中心白名单指令转发与越界动作丢弃）
+# 服务端测试覆盖协议版本、握手顺序、明文拒绝、加密记录转发和跨网信令。
+# 安装中继依赖后，可从仓库根目录运行本地端到端联调
+cargo test --locked --manifest-path client/Cargo.toml encrypted_relay_end_to_end -- --ignored
 cd server && npm test
 
 # 统一客户端单元测试（53 项通过 + 4 项需真实设备的 ignored：URL/ID/帧头、按键映射、
@@ -468,10 +487,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.14.1-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.16.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.14.1-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.14.1-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.16.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.16.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -504,11 +523,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.14.1 \
+makensis -V2 -DVERSION=0.16.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.14.1-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.16.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -526,7 +545,7 @@ makensis -V2 -DVERSION=0.14.1 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.14.1 && git push origin v0.14.1
+git tag v0.16.0 && git push origin v0.16.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。
@@ -535,12 +554,12 @@ git tag v0.14.1 && git push origin v0.14.1
 
 ## 已知限制
 
-- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。旧版连接仍给局域网 3 秒。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
+- 当双方和中继都支持跨网 P2P 时，先给局域网直连 1.2 秒的优先时间，随后最多用 9 秒在后台尝试跨网直连。UDP 被阻止、端口映射不稳定或连接中断时使用中继。
 - **单显示器、单控制者**：一次会话同一时刻只显示一块显示器，不支持多屏拼接；被控端连接多块显示器时可用控制中心的「切换下一个屏幕」或 `Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）逐块切换（分辨率与输入坐标同步更新），只有一块时提示无法切换；外设重定向暂未支持；同一设备同一时刻只允许一个远程协助会话。
 - **系统声音限制**：仅共享被控端**默认输出设备**的系统声音（非麦克风、不是被控端麦克风输入）；48 kHz 立体声 16-bit PCM、约 20 ms 一包，端到端延迟通常约 100–300 ms，适合影音/演示，不保证唇音同步。macOS 需要 14.2+（CoreAudio 进程 Tap）；Windows 被控端使用 WASAPI loopback，macOS/Linux/Windows 被控端采集失败时每 2 秒自动重试，并把原因通过 `audio_status` 通知控制端（画面继续共享）。**Windows 控制端优先 WinMM `waveOut`（48 kHz 立体声 16-bit PCM，与 v0.6.0 一致），无法打开时回退 cpal/WASAPI；macOS/Linux 控制端使用 cpal**。**v0.9.3 定位到 Windows 连接本机（macOS 被控端）无声的真正原因在 macOS 被控端**：应用包 Info.plist 缺少 `NSAudioCaptureUsageDescription`，通过 LaunchServices / LaunchAgent（`open -g`）启动的 App 在 macOS 26 上没有「音频录制 / Audio Capture」权限，CoreAudio 进程 Tap 虽运行但只返回全零采样（终端直接运行调试二进制会继承终端的权限，所以测试当时听得到声音；Windows 侧的 WinMM/WASAPI 播放路径本身没有坏）。v0.9.3 在 Info.plist 声明该用途并恢复 v0.6.0 的 Windows WinMM 优先播放路径；首次共享声音时请在 Mac 上允许系统授权弹窗。若仍无声音，请先确认 Mac 已授权「音频录制」、被控端有默认输出设备且正在播放、未被静音，控制端默认输出设备与音量正常，并查看界面弹出的声音异常提示与终端日志；受 DRM 保护的音视频可能采集到静音。同一台电脑同时运行被控端和控制端测试会形成回环回声，请在两台电脑间验证。Linux 音频依赖 cpal 后端，未做实测。
 - **剪贴板限制**：支持纯文本（最多 32768 个字符）与截图/图片（PNG 经 `YLI1` 二进制帧，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB）；不支持文件/文件夹、富文本格式（Word、网页富格式粘贴为纯文本）或剪贴板历史；图片最多约 700 ms 检测一次，因此复制截图后立刻粘贴时依赖粘贴前补发；会话建立前已复制的内容不会自动补发（会话开始后复制一次才会同步）。
 - **开机自动启动限制**：macOS 通过当前用户的 GUI LaunchAgent、Windows 通过 `HKCU\...\Run`、Linux 通过 XDG autostart 在**用户登录后**自动启动远联（不是未登录前的系统级服务，也非 LaunchDaemon/Windows 服务）；未登录、锁屏或服务尚未启动时无法连接。移动程序后重新运行会自动刷新启动项路径（Windows 的 Run 值在每次启动时刷新）。
-- **设备列表与记住的验证码**：只保存在本机 `history.json`，不跨设备云同步；最多 100 台设备；**验证码为明文保存**（Unix `0600`），移除设备会删除对应验证码；旧版连接记录会被丢弃且不再产生新记录。Linux 开机自启动条目与其他平台的渲染有单元测试，但 Linux 桌面环境未做端到端实测。
+- **本地设备记录**。不提供账号云同步。更换电脑后需要重新验证。
 - **尚未包含的 OpenRemote 功能**：本项目保留「免注册、一个自托管中继」的轻量架构；OpenRemote 的多显示器拼接/单应用窗口、远程麦克风、隐私黑屏/解锁、账号云同步等能力目前**尚未实现**，是后续继续参考 OpenRemote 完善的方向；自定义固定验证码已支持。
 - **快捷键限制**：控制端直接采集窗口内键盘，比浏览器少一层拦截；但操作系统/桌面保留的快捷键仍可能被本机先处理（`Ctrl+Alt+Del`、`Cmd+Tab`、`Cmd+Space`、`Win+L` 等）。`Ctrl+Alt+F`（macOS 也支持 `Cmd+Option+F`）为本地全屏切换，`Ctrl+Alt+→`（macOS 也支持 `Cmd+Option+→`）为切换被控端下一块显示屏，均不会转发给被控端；控制中心/网络详情打开时暂停转发键鼠与文字。中文等字符请用「控制中心 → 工具 → 发送文字到远程」。
 - **系统权限与界面差异**：macOS 未授权屏幕录制/辅助功能时无法采屏或注入；Windows 锁屏/UAC 弹窗不支持；Linux 建议 X11 + OpenGL。本机自动化环境因 macOS 未授权辅助功能，未对真实键鼠注入做端到端实测（协议与映射由单元测试覆盖，画面传输与连接流程已实测）。
@@ -550,11 +569,13 @@ git tag v0.14.1 && git push origin v0.14.1
 - **Windows 真机验证**：Windows 安装包由 macOS 交叉编译与 CI 生成，本机无法启动 Windows 真机验证安装向导与声音采集/播放；Windows 音频的 WinMM 优先 / WASAPI 回退、采集重试与 `audio_status` 提示已通过交叉编译检查，macOS 端到端声音链路已实测，Windows 真机结果请以实际运行为准。
 - **中文字体**：依赖系统字体；缺失时设置 `YUANLIAN_CJK_FONT`。
 - **设备 ID 持久性**：`agents.json` 丢失后原客户端重新注册会获得新 ID；请备份服务端数据卷或本机配置中的 `id`/`secret`。
-- **非端到端加密**：中继可见转发内容（不落盘）；公网必须使用 HTTPS/WSS，本地 `127.0.0.1` 的明文 `ws://` 仅用于内网/调试。
+- **中继信令**。会话端到端加密不能隐藏路由元数据或防止中继主动中断会话。公网请使用 WSS。
 
 ---
 
 ## 协议速查
+
+注册和配对使用外层 JSON 信令。下列画面、声音、剪贴板、文件及控制消息描述的是解密后的载荷。中继路径在 TLS 内使用一字节类型和四字节大端长度，每个 WebSocket 二进制消息承载一组完整的 TLS 记录。
 
 **屏幕帧（本机服务 → 中继 → 协助方，二进制）**
 
@@ -569,7 +590,7 @@ git tag v0.14.1 && git push origin v0.14.1
 [4B "YLA1"][u32 BE seq][u32 BE sample_rate=48000][u16 BE channels=2][u16 reserved=0][interleaved stereo i16 LE PCM...]
 ```
 
-一包 20 ms = 960 个立体声采样帧 = 3840 字节 PCM（1920 个 i16），整包 3856 字节；中继对画面帧做 8 MB 积压丢弃，但始终转发声音包和小体积 JSON。
+每包声音为 20 ms，共 960 个立体声采样帧，含头部共 3856 字节。
 
 输入坐标均为 0..1 归一化值，按当前画面等比映射；滚轮 `dy` 以 120 为一个常规步进单位。
 
@@ -577,18 +598,18 @@ git tag v0.14.1 && git push origin v0.14.1
 
 | 方向 | 消息 | 说明 |
 | --- | --- | --- |
-| 客户端本机服务 → 中继 | `{type:"register", id?, secret?, name, platform, version}` | 注册/复用本机设备 ID |
-| 中继 → 本机服务 | `{type:"registered", id, secret}` | 返回设备 ID 与凭据 |
-| 协助方 → 中继 | `{type:"hello", id, name, platform}` | 可选：上报控制端显示身份（脱敏后随 `incoming`/`auth` 转发给被控端，仅用于审批提示，不参与认证） |
-| 中继 → 本机服务 | `{type:"incoming", requestId, viewer:{id, name, platform}?}` | 有协助方请求连接本机（`viewer` 来自 `hello`，可能为 `null`） |
-| 协助方 → 中继 → 对方 | `{type:"auth", requestId, password, viewer?}` | 提交连接密码（随机临时密码或自定义密码），附带控制端 `viewer` 信息 |
-| 对方 → 中继 → 协助方 | `{type:"auth_result", requestId, ok, reason?}` | 校验结果（人工确认时批准后才 `ok:true`） |
-| 中继 → 协助方 | `{type:"connected", requestId, host:{id, name, platform}}` | 配对成功（含被控端设备 ID，用于更新设备列表并记住验证码） |
+| 客户端本机服务 → 中继 | `{type:"register", e2ee:1, id?, secret?, name, platform, version}` | 注册/复用本机设备 ID |
+| 中继 → 本机服务 | `{type:"registered", e2ee:1, id, secret}` | 返回设备 ID 与凭据 |
+| 中继 → 协助方 | `{type:"requesting", requestId, e2ee:1}` | 仅新版握手 |
+| 中继 → 本机服务 | `{type:"incoming", requestId}` | 请求双向验证 |
+| 双向经中继转发 | `{type:"auth", requestId, data, step}` | 五步 OPAQUE 和双向 TLS 握手，中继标记步骤，不传密码 |
+| 对方 → 中继 → 协助方 | `{type:"auth_result", requestId, ok, proof?, reason?}` | 校验结果（人工确认时批准后才 `ok:true`） |
+| 中继 → 协助方 | `{type:"connected", proof, requestId, host:{id, name, platform}}` | 配对成功（含被控端设备 ID，用于更新设备列表并记住验证码） |
 | 中继 → 本机服务 | `{type:"peer_connected", requestId}` | 协助方接入，开始采屏 |
 | 协助方 → 对方 | `{type:"input", kind, ...}`、`{type:"ping", t}` | 输入事件 / 心跳测速 |
 | 对方 → 协助方 | `{type:"pong", t}` | 测速响应 |
 | 对方 → 协助方 | `{type:"audio_status", available, reason?}` | 被控端系统声音采集是否可用及中文原因（经音频优先队列发送，不随画面背压丢弃） |
-| 协助方 → 中继 → 对方 | `{type:"control", action:"next_monitor"}` / `{type:"control", action:"quality", preset:"auto"\|"original"\|"balanced"\|"smooth"}` | 控制中心请求：切换被控端下一块显示屏 / 临时调整本次会话画质档位（仅已配对会话；白名单外的动作与 preset 由中继丢弃） |
+| 协助方 → 中继 → 对方 | `{type:"control", action:"next_monitor"}` / `{type:"control", action:"quality", preset:"auto"\|"original"\|"balanced"\|"smooth"}` | 控制中心请求：切换被控端下一块显示屏 / 临时调整本次会话画质档位（仅已配对会话；白名单外的动作与 preset 由被控端处理） |
 | 对方 → 中继 → 协助方 | `{type:"control_status", action, ok, message, displayIndex?, preset?}` | 被控端对控制中心请求的执行结果（用于提示条、更新「显示器 N」标签与画质勾选） |
 | 双向 | `{type:"clipboard", text}` | 会话期间纯文本剪贴板同步（仅已配对会话，最多 32768 字符） |
 | 对方向中继 | `{type:"kick"}` → 协助方收 `{type:"error", code:"disconnected_by_host"}` | 本机主动断开当前会话 |
@@ -599,7 +620,7 @@ git tag v0.14.1 && git push origin v0.14.1
 [4B "YLI1"][u32 BE width][u32 BE height][PNG bytes...]
 ```
 
-- 文本仍用 `{type:"clipboard", text}`（最多 32768 字符）；图片用 `YLI1`，单帧 ≤ 24 MB（受 WebSocket 32 MB 上限保护），服务端对未开启剪贴板的会话双向丢弃。
+- 文本仍用 `{type:"clipboard", text}`（最多 32768 字符）；图片用 `YLI1`，单帧 ≤ 24 MB（受 WebSocket 32 MB 上限保护），客户端执行剪贴板开关。
 - 控制端按 `Cmd/Ctrl+V` 时若本机剪贴板只有图片，会先发送 `YLI1` 再发送 `{type:"input", kind:"key", code:"KeyV", action:"down"}`；被控端等待图片写入本机剪贴板后才注入 `V` 键。
 
 **关闭码**
@@ -608,7 +629,8 @@ git tag v0.14.1 && git push origin v0.14.1
 | --- | --- |
 | `4000` | `invalid_id` 设备 ID 格式错误或不存在 |
 | `4001` | `replaced` 同一设备 ID 在别处登录，旧连接被替换 |
-| `4003` | `auth_failed` 密码连续错误 5 次 |
+| `4003` | `auth_failed` 验证失败或被拒绝 |
+| `4009` | `upgrade_required` 需要升级 |
 | `4004` | `host_offline` 对方客户端不在线 |
 | `4005` | `host_busy` 对方正在被其他人控制 |
 | `4006` | `host_reconnected` 对方重新连接导致会话中断 |

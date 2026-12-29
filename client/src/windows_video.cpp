@@ -33,6 +33,12 @@ static void failed(int line, long code) {
 #define NV(expr) do { NVENCSTATUS nv_=(expr); if(nv_!=NV_ENC_SUCCESS) failed(__LINE__,nv_); } while(0)
 #define REQUIRE(expr) do { if(!(expr)) failed(__LINE__,E_FAIL); } while(0)
 
+#include "windows_nvdec.h"
+
+// Same wire IDs as native/codec.rs. Only 8-bit 4:2:0 video is negotiated.
+static GUID subtype(unsigned codec) {
+    return codec==2 ? MFVideoFormat_AV1 : codec==1 ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+}
 struct Device {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -83,7 +89,7 @@ struct HardwareMft : Runtime {
     ~HardwareMft(){
         if(active) active->ShutdownObject();
     }
-    void open(ID3D11Device* device,UINT w,UINT h,UINT rate,UINT bitrate){
+    void open(ID3D11Device* device,UINT w,UINT h,UINT rate,UINT bitrate,unsigned codec){
         fps=rate;
         HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         com=SUCCEEDED(status);if(status!=RPC_E_CHANGED_MODE) HR(status);
@@ -92,7 +98,7 @@ struct HardwareMft : Runtime {
         HR(MFCreateDXGIDeviceManager(&token,&manager));
         HR(manager->ResetDevice(device,token));
         MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,MFVideoFormat_NV12};
-        MFT_REGISTER_TYPE_INFO out{MFMediaType_Video,MFVideoFormat_H264};
+        MFT_REGISTER_TYPE_INFO out{MFMediaType_Video,subtype(codec)};
         IMFActivate** list=nullptr;
         UINT32 count=0;
         HR(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,
@@ -127,14 +133,14 @@ struct HardwareMft : Runtime {
             ComPtr<IMFMediaType> t;
             HR(MFCreateMediaType(&t));
             HR(t->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
-            HR(t->SetGUID(MF_MT_SUBTYPE,output?MFVideoFormat_H264:MFVideoFormat_NV12));
+            HR(t->SetGUID(MF_MT_SUBTYPE,output?subtype(codec):MFVideoFormat_NV12));
             HR(t->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
             HR(MFSetAttributeSize(t.Get(),MF_MT_FRAME_SIZE,w,h));
             HR(MFSetAttributeRatio(t.Get(),MF_MT_FRAME_RATE,rate,1));
             HR(MFSetAttributeRatio(t.Get(),MF_MT_PIXEL_ASPECT_RATIO,1,1));
             if(output){
                 HR(t->SetUINT32(MF_MT_AVG_BITRATE,bitrate));
-                HR(t->SetUINT32(MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_High));
+                if(!codec) HR(t->SetUINT32(MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_High));
                 HR(transform->SetOutputType(0,t.Get(),0));
             }else{
                 HR(transform->SetInputType(0,t.Get(),0));
@@ -232,7 +238,7 @@ struct Encoder : Device {
         }
         if(dll) FreeLibrary(dll);
     }
-    void open(unsigned id,unsigned maxWidth,unsigned rate,unsigned quality,unsigned* info) {
+    void open(unsigned id,unsigned maxWidth,unsigned rate,unsigned quality,unsigned codec,unsigned* info) {
         fps=rate;
         ComPtr<IDXGIFactory1> factory;
         HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -292,16 +298,16 @@ struct Encoder : Device {
         const UINT bitrate=(UINT)std::clamp<uint64_t>((uint64_t)w*h*fps*quality/500,1000000,80000000);
         if(!GetEnvironmentVariableW(L"YUANLIAN_FORCE_MFT",nullptr,0)) {
             try {
-                openNvenc(bitrate);
+                openNvenc(bitrate,codec);
                 info[0]=w;info[1]=h;info[2]=1;
                 return;
             } catch(...) { /* try a Windows hardware transform */ }
         }
         hardware=std::make_unique<HardwareMft>();
-        hardware->open(dev.Get(),w,h,fps,bitrate);
+        hardware->open(dev.Get(),w,h,fps,bitrate,codec);
         info[0]=w;info[1]=h;info[2]=3;
     }
-    void openNvenc(UINT bitrate) {
+    void openNvenc(UINT bitrate,unsigned format) {
         dll=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         REQUIRE(dll);
         auto create=reinterpret_cast<decltype(&NvEncodeAPICreateInstance)>(GetProcAddress(dll,"NvEncodeAPICreateInstance"));
@@ -316,25 +322,37 @@ struct Encoder : Device {
         NV_ENC_PRESET_CONFIG preset{};
         preset.version=NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version=NV_ENC_CONFIG_VER;
-        const auto codec=NV_ENC_CODEC_H264_GUID;
+        const auto codec=format==2?NV_ENC_CODEC_AV1_GUID:format==1?NV_ENC_CODEC_HEVC_GUID:NV_ENC_CODEC_H264_GUID;
         const auto speed=NV_ENC_PRESET_P2_GUID;
         const auto tuning=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         NV(api.nvEncGetEncodePresetConfigEx(enc,codec,speed,tuning,&preset));
         auto& cfg=preset.presetCfg;
-        cfg.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID;
+        cfg.profileGUID=format==2?NV_ENC_AV1_PROFILE_MAIN_GUID:format==1?NV_ENC_HEVC_PROFILE_MAIN_GUID:NV_ENC_H264_PROFILE_HIGH_GUID;
         cfg.gopLength=fps;cfg.frameIntervalP=1;
         cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;
         cfg.rcParams.averageBitRate=cfg.rcParams.maxBitRate=bitrate;
         cfg.rcParams.enableLookahead=0;cfg.rcParams.zeroReorderDelay=1;
         cfg.rcParams.vbvBufferSize=bitrate*2/fps;
         cfg.rcParams.vbvInitialDelay=bitrate/fps;
-        auto& avc=cfg.encodeCodecConfig.h264Config;
-        avc.repeatSPSPPS=1;avc.idrPeriod=fps;
-        auto& vui=avc.h264VUIParameters;
-        vui.videoSignalTypePresentFlag=vui.colourDescriptionPresentFlag=1;
-        vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-        vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        if(format==2){
+            auto& av1=cfg.encodeCodecConfig.av1Config;
+            av1.idrPeriod=fps; av1.repeatSeqHdr=1; av1.outputAnnexBFormat=0;
+            av1.colorPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            av1.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            av1.matrixCoefficients=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }else{
+            auto& h=cfg.encodeCodecConfig;
+            if(format==1){
+                h.hevcConfig.repeatSPSPPS=1; h.hevcConfig.idrPeriod=fps;
+            }else{
+                h.h264Config.repeatSPSPPS=1; h.h264Config.idrPeriod=fps;
+            }
+            auto& vui=format==1?h.hevcConfig.hevcVUIParameters:h.h264Config.h264VUIParameters;
+            vui.videoSignalTypePresentFlag=vui.colourDescriptionPresentFlag=1;
+            vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
         NV_ENC_INITIALIZE_PARAMS p{};
         p.version=NV_ENC_INITIALIZE_PARAMS_VER;
         p.encodeGUID=codec;p.presetGUID=speed;p.tuningInfo=tuning;
@@ -418,8 +436,8 @@ struct Encoder : Device {
     }
 };
 
-extern "C" void* yl_encoder_open(unsigned id,unsigned width,unsigned fps,unsigned quality,unsigned* info) {
-    try {auto p=std::make_unique<Encoder>();p->open(id,width,fps,quality,info);return p.release();}
+extern "C" void* yl_encoder_open(unsigned id,unsigned width,unsigned fps,unsigned quality,unsigned codec,unsigned* info) {
+    try {auto p=std::make_unique<Encoder>();p->open(id,width,fps,quality,codec,info);return p.release();}
     catch(...){return nullptr;}
 }
 extern "C" int yl_encoder_next(void* e,const uint8_t** data,unsigned* times) {
@@ -483,6 +501,38 @@ struct VideoSurface {
 #include "windows_gl.h"
 
 struct Decoder : Runtime, Device {
+    unsigned codec=0;
+    std::unique_ptr<NvDecoder> nvidia;
+    ComPtr<IMFActivate> activation;
+    ~Decoder(){ if(activation) activation->ShutdownObject(); }
+    void findTransform() {
+        ComPtr<ID3D11VideoDevice> video;
+        HR(dev.As(&video));
+        const auto& profile=codec==1?D3D11_DECODER_PROFILE_HEVC_VLD_MAIN:D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
+        BOOL nv12=FALSE;
+        HR(video->CheckVideoDecoderFormat(&profile,DXGI_FORMAT_NV12,&nv12));
+        REQUIRE(nv12);
+        MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,subtype(codec)};
+        IMFActivate** list=nullptr;
+        UINT32 count=0;
+        HR(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,MFT_ENUM_FLAG_SYNCMFT|MFT_ENUM_FLAG_LOCALMFT|MFT_ENUM_FLAG_SORTANDFILTER,
+                     &in,nullptr,&list,&count));
+        for(UINT32 i=0;i<count;++i){
+            if(!activation){
+                ComPtr<IMFTransform> candidate;
+                ComPtr<IMFAttributes> attrs;
+                UINT32 aware=0;
+                if(SUCCEEDED(list[i]->ActivateObject(IID_PPV_ARGS(&candidate))) &&
+                   SUCCEEDED(candidate->GetAttributes(&attrs)) &&
+                   SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE,&aware)) && aware){
+                    activation=list[i];mft=candidate;
+                }else if(candidate) list[i]->ShutdownObject();
+            }
+            list[i]->Release();
+        }
+        CoTaskMemFree(list);
+        REQUIRE(mft);
+    }
     ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<IMFTransform> mft;
     std::unique_ptr<VideoSurface> pending;
@@ -512,7 +562,16 @@ struct Decoder : Runtime, Device {
             }
         }
     }
-    void open(unsigned width,unsigned height,bool cpu) {
+    void open(unsigned width,unsigned height,bool cpu,unsigned format) {
+        codec=format;
+        if(codec){
+            REQUIRE(!cpu && codec<=2);
+            try {
+                auto candidate=std::make_unique<NvDecoder>();
+                candidate->open(width,height,codec);
+                nvidia=std::move(candidate);return;
+            } catch(...) { /* try D3D11 hardware decode via Media Foundation */ }
+        }
         w=width;h=height;software=cpu;
         HRESULT c=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         com=SUCCEEDED(c);if(c!=RPC_E_CHANGED_MODE) HR(c);
@@ -526,7 +585,8 @@ struct Decoder : Runtime, Device {
             HR(MFCreateDXGIDeviceManager(&token,&manager));
             HR(manager->ResetDevice(dev.Get(),token));
         }
-        HR(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&mft)));
+        if(codec) findTransform();
+        else HR(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&mft)));
         ComPtr<IMFAttributes> attrs;
         HR(mft->GetAttributes(&attrs));
         HR(attrs->SetUINT32(MF_LOW_LATENCY,TRUE));
@@ -534,7 +594,7 @@ struct Decoder : Runtime, Device {
         ComPtr<IMFMediaType> input;
         HR(MFCreateMediaType(&input));
         HR(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
-        HR(input->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_H264));
+        HR(input->SetGUID(MF_MT_SUBTYPE,subtype(codec)));
         HR(input->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
         HR(MFSetAttributeSize(input.Get(),MF_MT_FRAME_SIZE,w,h));
         HR(MFSetAttributeRatio(input.Get(),MF_MT_FRAME_RATE,60,1));
@@ -582,13 +642,14 @@ struct Decoder : Runtime, Device {
         ctx->CopySubresourceRegion(pending->texture.Get(),0,0,0,0,tex.Get(),index,&rect);
     }
     int decode(const uint8_t* bytes,unsigned len,uint8_t* dest) {
+        if(nvidia)return nvidia->decode(bytes,len,dest);
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> input;
         // VideoToolbox may omit AUD. Give Media Foundation an explicit
         // access-unit boundary without modifying the software replay buffer.
         static const uint8_t aud[]={0,0,0,1,9,0xf0};
-        bool hasAud=false, idr=false;
-        for(unsigned i=0;i+3<len;++i) {
+        bool hasAud=codec!=0, idr=codec && !timestamp;
+        for(unsigned i=0;!codec && i+3<len;++i) {
             if(bytes[i] || bytes[i+1] || bytes[i+2]!=1) continue;
             const unsigned type=bytes[i+3]&31;
             if(type==9) hasAud=true;
@@ -633,9 +694,17 @@ struct Decoder : Runtime, Device {
         return -1;
     }
 };
-extern "C" void* yl_decoder_open(unsigned w,unsigned h,unsigned cpu) {
-    try {auto p=std::make_unique<Decoder>();p->open(w,h,cpu!=0);return p.release();}
+extern "C" void* yl_decoder_open(unsigned w,unsigned h,unsigned cpu,unsigned codec) {
+    try {auto p=std::make_unique<Decoder>();p->open(w,h,cpu!=0,codec);return p.release();}
     catch(...){return nullptr;}
+}
+extern "C" unsigned yl_nvdec(void* d){return static_cast<Decoder*>(d)->nvidia?1:0;}
+extern "C" unsigned yl_video_codecs(){
+    unsigned mask=0;
+    for(unsigned codec:{1u,2u}){
+        try{ Decoder d;d.open(1920,1080,false,codec);mask|=codec; }catch(...){}
+    }
+    return mask;
 }
 extern "C" int yl_decode(void* d,const uint8_t* data,unsigned size,uint8_t* out) {
     try {return static_cast<Decoder*>(d)->decode(data,size,out);} catch(...){return -1;}

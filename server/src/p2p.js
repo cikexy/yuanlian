@@ -76,7 +76,6 @@ export class Rendezvous {
   // mutual capability negotiation and explicit approval by the host.
   pair(start, candidate) {
     const keys = [];
-    const token = [...crypto.randomBytes(32)];
     const keysForBinding = [crypto.randomBytes(32), crypto.randomBytes(32)];
     const credentials = [0, 1].map(() => ({
       ufrag: crypto.randomBytes(6).toString('hex'),
@@ -107,7 +106,7 @@ export class Rendezvous {
     const timer = setTimeout(dispose, 15000);
     timer.unref();
     for (let i = 0; i < 2; i++) start(i, {
-      port: this.port, tickets: tickets[i], token, bindingKey: [...keysForBinding[i]],
+      port: this.port, tickets: tickets[i], bindingKey: [...keysForBinding[i]],
       local: credentials[i], remote: credentials[1 - i],
     });
     return dispose;

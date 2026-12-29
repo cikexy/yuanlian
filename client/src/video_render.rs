@@ -87,6 +87,8 @@ impl Renderer {
             .is_some()
     }
     pub fn available(&self) -> bool {
+        #[cfg(windows)]
+        if crate::windows_startup::compatible() { return false; }
         !self.failed.load(Ordering::Relaxed)
     }
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, closing: bool) {

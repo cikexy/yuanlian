@@ -174,19 +174,20 @@ impl App {
             let server_trimmed = self.server_input.trim().to_ascii_lowercase();
             if server_trimmed.starts_with("ws://") || server_trimmed.starts_with("http://") {
                 ui.add_space(6.0);
-                hint(ui, "当前使用未加密连接（ws://），仅建议在本机或可信网络中使用。");
+                hint(ui, "会话内容已强制端到端加密。ws:// 不保护注册信息和信令，建议使用 wss://。");
             }
         });
 
         // ------------------------------------------------- 安全与连接密码
         settings_card(ui, "安全与连接密码", |ui| {
-            field_label(ui, "连接密码（可选）");
+            let fixed = self.ui.host.config_snapshot().verifier.is_some();
+            field_label(ui, if fixed { "更换固定密码" } else { "连接密码（可选）" });
             ui.horizontal(|ui| {
                 let field_width = (ui.available_width() - 56.0).max(180.0);
                 ui.add(
                     TextEdit::singleline(&mut self.custom_password_input)
                         .password(!self.show_custom_password)
-                        .hint_text("留空 = 随机临时密码，会话结束自动更换")
+                        .hint_text(if fixed { "留空保留原密码" } else { "留空使用随机临时密码" })
                         .desired_width(field_width)
                         .char_limit(64)
                         .margin(Margin::symmetric(12, 10)),
@@ -200,10 +201,27 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            hint(
-                ui,
-                "填写 4–64 个字符即可使用固定自定义密码：会话结束（含未接通的连接）和连续 5 次密码错误都不会自动更换；清空后恢复随机临时密码。成功连接过的设备会在本机记住验证码，下次连接无需重新输入。",
-            );
+            if fixed && self.custom_password_input.is_empty() {
+                ui.checkbox(&mut self.clear_password, "保存时清除固定密码，恢复随机临时密码");
+            }
+            hint(ui,"固定密码为 4–64 个字符，仅保存验证信息，不能找回原文。已连接设备的密码由系统凭据库保管。");
+        });
+
+        settings_card(ui,"设备身份",|ui|{
+            ui.collapsing("本机证书与已验证设备",|ui|{
+                match crate::secure::local_fingerprint(){
+                    Ok(fp)=>{ui.label(format!("本机证书 SHA-256\n{fp}"));},
+                    Err(e)=>{ui.label(e.to_string());}
+                }
+                hint(ui,"首次通过密码验证后记录设备证书。重装后若证书变化，请先与对方核对，再移除旧记录。");
+                for (key,fp) in self.ui.host.history.pins() {
+                    ui.horizontal(|ui|{
+                        ui.label(&key);
+                        if ui.button("移除信任").clicked(){self.ui.host.history.unpin(&key);}
+                    });
+                    ui.label(fp);
+                }
+            });
         });
 
         // ------------------------------------------------------ 画面与显示
