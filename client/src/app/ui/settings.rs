@@ -153,6 +153,173 @@ impl App {
         });
     }
 
+    fn route_settings(&mut self, ui: &mut Ui) {
+        let cfg = self.ui.host.config_snapshot();
+        let online = self.ui.host.runtime.lock().unwrap().online_nodes.clone();
+        let mut changed = false;
+        field_label(ui, "主中继 · 分配设备 ID");
+        changed |= ui
+            .add(
+                TextEdit::singleline(&mut self.server_input)
+                    .hint_text("wss://remote.example.com")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(12, 9)),
+            )
+            .changed();
+        if crate::host_config::normalize_server(&self.server_input)
+            .ok()
+            .as_ref()
+            != Some(&cfg.server)
+        {
+            hint(ui, "更换主中继后将重新分配设备 ID。");
+        }
+        let mut remove = None;
+        for (i, base) in self.routes.backups.iter_mut().enumerate() {
+            ui.add_space(6.);
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("备用 {}", i + 1));
+                    changed |= ui
+                        .add(
+                            TextEdit::singleline(base)
+                                .hint_text("wss://backup.example.com")
+                                .desired_width((ui.available_width() - 90.).max(100.))
+                                .margin(Margin::symmetric(10, 8)),
+                        )
+                        .changed();
+                    if ui.button("移除").clicked() {
+                        remove = Some(i);
+                    }
+                })
+            });
+        }
+        if let Some(i) = remove {
+            self.routes.backups.remove(i);
+            self.routes.fixed = match self.routes.fixed {
+                Some(n) if n == i + 1 => None,
+                Some(n) if n > i + 1 => Some(n - 1),
+                other => other,
+            };
+            changed = true;
+        }
+        ui.add_space(8.);
+        let label = |node| match node {
+            None => "自动选路".to_owned(),
+            Some(0) => "固定主中继".into(),
+            Some(i) => format!("固定备用 {i}"),
+        };
+        ui.horizontal(|ui| {
+            ComboBox::from_id_salt("relay-mode")
+                .selected_text(label(self.routes.fixed))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.routes.fixed, None, "自动选路");
+                    for i in 0..=self.routes.backups.len() {
+                        ui.selectable_value(&mut self.routes.fixed, Some(i), label(Some(i)));
+                    }
+                });
+            if ui
+                .add_enabled(
+                    self.routes.backups.len() < crate::routing::MAX_BACKUPS,
+                    Button::new("＋ 添加备用"),
+                )
+                .clicked()
+            {
+                self.routes.backups.push(String::new());
+                changed = true;
+            }
+            if changed {
+                self.probe_samples = None;
+                self.probe_rx = None;
+            }
+            if let Some(rx) = &self.probe_rx {
+                match rx.try_recv() {
+                    Ok(samples) => {
+                        self.probe_samples = Some(samples);
+                        self.probe_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.probe_rx = None,
+                    _ => {}
+                }
+            }
+            let busy = self.probe_rx.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    Button::new(if busy { "检测中…" } else { "并发测速" }),
+                )
+                .clicked()
+            {
+                let mut routes = self.routes.clone();
+                match routes.normalize(&self.server_input) {
+                    Err(e) => self.ui.toast(e.to_string(), true),
+                    Ok(()) => {
+                        let nodes = routes.nodes(
+                            &crate::host_config::normalize_server(&self.server_input).unwrap(),
+                        );
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.probe_rx = Some(rx);
+                        self.probe_samples = None;
+                        self.rt.spawn(async move {
+                            let _ = tx.send(crate::routing::race(&nodes, None, false).await);
+                        });
+                    }
+                }
+            }
+        });
+        if !self.routes.backups.is_empty() || self.probe_samples.is_some() {
+            ui.add_space(6.);
+            for i in 0..=self.routes.backups.len() {
+                ui.horizontal(|ui| {
+                    let name = if i == 0 {
+                        "主中继".into()
+                    } else {
+                        format!("备用 {i}")
+                    };
+                    ui.label(name);
+                    if cfg.allow_assistance
+                        && self.server_input == cfg.server
+                        && cfg.routes.backups == self.routes.backups
+                    {
+                        let active = online.contains(&i);
+                        ui.label(
+                            RichText::new(if active { "已注册" } else { "未注册" })
+                                .color(if active { OK } else { DIM }),
+                        );
+                    }
+                    if let Some(samples) = &self.probe_samples {
+                        hint(
+                            ui,
+                            &samples
+                                .iter()
+                                .find(|s| s.node == i)
+                                .map(|s| s.label())
+                                .unwrap_or_else(|| "未响应或中继版本过旧".into()),
+                        );
+                    }
+                });
+            }
+            hint(
+                ui,
+                "测速只检测本机到中继。连接时会检测到对方的完整线路，固定线路不自动切换。",
+            );
+        }
+        if !self.routes.backups.is_empty() {
+            hint(
+                ui,
+                "两端请使用同一组中继。主、备服务器需启用 v0.18 集群配置。",
+            );
+        }
+        if self.routes.nodes(&self.server_input).iter().any(|s| {
+            crate::host_config::normalize_server(s).is_ok_and(|url| url.starts_with("ws://"))
+        }) {
+            ui.add_space(6.0);
+            hint(
+                ui,
+                "会话内容已强制端到端加密。ws:// 不保护注册信息和信令，建议使用 wss://。",
+            );
+        }
+    }
+
     fn ui_settings_cards(&mut self, ui: &mut Ui) {
         // ------------------------------------------------------------ 常规
         settings_card(ui, "常规", |ui| {
@@ -164,19 +331,8 @@ impl App {
                     .margin(Margin::symmetric(12, 10)),
             );
             ui.add_space(12.0);
-            field_label(ui, "中继服务器");
-            ui.add(
-                TextEdit::singleline(&mut self.server_input)
-                    .hint_text("wss://remote.example.com")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(12, 10)),
-            );
-            let server_trimmed = self.server_input.trim().to_ascii_lowercase();
-            if server_trimmed.starts_with("ws://") || server_trimmed.starts_with("http://") {
-                ui.add_space(6.0);
-                hint(ui, "会话内容已强制端到端加密。ws:// 不保护注册信息和信令，建议使用 wss://。");
-            }
         });
+        settings_card(ui, "中继与线路", |ui| self.route_settings(ui));
 
         // ------------------------------------------------- 安全与连接密码
         settings_card(ui, "安全与连接密码", |ui| {

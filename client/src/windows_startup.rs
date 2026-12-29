@@ -14,10 +14,17 @@ enum Mode {
     Glow,
     DirectX,
     Warp,
+    Gdi,
 }
 
-fn pick(setting: &str, remote: bool, server: bool) -> Mode {
+fn pick(setting: &str, remote: bool, server: bool, build: u32) -> Mode {
+    // An earlier workaround recommended forcing WARP. It still requires
+    // DX12, so honor legacy "warp" settings with CPU rendering on 1607.
+    if (server || remote) && build <= 14393 && matches!(setting, "" | "warp") {
+        return Mode::Gdi;
+    }
     match setting {
+        "gdi" | "cpu" => Mode::Gdi,
         "glow" => Mode::Glow,
         "warp" => Mode::Warp,
         "dx12" => Mode::DirectX,
@@ -70,13 +77,9 @@ pub fn init() {
     let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
         || std::env::var("SESSIONNAME").is_ok_and(|s| s.to_ascii_uppercase().starts_with("RDP-"));
     let setting = std::env::var("YUANLIAN_RENDERER").unwrap_or_default();
-    // Old cloud images may expose a virtual GPU that enumerates but
-    // cannot render into an RDP swap chain. Prefer WARP on Server 2016.
-    let mode = if setting.is_empty() && server && v.build <= 14393 {
-        Mode::Warp
-    } else {
-        pick(&setting, remote, server)
-    };
+    // Server 2016 RDP can lack even a DX12 WARP adapter. Avoid creating
+    // a graphics context or swap chain on this path.
+    let mode = pick(&setting, remote, server, v.build);
     let _ = MODE.set(mode);
     log(&format!(
         "v{} Windows build={} server={server} rdp={remote} renderer={mode:?}",
@@ -96,12 +99,15 @@ pub fn init() {
         original(panic);
     }));
 }
+pub fn gdi() -> bool {
+    MODE.get() == Some(&Mode::Gdi)
+}
 pub fn compatible() -> bool {
-    matches!(MODE.get(), Some(Mode::DirectX | Mode::Warp))
+    matches!(MODE.get(), Some(Mode::DirectX | Mode::Warp | Mode::Gdi))
 }
 pub fn configure(options: &mut eframe::NativeOptions) {
     options.renderer = eframe::Renderer::Glow;
-    if !compatible() {
+    if !compatible() || gdi() {
         return;
     }
     options.renderer = eframe::Renderer::Wgpu;
@@ -152,10 +158,13 @@ pub fn report(error: &str, quiet: bool) {
 }
 #[test]
 fn detects_remote_and_server() {
-    assert_eq!(pick("", true, false), Mode::DirectX);
-    assert_eq!(pick("", false, true), Mode::DirectX);
-    assert_eq!(pick("", false, false), Mode::Glow);
-    assert_eq!(pick("warp", false, false), Mode::Warp);
-    assert_eq!(pick("glow", true, true), Mode::Glow);
+    assert_eq!(pick("", true, false, 26200), Mode::DirectX);
+    assert_eq!(pick("", false, true, 26200), Mode::DirectX);
+    assert_eq!(pick("", false, false, 26200), Mode::Glow);
+    assert_eq!(pick("warp", false, false, 26200), Mode::Warp);
+    assert_eq!(pick("glow", true, true, 26200), Mode::Glow);
+    assert_eq!(pick("", true, true, 14393), Mode::Gdi);
+    assert_eq!(pick("warp", true, true, 14393), Mode::Gdi);
+    assert_eq!(pick("gdi", false, false, 26200), Mode::Gdi);
     assert_eq!(size_of::<Version>(), 284);
 }

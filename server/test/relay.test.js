@@ -480,3 +480,48 @@ test('native video requires mutual support', async () => {
     }
   }
 });
+
+test('only primary-issued cluster tickets register the same ID on a replica', async () => {
+  const clusterKey = crypto.randomBytes(32).toString('hex');
+  assert.throws(() => loadConfig({ replica: true, clusterKey: '' }));
+  const primary = await makeServer({ clusterKey });
+  const replica = await makeServer({ clusterKey, replica: true });
+  try {
+    const agent = await Client.connect(primary.agentUrl);
+    agent.sendJson({ type: 'register', e2ee: 1 });
+    const { id, ticket, secret } = await agent.nextJson('registered');
+    assert.notEqual(ticket, secret);
+    assert.equal(ticket.length, 43);
+    const url = 'ws://' + replica.base + '/ws/replica';
+    await assert.rejects(Client.connect(replica.agentUrl), { statusCode: 404 });
+    for (const bad of [secret, 'a'.repeat(43), undefined]) {
+      const reject = await Client.connect(url);
+      reject.sendJson({ type: 'register', e2ee: 1, id, ticket: bad });
+      assert.equal((await reject.nextJson('error')).code, 'invalid_ticket');
+    }
+    const secondary = await Client.connect(url);
+    secondary.sendJson({ type: 'register', e2ee: 1, id, ticket });
+    const reply = await secondary.nextJson('registered');
+    assert.equal(reply.id, id);
+    assert.equal(reply.secret, undefined);
+    assert.equal(replica.app.hub.stats().registeredHosts, 0);
+    const probe = await Client.connect('ws://' + replica.base + '/ws/probe?id=' + id);
+    for (let i = 0; i < 3; i++) {
+      probe.ws.send('?');
+      assert.equal((await probe.nextJson('sample')).queued, 0);
+    }
+    probe.ws.send('?');
+    assert.equal((await probe.nextBinary()).length, 16384);
+    assert.equal(replica.app.hub.stats().pending, 0);
+    assert.equal(secondary.queue.length, 0);
+    probe.close();
+    const { ctrl } = await startSession(replica, { id, client: secondary });
+    ctrl.ws.close(4011, 'route_change');
+    assert.equal((await secondary.nextJson('peer_disconnected')).interrupted, true);
+    secondary.close();
+    agent.close();
+  } finally {
+    await primary.cleanup();
+    await replica.cleanup();
+  }
+});

@@ -56,6 +56,7 @@ pub struct PendingApprovalInfo {
 #[serde(rename_all = "camelCase")]
 pub struct Runtime {
     pub online: bool,
+    pub online_nodes: Vec<usize>,
     pub status: String,
     pub last_error: Option<String>,
     pub password: String,
@@ -76,6 +77,7 @@ impl Runtime {
     pub fn new(password: String) -> Self {
         Self {
             online: false,
+            online_nodes: Vec::new(),
             status: "starting".to_string(),
             last_error: None,
             password,

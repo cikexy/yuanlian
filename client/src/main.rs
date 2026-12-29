@@ -25,6 +25,7 @@ mod native;
 mod p2p;
 mod datagram;
 mod protocol;
+mod routing;
 mod secure;
 mod ssh;
 mod transfer;
@@ -38,6 +39,8 @@ mod video_render;
 mod windows_desktop;
 #[cfg(windows)]
 mod windows_startup;
+#[cfg(windows)]
+mod windows_gdi;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -195,6 +198,7 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     }
 
     if cli.reset_id && (cfg.id.is_some() || cfg.secret.is_some()) {
+        cfg.ticket = None;
         cfg.id = None;
         cfg.secret = None;
         needs_save = true;
@@ -203,6 +207,10 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
     if let Some(server) = cli.server.as_deref() {
         let server = config::normalize_server(server)?;
         if server != cfg.server {
+            cfg.id = None;
+            cfg.secret = None;
+            cfg.ticket = None;
+            cfg.routes = Default::default();
             cfg.server = server;
             needs_save = true;
         }
@@ -390,6 +398,13 @@ fn run(cli: Cli) -> Result<()> {
         tray: cli.tray,
     };
 
+    #[cfg(windows)]
+    if windows_startup::gdi() {
+        let result=windows_gdi::run(options.viewport,rt,host_state,app_options);
+        let _=shutdown_tx.send(true);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        return result;
+    }
     let result = eframe::run_native(
         "远联",
         options,

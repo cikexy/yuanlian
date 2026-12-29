@@ -27,6 +27,7 @@ impl OpError {
 #[derive(Debug, Clone)]
 pub struct HostSettings {
     pub server: String,
+    pub routes: crate::routing::Routes,
     pub name: String,
     pub monitor: Option<usize>,
     pub quality: u32,
@@ -46,6 +47,10 @@ pub struct HostSettings {
 pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bool, OpError> {
     let server = config::normalize_server(&payload.server)
         .map_err(|error| OpError::BadRequest(format!("中继服务器地址无效：{error}")))?;
+    let mut routes = payload.routes.clone();
+    routes
+        .normalize(&server)
+        .map_err(|e| OpError::BadRequest(e.to_string()))?;
     let name: String = payload.name.trim().chars().take(49).collect();
     if name.is_empty() {
         return Err(OpError::BadRequest("设备名称不能为空".to_string()));
@@ -107,6 +112,12 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
 
     {
         let mut cfg = app.config.lock().unwrap_or_else(|e| e.into_inner());
+        if server_changed {
+            cfg.id = None;
+            cfg.secret = None;
+            cfg.ticket = None;
+        }
+        cfg.routes = routes.clone();
         cfg.server = server;
         cfg.name = name;
         cfg.monitor = payload.monitor;
@@ -140,6 +151,7 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     let sharing_changed = previous.sync_clipboard != payload.sync_clipboard
         || previous.send_audio != payload.send_audio;
     let reconnect = changed
+        || previous.routes.backups != routes.backups
         || server_changed
         || name_changed
         || (sharing_changed
@@ -253,6 +265,7 @@ mod tests {
     fn payload(cfg: &config::Config) -> HostSettings {
         HostSettings {
             server: cfg.server.clone(),
+            routes: cfg.routes.clone(),
             name: cfg.name.clone(),
             monitor: cfg.monitor,
             quality: u32::from(cfg.quality),

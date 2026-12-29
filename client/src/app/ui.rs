@@ -948,7 +948,7 @@ impl SessionWindow {
 /// Keep the render scale and hit testing in the same coordinate space. Only
 /// the home viewport uses the compact layout, even when sessions are open.
 #[cfg(windows)]
-fn scale_home_input(input: &mut egui::RawInput) {
+pub(crate) fn scale_home_input(input: &mut egui::RawInput) {
     if input.viewport_id != egui::ViewportId::ROOT {
         return;
     }
@@ -980,6 +980,14 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
+}
+
+impl App {
+    pub(crate) fn draw(&mut self, ctx: &Context) {
         let rt = self.ui.host.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cfg = self.ui.host.config_snapshot();
         #[cfg(any(windows, target_os = "macos"))]
@@ -1030,8 +1038,6 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(120));
     }
-
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
 }
 
 impl SessionWindow {
@@ -1059,6 +1065,9 @@ impl SessionWindow {
 
         // Leaving the connected state (disconnect, error, peer gone): release everything remote.
         if self.was_connected && !connected {
+            self.texture=None;
+            self.renderer.picture=None;
+            self.stage_rect=None;
             let mut out = Vec::new();
             self.input.release_all(&mut out);
             self.send_msgs(&out);

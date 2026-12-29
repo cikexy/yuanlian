@@ -231,6 +231,10 @@ impl Channel {
         )
         .map_err(|_| anyhow::anyhow!(INVALID))
     }
+    /// Bound to the authenticated session. Never sent to the relay or persisted.
+    pub fn resume_password(&self) -> String {
+        B64.encode(hmac::sign(&self.binding, b"yuanlian-route-resume-v1").as_ref())
+    }
     pub fn token(&self) -> [u8; 32] {
         hmac::sign(&self.binding, b"quic-token")
             .as_ref()

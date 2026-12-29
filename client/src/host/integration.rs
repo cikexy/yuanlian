@@ -71,6 +71,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             &tokio::runtime::Handle::current(),
             shared.clone(),
             control::ConnectRequest {
+                routes: Default::default(),
                 server: server.clone(),
                 id: id.clone(),
                 password: password.to_owned(),
@@ -192,6 +193,155 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
         handle.tx.send(control::Command::Disconnect).unwrap();
         wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
     }
+    stop.send(true)?;
+    host.await?;
+    drop(node.stdin.take());
+    node.wait().await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires Node and a pair of local relays"]
+async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let dir = std::env::temp_dir().join(format!("yuanlian-routes-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir)?;
+    let mut node = tokio::process::Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/test-secure-relay.mjs"
+        ))
+        .arg(&dir)
+        .arg("--cluster")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(node.stdout.take().unwrap()).lines();
+    let server = format!("ws://127.0.0.1:{}", lines.next_line().await?.unwrap());
+    let backup = format!("ws://127.0.0.1:{}", lines.next_line().await?.unwrap());
+    let routes = crate::routing::Routes {
+        backups: vec![backup.clone()],
+        fixed: None,
+    };
+    let cfg = Config {
+        server: server.clone(),
+        routes: routes.clone(),
+        name: "loopback-e2ee-test".into(),
+        send_audio: false,
+        sync_clipboard: false,
+        ..Default::default()
+    };
+    let (host_tx, commands) = mpsc::channel(4);
+    let (input_tx, mut inputs) = mpsc::unbounded_channel();
+    let (reconnect_tx, reconnect) = watch::channel(0);
+    let (stop, shutdown) = watch::channel(false);
+    let state = Arc::new(HostState {
+        config_path: dir.join("config.json"),
+        config: Mutex::new(cfg),
+        runtime: Mutex::new(Runtime::new("route-test".into())),
+        host_tx,
+        input_tx,
+        reconnect_tx,
+        history: Arc::new(HistoryStore::load(dir.join("host.json"))),
+        save_lock: Mutex::new(()),
+    });
+    let host = tokio::spawn(run(state.clone(), commands, reconnect, shutdown));
+    wait(|| state.runtime.lock().unwrap().online_nodes.len() == 2).await;
+    let id = state.config_snapshot().id.unwrap();
+    let history = Arc::new(HistoryStore::load(dir.join("viewer.json")));
+    let open = |fixed, password: &str| {
+        let shared = control::new_state();
+        let handle = control::connect(
+            &tokio::runtime::Handle::current(),
+            shared.clone(),
+            control::ConnectRequest {
+                server: server.clone(),
+                routes: crate::routing::Routes {
+                    fixed,
+                    ..routes.clone()
+                },
+                id: id.clone(),
+                password: password.into(),
+                sync_clipboard: false,
+                viewer: Some(PeerInfo {
+                    id: "987654322".into(),
+                    ..Default::default()
+                }),
+            },
+            Some(history.clone()),
+        );
+        (shared, handle)
+    };
+    let (pinned, first) = open(Some(1), "route-test");
+    wait(|| pinned.lock().unwrap().frame_gen > 0).await;
+    assert_eq!(pinned.lock().unwrap().relay, backup);
+    let (busy, _other) = open(Some(0), "route-test");
+    wait(|| matches!(busy.lock().unwrap().status, control::Status::Error { .. })).await;
+    assert!(state.runtime.lock().unwrap().connected.is_some());
+    first.tx.send(control::Command::Disconnect).unwrap();
+    wait(|| {
+        let rt = state.runtime.lock().unwrap();
+        rt.connected.is_none() && rt.password != "route-test"
+    })
+    .await;
+    let password = state.runtime.lock().unwrap().password.clone();
+    let (viewer, handle) = open(None, &password);
+    wait(|| viewer.lock().unwrap().frame_gen > 0).await;
+    wait(|| viewer.lock().unwrap().rtt_ms.is_some()).await;
+    let active = viewer.lock().unwrap().relay.clone();
+    assert!(viewer.lock().unwrap().route_sample.is_some());
+    let port = active.rsplit(':').next().unwrap();
+    node.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{port}\n").as_bytes())
+        .await?;
+    wait(|| {
+        let s = viewer.lock().unwrap();
+        assert!(
+            !matches!(s.status, control::Status::Error { .. }),
+            "{:?}",
+            s.status
+        );
+        s.switches == 1 && s.relay != active && s.frame_gen > 1 && s.status.is_connected()
+    })
+    .await;
+    assert_ne!(password, state.runtime.lock().unwrap().password);
+    assert_eq!(state.config_snapshot().id.as_deref(), Some(id.as_str()));
+    assert_eq!(history.password_for(&id), Some(password));
+    handle
+        .tx
+        .send(control::Command::Json(
+            json!({"type":"input","kind":"text","text":"after-switch"}).to_string(),
+        ))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(cmd) = inputs.recv().await {
+            if let InputCmd::Event(InputEvent::Text { text }) = cmd {
+                assert_eq!(text, "after-switch");
+                return;
+            }
+        }
+        panic!("missing input after failover");
+    })
+    .await?;
+    let before = state.runtime.lock().unwrap().password.clone();
+    handle.tx.send(control::Command::Disconnect).unwrap();
+    wait(|| {
+        let rt = state.runtime.lock().unwrap();
+        rt.connected.is_none() && rt.password != before
+    })
+    .await;
+    // A fresh connection must work even while the first node remains down.
+    let next_password = state.runtime.lock().unwrap().password.clone();
+    let (next, _next_handle) = open(None, &next_password);
+    wait(|| next.lock().unwrap().frame_gen > 0).await;
+    assert_ne!(next.lock().unwrap().relay, active);
+    state.host_tx.send(HostCommand::Disconnect).await?;
+    wait(|| matches!(next.lock().unwrap().status, control::Status::Error { .. })).await;
+    assert_eq!(next.lock().unwrap().switches, 0);
     stop.send(true)?;
     host.await?;
     drop(node.stdin.take());

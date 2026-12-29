@@ -1,9 +1,14 @@
-远联 桌面客户端使用说明（v0.17.0）
+远联 桌面客户端使用说明（v0.18.0）
 ==========================================
 
 远联只需要一个统一的客户端：两台电脑安装同一个程序。
 本机既能被对方远程协助，也能在「开始协助」输入对方设备 ID 和验证码去控制对方。
 无需注册或登录，只需一台部署了 server 的中继服务器。
+
+v0.18.0 多中继与兼容模式
+只用一台中继可保留原服务器和设备 ID。多节点模式需要两端和服务器都升级到 v0.18.0，服务器端需按项目 README 设置集群密钥。
+两端在「设置 → 中继与线路」添加相同的备用节点，最多 4 台，可测速、自动选路或固定节点。更换主中继地址会重新分配设备 ID。
+切换会短暂重连。人工确认需再次允许，中断的文件请重新发送。公网请使用 wss://。
 
 v0.17.0 低延迟视频传输
 两端都升级到 v0.17.0 后，原生视频会自动尝试数据报传输。可沿用 v0.16.0 中继，无需增加中继端口。任一端仍为 v0.16.0 时继续使用原有可靠传输。
@@ -18,7 +23,7 @@ v0.16.0 视频和启动兼容性
 
 - Windows 优先尝试 NVIDIA NVENC 和 NVDEC，其他设备尝试兼容的 Media Foundation 硬件组件。Mac 使用 VideoToolbox。能播放 AV1 的设备不一定能编码 AV1。
 - 新编码仅使用 8 位 4:2:0。硬解失败时，控制端会请求在原连接内改发 H.264。排查兼容问题时，可设置 YUANLIAN_VIDEO_CODEC=h264 后重启，也可用 hevc 或 av1 限制优先尝试的格式。
-- Windows Server 或 RDP 会话启动时使用 DirectX 12，支持 Windows 软件渲染。若窗口未出现，请查看 %APPDATA%\yuanlian\remote\config\startup.log。设置 YUANLIAN_RENDERER=warp 后启动可强制用 CPU 绘制窗口。普通桌面默认使用 OpenGL。
+- Windows Server 2016（14393）及同代 RDP 会话默认使用 GDI 纯 CPU 绘制界面，绕开 DX12 适配器初始化。较新服务器和 RDP 会话默认走 DirectX 12，普通桌面默认使用 OpenGL。可指定环境变量 YUANLIAN_RENDERER=gdi 手动启用兼容模式。启动日志位于 %APPDATA%\yuanlian\remote\config\startup.log。
 
 从 v0.14 或更早版本升级
 - 先更新中继，再更新两端。三方均需 v0.15.0 或更高版本，不支持旧版明文连接。
@@ -58,7 +63,7 @@ v0.16.0 视频和启动兼容性
 
 二、安装客户端
   Windows（x64）：
-    双击 YuanLian-Setup-0.17.0-x64.exe 运行安装向导。默认安装到当前用户的
+    双击 YuanLian-Setup-0.18.0-x64.exe 运行安装向导。默认安装到当前用户的
     %LOCALAPPDATA%\Programs\YuanLian，不需要管理员权限；可选择创建桌面快捷方式、
     随 Windows 自动启动；安装完成后可从开始菜单「远联」或桌面快捷方式启动。
     在「设置 → 应用 → 已安装的应用」中可卸载（卸载不会删除设置、设备列表与记住的验证码）。
@@ -71,8 +76,8 @@ v0.16.0 视频和启动兼容性
 
   macOS（Intel + Apple Silicon 通用）：
     关闭主窗口后远联仍会运行。点击菜单栏的远联图标可以打开窗口、查看设置或选择「退出远联」。
-    打开 YuanLian-0.17.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
-    或双击 YuanLian-0.17.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
+    打开 YuanLian-0.18.0-macos-universal.dmg，把「远联」拖到 Applications 文件夹；
+    或双击 YuanLian-0.18.0-macos-universal.pkg 按安装器向导安装到「应用程序」。
     首次打开若提示无法验证开发者，请右键点击 App 选择「打开」，或在
     「系统设置 → 隐私与安全性」中点击「仍要打开」。
     yuanlian-macos-universal.zip 是直接解压得到 远联.app 的压缩包。

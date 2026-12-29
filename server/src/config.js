@@ -24,10 +24,15 @@ export function loadConfig(overrides = {}) {
   const port = overrides.port ?? intEnv('PORT', 18080, { min: 1, max: 65535 });
   const p2pPort = overrides.p2pPort ?? intEnv('P2P_PORT', 0, { max: 65535 });
   if (p2pPort && p2pPort < 1024) throw new Error('P2P_PORT must be zero or between 1024 and 65535');
+  const clusterKey = overrides.clusterKey ?? process.env.RELAY_CLUSTER_KEY ?? '';
+  const replica = overrides.replica ?? process.env.RELAY_REPLICA === '1';
+  if ((replica || clusterKey) && !/^[a-f0-9]{64}$/i.test(clusterKey)) {
+    throw new Error('RELAY_CLUSTER_KEY must be 32 random bytes encoded as 64 hex characters');
+  }
   const dataDir = overrides.dataDir ?? process.env.DATA_DIR ?? path.join(__dirname, '..', 'data');
   return {
     port,
-    p2pPort,
+    p2pPort, clusterKey, replica,
     host: overrides.host ?? process.env.HOST ?? '0.0.0.0',
     dataDir,
     allowedOrigins: overrides.allowedOrigins ?? listEnv('ALLOWED_ORIGINS'),

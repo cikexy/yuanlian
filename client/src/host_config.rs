@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// Base WebSocket URL of the relay, e.g. ws://127.0.0.1:18080 or wss://remote.example.com
     pub server: String,
+    pub routes: crate::routing::Routes,
+    pub ticket: Option<String>,
     pub id: Option<String>,
     pub secret: Option<String>,
     pub name: String,
@@ -36,6 +38,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: "ws://127.0.0.1:18080".to_string(),
+            routes: Default::default(),
+            ticket: None,
             id: None,
             secret: None,
             name: default_device_name(),
@@ -59,6 +63,9 @@ impl Config {
     /// Clamp settings coming from an old or hand-edited config file.
     pub fn sanitize(&mut self) {
         self.server = normalize_server(&self.server).unwrap_or_else(|_| "ws://127.0.0.1:18080".to_string());
+        if self.routes.normalize(&self.server).is_err() {
+            self.routes = Default::default();
+        }
         let name = self.name.chars().filter(|c|!c.is_control()).collect::<String>();
         let name = name.trim();
         self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };

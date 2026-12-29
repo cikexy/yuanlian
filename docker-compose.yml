@@ -11,6 +11,8 @@ services:
     environment:
       PORT: "8080"
       DATA_DIR: /data
+      RELAY_CLUSTER_KEY: "${RELAY_CLUSTER_KEY:-}"
+      RELAY_REPLICA: "${RELAY_REPLICA:-0}"
       # 仅当请求确实经过你控制的反向代理（Caddy/Nginx）时才设为 "1"
       TRUST_PROXY: "0"
       # 若前端经反向代理暴露在其它域名下，取消注释并填写控端页面的 Origin

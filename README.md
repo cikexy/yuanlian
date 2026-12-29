@@ -1,5 +1,19 @@
 # 远联
 
+## v0.18.0 多中继选路与 Windows Server 启动兼容
+
+- 只用一台中继可保留原设置和 v0.16.0 中继，也能使用新的 Windows 界面兼容模式。
+- 多中继需要两端和全部节点升级到 v0.18.0。在两端「设置 → 中继与线路」填写相同的主中继和最多 4 台备用中继，保存并应用。更换主中继地址会重新分配本机 ID。添加或移除备用节点会重连本机接入服务，请避开正在进行的会话。
+- 被控端首次注册必须能连上主节点。主节点签发备用注册凭据，备用节点验证后使用同一设备 ID，无需复制设备数据库。被控端会缓存该凭据，主节点临时离线也可登录备用节点。每台设备只允许一个控制者。所有中继共用主节点地址对应的设备证书信任记录。
+- 自动选路时，同时检测可用节点到对端的往返延迟、抖动、探测超时、发送排队和 16 KiB 样本的额外传输时间。设置页的「并发测速」只检测本机到节点。信号面板中的探测超时不代表 UDP 视频丢包率，短样本也不代表实际可用带宽。选「固定」可指定控制中继并停用自动切换。画面仍优先尝试局域网或跨网直连。
+- 约每 10 秒复测。仅在中继传画面、没有文件传输或待确认文件、无需人工确认且另一条线路连续三次明显更好时主动换线。线路断开时，原窗口尝试在其他节点重新认证，画面会有短暂停顿。恢复凭据只在内存中有效 20 秒，原设备证书必须匹配，开启人工确认后需再次允许。中断的文件传输需要重发。主动断开、密码错误和证书异常不会触发自动重连。
+
+### 配置中继组
+
+1. 保留原主节点的数据目录。用 `openssl rand -hex 32` 生成一份集群密钥。在每台中继的服务环境或 Docker Compose 的本机 `.env` 中设置相同的 `RELAY_CLUSTER_KEY`，主节点设置 `RELAY_REPLICA=0`，其余节点设置 `RELAY_REPLICA=1`。每组只允许一台主节点。集群密钥只放在受信任的服务器上，不要写入客户端或提交到仓库。
+2. 各节点使用独立数据目录。Docker Compose 部署在各自目录运行 `docker compose up -d --build`。反向代理应转发整个 `/ws/` 路径，包括新增的 `/ws/probe` 和 `/ws/replica`，支持 WebSocket 升级。公网节点请全部使用 WSS，WS 会暴露注册凭据和信令。需要跨网画面直连时，每台中继还需按下文配置 P2P 端口。
+3. 确认被控端设置页各节点显示「已注册」，再从控制端连接。先检查信号面板中的当前中继，再在测试环境停掉该节点验证恢复。密钥轮换时需在全部节点同步更换，并让被控端重新连上主节点获取新凭据。
+
 ## v0.17.0 低延迟视频传输
 
 两端都升级到 v0.17.0 后，原生视频会自动尝试数据报传输。可沿用 v0.16.0 中继，无需增加中继端口。任一端仍为 v0.16.0 时继续使用原有可靠传输。
@@ -15,7 +29,7 @@
 
 - Windows 优先尝试 NVIDIA NVENC 和 NVDEC，其他设备尝试兼容的 Media Foundation 硬件组件。Mac 使用 VideoToolbox。能播放 AV1 的设备不一定能编码 AV1。
 - 新编码仅使用 8 位 4:2:0。硬解失败时，控制端会请求在原连接内改发 H.264。排查兼容问题时，可设置 `YUANLIAN_VIDEO_CODEC=h264` 后重启，也可用 hevc 或 av1 限制优先尝试的格式。
-- Windows Server 或 RDP 会话启动时使用 DirectX 12，支持 Windows 软件渲染。若窗口未出现，请查看 `%APPDATA%\yuanlian\remote\config\startup.log`。设置 `YUANLIAN_RENDERER=warp` 后启动可强制用 CPU 绘制窗口。普通桌面默认使用 OpenGL。
+- Windows Server 2016（14393）及同代 RDP 会话默认使用 GDI 纯 CPU 绘制界面，绕开 DX12 适配器初始化。较新服务器和 RDP 会话默认走 DirectX 12，普通桌面默认使用 OpenGL。可指定环境变量 YUANLIAN_RENDERER=gdi 手动启用兼容模式。启动日志位于 %APPDATA%\yuanlian\remote\config\startup.log。
 
 ## v0.15.0 端到端加密
 
@@ -101,7 +115,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.17.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.17.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.17.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.18.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.18.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.18.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -496,10 +510,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.17.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.18.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.17.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.17.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.18.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.18.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -532,11 +546,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.17.0 \
+makensis -V2 -DVERSION=0.18.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.17.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.18.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -554,7 +568,7 @@ makensis -V2 -DVERSION=0.17.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.17.0 && git push origin v0.17.0
+git tag v0.18.0 && git push origin v0.18.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。

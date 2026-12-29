@@ -53,12 +53,12 @@ fn protect(channel: &crate::secure::Channel, msg: Message) -> anyhow::Result<Mes
 #[derive(Debug, Default)]
 struct ConnEnd {
     registered: bool,
-    manual: bool,
     replaced: bool,
     message: String,
 }
 
 struct ActiveSession {
+    last_control: Instant,
     channel: Arc<crate::secure::Channel>,
     pump: JoinHandle<()>,
     ctrl: mpsc::Sender<Message>,
@@ -83,6 +83,7 @@ struct ActiveSession {
 }
 
 struct PendingAuth {
+    resumed_peer: Option<String>,
     request_id: String,
     exchange: crate::secure::Exchange,
     credential: Option<crate::secure::Verifier>,
@@ -94,6 +95,9 @@ struct PendingAuth {
 }
 
 struct Connection {
+    group: Arc<Group>,
+    owns_slot: bool,
+    writer: JoinHandle<()>,
     p2p_host: Option<String>,
     local_ip: std::net::IpAddr,
     state: Arc<HostState>,
@@ -104,22 +108,35 @@ struct Connection {
     pending: Option<PendingAuth>,
 }
 
-/// Supervises the connection to the relay: connect, register, serve one host
-/// session at a time, and reconnect with exponential backoff when it drops.
+// All registered sockets share one authorization slot. Losing an idle
+// replica must never release input or tear down another node's session.
+struct Resume {
+    expires: Instant,
+    password: zeroize::Zeroizing<String>,
+    fingerprint: String,
+    temporary: String,
+}
+
+#[derive(Default)]
+struct Group {
+    busy: std::sync::Mutex<bool>,
+    resume: std::sync::Mutex<Option<Resume>>,
+}
+
 pub async fn run(
     state: Arc<HostState>,
     mut cmd_rx: mpsc::Receiver<HostCommand>,
     mut reconnect_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut backoff: u64 = 1;
-
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
         let _ = reconnect_rx.borrow_and_update();
-        if !state.config_snapshot().allow_assistance {
+        let cfg = state.config_snapshot();
+        state.runtime.lock().unwrap().online_nodes.clear();
+        if !cfg.allow_assistance {
             state.set_status("paused", None);
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -127,18 +144,60 @@ pub async fn run(
             }
         }
         state.set_status("connecting", None);
-        let started = Instant::now();
-        let end = run_connection(&state, &mut cmd_rx, &mut reconnect_rx, &mut shutdown_rx).await;
-
-        if *shutdown_rx.borrow() {
+        let group = Arc::new(Group::default());
+        let (commands, _) = tokio::sync::broadcast::channel(32);
+        let workers = cfg
+            .routes
+            .nodes(&cfg.server)
+            .into_iter()
+            .enumerate()
+            .map(|(index, base)| {
+                run_node(&state, index, base, commands.subscribe(), group.clone())
+            });
+        let workers = futures_util::future::join_all(workers);
+        tokio::pin!(workers);
+        loop {
+            tokio::select! {
+                biased;
+                _=shutdown_rx.changed()=>break,
+                _=reconnect_rx.changed()=>break,
+                _=&mut workers=>break,
+                Some(cmd)=cmd_rx.recv()=>{let _=commands.send(cmd);}
+            }
+        }
+        if *shutdown_rx.borrow()
+            || shutdown_rx.has_changed().is_err()
+            || reconnect_rx.has_changed().is_err()
+        {
             break;
         }
-        if end.manual {
-            backoff = 1;
-            state.log("info", "正在重新连接中继服务器");
+    }
+    state.runtime.lock().unwrap().online_nodes.clear();
+    let _ = state.input_tx.send(InputCmd::ReleaseAll);
+    state.set_status("offline", None);
+}
+
+async fn run_node(
+    state: &Arc<HostState>,
+    index: usize,
+    base: String,
+    mut commands: tokio::sync::broadcast::Receiver<HostCommand>,
+    group: Arc<Group>,
+) {
+    let mut backoff = 1;
+    loop {
+        if index == 0 {
+            let mut slot = group.resume.lock().unwrap();
+            if slot.as_ref().is_some_and(|r| r.expires <= Instant::now()) {
+                slot.take();
+            }
+        }
+        if index != 0 && state.config_snapshot().ticket.is_none() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
-
+        let started = Instant::now();
+        let end = run_connection(state, &mut commands, &base, index, group.clone()).await;
         let delay = if end.replaced {
             REPLACED_BACKOFF_SECS
         } else if end.registered && started.elapsed() >= Duration::from_secs(15) {
@@ -147,46 +206,45 @@ pub async fn run(
         } else {
             backoff
         };
-
-        state.set_status("offline", Some(end.message.clone()));
-        state.log("warn", format!("{}；{delay} 秒后重试连接", end.message));
-
-        let sleep = tokio::time::sleep(Duration::from_secs(delay));
-        tokio::pin!(sleep);
-        tokio::select! {
-            _ = &mut sleep => {}
-            _ = reconnect_rx.changed() => {
-                backoff = 1;
-                continue;
-            }
-            _ = shutdown_rx.changed() => {
-                continue;
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.online_nodes.retain(|i| *i != index);
+            if rt.online_nodes.is_empty() {
+                rt.online = false;
+                rt.status = "offline".into();
+                rt.last_error = Some(end.message.clone());
             }
         }
-
+        state.log(
+            "warn",
+            format!("中继 {}：{}；{delay} 秒后重试", index + 1, end.message),
+        );
+        tokio::time::sleep(Duration::from_secs(delay)).await;
         if !end.replaced {
             backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
         }
     }
-
-    let _ = state.input_tx.send(InputCmd::ReleaseAll);
-    state.set_status("offline", None);
 }
 
 async fn run_connection(
     state: &Arc<HostState>,
-    cmd_rx: &mut mpsc::Receiver<HostCommand>,
-    reconnect_rx: &mut watch::Receiver<u64>,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    cmd_rx: &mut tokio::sync::broadcast::Receiver<HostCommand>,
+    base: &str,
+    index: usize,
+    group: Arc<Group>,
 ) -> ConnEnd {
     let mut end = ConnEnd::default();
     let cfg = state.config_snapshot();
-    let url = match crate::host_config::host_ws_url(&cfg.server) {
-        Ok(url) => url,
-        Err(error) => {
-            end.message = format!("中继地址无效：{error}");
-            return end;
+    let url = if index == 0 {
+        match crate::host_config::host_ws_url(base) {
+            Ok(url) => url,
+            Err(error) => {
+                end.message = format!("中继地址无效：{error}");
+                return end;
+            }
         }
+    } else {
+        format!("{base}/ws/replica")
     };
 
     let mut ws: Ws = match tokio::time::timeout(
@@ -207,15 +265,19 @@ async fn run_connection(
     };
 
     // ------------------------------------------------------------ registration
-    let register = json!({
+    let mut register = json!({
         "type": "register",
         "e2ee": 1,
         "id": cfg.id,
-        "secret": cfg.secret,
         "name": cfg.name,
         "platform": platform_name(),
         "version": VERSION,
     });
+    if index == 0 {
+        register["secret"] = json!(cfg.secret);
+    } else {
+        register["ticket"] = json!(cfg.ticket);
+    }
     if let Err(error) = ws.send(Message::Text(register.to_string().into())).await {
         end.message = format!("发送注册信息失败：{error}");
         return end;
@@ -223,16 +285,11 @@ async fn run_connection(
 
     let deadline = tokio::time::sleep(REGISTER_TIMEOUT);
     tokio::pin!(deadline);
-    let (registered_id, registered_secret) = loop {
+    let (registered_id, registered_secret, ticket) = loop {
         tokio::select! {
             _ = &mut deadline => {
                 end.message = "等待中继注册响应超时".to_string();
                 return end;
-            }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    return end;
-                }
             }
             incoming = ws.next() => {
                 match incoming {
@@ -245,11 +302,19 @@ async fn run_connection(
                                     end.message = "中继注册响应缺少设备 ID".to_string();
                                     return end;
                                 };
+                                if index!=0 {
+                                    if value["replica"]!=true || cfg.id.as_deref()!=Some(id) {
+                                        end.message="备用中继设备 ID 不匹配".into();
+                                        return end;
+                                    }
+                                    break (id.to_string(),String::new(),None);
+                                }
                                 let Some(secret) = value.get("secret").and_then(Value::as_str) else {
                                     end.message = "中继注册响应缺少设备凭据".to_string();
                                     return end;
                                 };
-                                break (id.to_string(), secret.to_string());
+                                let ticket=value["ticket"].as_str().filter(|s|s.len()==43).map(str::to_owned);
+                                break (id.to_string(), secret.to_string(),ticket);
                             }
                             Some("error") => {
                                 let message = value
@@ -291,10 +356,20 @@ async fn run_connection(
     };
 
     // Persist the assigned identity so the same device ID survives restarts.
-    {
+    if index == 0 {
         let mut changed = false;
+        let mut refresh = false;
         {
             let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+            if config.server != base {
+                end.message = "主中继已更换".into();
+                return end;
+            }
+            if config.ticket != ticket || config.id.as_deref() != Some(&registered_id) {
+                refresh = config.ticket.is_some() && !config.routes.backups.is_empty();
+                config.ticket = ticket;
+                changed = true;
+            }
             if config.id.as_deref() != Some(registered_id.as_str()) {
                 config.id = Some(registered_id.clone());
                 changed = true;
@@ -309,16 +384,17 @@ async fn run_connection(
                 state.log("warn", format!("无法保存设备凭据：{error}"));
             }
         }
+        if refresh {
+            state.notify_reconnect();
+        }
     }
 
     end.registered = true;
+    state.runtime.lock().unwrap().online_nodes.push(index);
     state.set_status("online", None);
     state.log(
         "info",
-        format!(
-            "已连接中继服务器，设备 ID：{registered_id}（{}）",
-            cfg.server
-        ),
+        format!("已连接中继服务器，设备 ID：{registered_id}（{}）", base),
     );
 
     // ------------------------------------------------------- writer + reader loop
@@ -351,6 +427,9 @@ async fn run_connection(
     });
 
     let mut conn = Connection {
+        group,
+        owns_slot: false,
+        writer,
         p2p_host: crate::p2p::domain(&url),
         local_ip,
         state: state.clone(),
@@ -361,25 +440,29 @@ async fn run_connection(
         pending: None,
     };
 
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
+    let mut last_response = Instant::now();
     loop {
+        if conn.owns_slot && conn.session.is_none() && conn.pending.is_none() {
+            conn.release_slot();
+        }
         let approval_deadline = conn.approval_deadline();
         tokio::select! {
             biased;
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
+            _=heartbeat.tick(), if !cfg.routes.backups.is_empty()=>{
+                if index==0 {
+                    let mut slot=conn.group.resume.lock().unwrap();
+                    if slot.as_ref().is_some_and(|r|r.expires<=Instant::now()) {slot.take();}
+                }
+                if conn.session.as_ref().is_some_and(|session| session.last_control.elapsed()>Duration::from_secs(10))
+                    || last_response.elapsed()>Duration::from_secs(9) {
+                    end.message="中继心跳超时".into();
                     break;
                 }
+                let _=conn.ctrl_tx.try_send(Message::Ping(Default::default()));
             }
-            res = reconnect_rx.changed() => {
-                if res.is_ok() {
-                    end.manual = true;
-                    break;
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                if let Some(cmd) = cmd {
-                    conn.handle_command(cmd);
-                }
+            Ok(cmd) = cmd_rx.recv() => {
+                if conn.owns_slot {conn.handle_command(cmd);}
             }
             _ = sleep_until_opt(approval_deadline) => {
                 conn.handle_approval_timeout();
@@ -394,6 +477,7 @@ async fn run_connection(
                 }
             }
             incoming = stream.next() => {
+                last_response=Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
@@ -403,7 +487,8 @@ async fn run_connection(
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        let Some(session)=conn.session.as_ref() else {continue};
+                        let Some(session)=conn.session.as_mut() else {continue};
+                        session.last_control=Instant::now();
                         match session.channel.open(&bytes){
                             Ok(Message::Binary(data))=>conn.handle_binary(&data).await,
                             Ok(Message::Text(t))=>{
@@ -439,9 +524,9 @@ async fn run_connection(
         }
     }
 
-    conn.cleanup();
-    drop(conn);
-    writer.abort();
+    if !end.replaced {
+        conn.interrupt();
+    }
     end
 }
 
@@ -534,6 +619,15 @@ impl Connection {
                 if self.pending.is_some() {
                     return;
                 }
+                {
+                    let mut busy = self.group.busy.lock().unwrap();
+                    if *busy {
+                        self.send_json(json!({"type":"auth_result","requestId":request_id,"ok":false,"reason":"另一条线路正在连接该设备"}));
+                        return;
+                    }
+                    *busy = true;
+                    self.owns_slot = true;
+                }
                 let cfg = self.state.config_snapshot();
                 let exchange = match crate::secure::Exchange::host(
                     cfg.id.as_deref().unwrap_or(""),
@@ -546,6 +640,7 @@ impl Connection {
                     }
                 };
                 self.pending = Some(PendingAuth {
+                    resumed_peer: None,
                     request_id,
                     exchange,
                     credential: cfg.verifier,
@@ -595,7 +690,8 @@ impl Connection {
                     };
                     let peer_clipboard =
                         pending.exchange.viewer["clipboard"] == true && value["clipboard"] == true;
-                    let codecs = (pending.exchange.viewer["videoCodecs"].as_u64().unwrap_or(0) as u32)
+                    let codecs = (pending.exchange.viewer["videoCodecs"].as_u64().unwrap_or(0)
+                        as u32)
                         & crate::native::codec::local_mask();
                     let viewer = pending.viewer;
                     let request_id = request_id.to_string();
@@ -605,7 +701,8 @@ impl Connection {
                         viewer,
                         peer_clipboard,
                         codecs,
-                        pending.exchange.viewer["videoDatagrams"] == true && crate::datagram::enabled(),
+                        pending.exchange.viewer["videoDatagrams"] == true
+                            && crate::datagram::enabled(),
                         value["files"] == true,
                         value["nativeVideo"] == true,
                         value["p2p"] == true,
@@ -629,7 +726,11 @@ impl Connection {
                     .as_ref()
                     .is_some_and(|s| s.request_id == request_id);
                 if matches {
-                    self.end_session(Some("对方已断开连接"));
+                    if value["interrupted"] == true {
+                        self.interrupt();
+                    } else {
+                        self.end_session(Some("对方已断开连接"));
+                    }
                 }
             }
             "request_cancelled" => {
@@ -723,7 +824,9 @@ impl Connection {
                 match value.get("action").and_then(Value::as_str).unwrap_or("") {
                     "codec_fallback" => {
                         if let Some(session) = &self.session {
-                            session.codecs.store(0, std::sync::atomic::Ordering::Release);
+                            session
+                                .codecs
+                                .store(0, std::sync::atomic::Ordering::Release);
                         }
                     }
                     "video_fallback" => {
@@ -923,7 +1026,19 @@ impl Connection {
             anyhow::ensure!(attempts.len() < 5, "尝试次数过多，请稍后重试");
             attempts.push(Instant::now());
             drop(attempts);
-            if let Some(v) = &p.credential {
+            let resume = serde_json::from_str::<Value>(data)
+                .ok()
+                .is_some_and(|msg| msg[2]["routeResume"] == true);
+            if resume {
+                let slot = self.group.resume.lock().unwrap();
+                let r = slot
+                    .as_ref()
+                    .filter(|r| r.expires > Instant::now() && r.temporary == p.temporary)
+                    .ok_or_else(|| anyhow::anyhow!("线路恢复请求已过期"))?;
+                temporary = crate::secure::Verifier::new(&r.password)?;
+                p.resumed_peer = Some(r.fingerprint.clone());
+                Some(&temporary)
+            } else if let Some(v) = &p.credential {
                 Some(v)
             } else {
                 temporary = crate::secure::Verifier::new(&p.temporary)?;
@@ -935,6 +1050,10 @@ impl Connection {
         let out = p.exchange.step(data, verifier, "")?;
         if out.is_none() {
             let channel = p.exchange.channel.as_ref().unwrap();
+            if let Some(fp) = &p.resumed_peer {
+                anyhow::ensure!(fp == &channel.fingerprint, "恢复连接的设备证书不匹配");
+            }
+            self.group.resume.lock().unwrap().take();
             p.viewer = parse_viewer(&json!({"viewer":p.exchange.viewer}));
             if let Some(peer) = &p.viewer
                 && !peer.id.is_empty()
@@ -1172,7 +1291,11 @@ impl Connection {
         let relay_native = Arc::new(std::sync::atomic::AtomicBool::new(
             native_video && crate::native::enabled(),
         ));
-        let codecs = Arc::new(std::sync::atomic::AtomicU32::new(if native_video {codec_mask} else {0}));
+        let codecs = Arc::new(std::sync::atomic::AtomicU32::new(if native_video {
+            codec_mask
+        } else {
+            0
+        }));
         let capture_codecs = codecs.clone();
         let initial_video = relay_native.clone();
         let (p2p, attempt) = self
@@ -1234,7 +1357,13 @@ impl Connection {
             None
         };
 
+        if !cfg.routes.backups.is_empty() {
+            let _ = ctrl_tx.try_send(Message::text(
+                json!({"type":"route_ready","approval":cfg.require_approval}).to_string(),
+            ));
+        }
         self.session = Some(ActiveSession {
+            last_control: Instant::now(),
             channel,
             pump,
             ctrl: ctrl_tx,
@@ -1314,8 +1443,38 @@ impl Connection {
         self.state.rotate_password("会话结束");
     }
 
-    /// Runs on every connection exit (peer disconnect, relay drop, shutdown).
-    fn cleanup(&mut self) {
+    fn interrupt(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if self.state.config_snapshot().routes.backups.is_empty() {
+            return;
+        }
+        let password = zeroize::Zeroizing::new(session.channel.resume_password());
+        let fingerprint = session.channel.fingerprint.clone();
+        self.end_session(Some("线路中断，等待对方切换中继"));
+        let temporary = self.state.runtime.lock().unwrap().password.clone();
+        *self.group.resume.lock().unwrap() = Some(Resume {
+            expires: Instant::now() + Duration::from_secs(20),
+            password,
+            fingerprint,
+            temporary,
+        });
+    }
+
+    fn release_slot(&mut self) {
+        *self.group.busy.lock().unwrap() = false;
+        self.owns_slot = false;
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.writer.abort();
+        if !self.owns_slot {
+            return;
+        }
+        self.release_slot();
         if self.session.is_some() {
             self.end_session(Some("会话因连接中断而结束"));
         }

@@ -903,7 +903,12 @@ impl SessionWindow {
             anchor.left() - 18.0
         };
         let x = x.clamp(12.0, (screen.right() - 312.0).max(12.0));
-        let secure = host_cfg.server.starts_with("wss://") || host_cfg.server.starts_with("https://");
+        let (relay, sample, switches)={
+            let s=self.shared.lock().unwrap_or_else(|e|e.into_inner());
+            (s.relay.clone(),s.route_sample.clone(),s.switches)
+        };
+        let relay=if relay.is_empty(){&host_cfg.server}else{&relay};
+        let secure=relay.starts_with("wss://") || relay.starts_with("https://");
 
         let area = egui::Area::new(Id::new("session_net_stats"))
             .order(Order::Foreground)
@@ -952,6 +957,11 @@ impl SessionWindow {
                             stats_row(ui, "会话加密", cipher);
                             stats_row(ui, "中继信令", if secure {"WSS"} else {"WS（未加密）"});
                         }
+                        stats_row(ui,"当前中继",relay.split_once("://").map_or(relay.as_str(),|(_,s)|s));
+                        if let Some(sample)=&sample{
+                            stats_row(ui,"中继往返 / 抖动",&format!("{} / {} ms",sample.ms,sample.jitter));
+                            stats_row(ui,"探测超时 / 切换",&format!("{} / 3 · {} 次",sample.missed,switches));
+                        }else if switches>0 {stats_row(ui,"中继切换",&format!("{switches} 次"));}
                         let delivery=native.and_then(|n|n.delivery);
                         stats_row(ui, "画面通道", path.label_for(delivery));
                         if let Some(d)=delivery {

@@ -169,7 +169,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn install(
-        cc: &eframe::CreationContext<'_>,
+        cc: &dyn HasWindowHandle,
         start_hidden: bool,
         host: Arc<HostState>,
         rt: &tokio::runtime::Handle,

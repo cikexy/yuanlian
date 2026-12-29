@@ -99,6 +99,8 @@ export class Hub {
     this.logger = logger;
     this.hosts = new Map();
     this.controls = new Map();
+    this.probes = new Set();
+    this.probeLimiter = new SlidingWindowLimiter(180, 60_000);
     this.p2p = new Rendezvous();
     this.controlLimiter = new SlidingWindowLimiter(config.controlConnectionsPerMinute, 60_000);
     this.agentLimiter = new SlidingWindowLimiter(config.agentConnectionsPerMinute, 60_000);
@@ -138,7 +140,16 @@ export class Hub {
 
     const ip = this.#clientIp(req);
 
-    if (url.pathname === '/ws/agent') {
+    if (url.pathname === '/ws/probe') {
+      if (!this.#originAllowed(req) || !this.probeLimiter.allow(ip) || this.probes.size >= 512) {
+        rawHttpError(socket, 429, 'Too Many Requests');
+        return;
+      }
+      this.wss.handleUpgrade(req, socket, head, ws => this.#probe(ws, url.searchParams.get('id')));
+      return;
+    }
+
+    if (url.pathname === (this.config.replica ? '/ws/replica' : '/ws/agent')) {
       if (!this.agentLimiter.allow(ip)) {
         rawHttpError(socket, 429, 'Too Many Requests');
         return;
@@ -164,6 +175,7 @@ export class Hub {
   }
 
   close() {
+    for (const ws of this.probes) ws.terminate();
     this.p2p.close();
     clearInterval(this.heartbeatTimer);
     for (const ctrl of this.controls.values()) {
@@ -210,6 +222,52 @@ export class Hub {
     }
     ws.isAlive = false;
     try { ws.ping(); } catch { /* socket is going away */ }
+  }
+
+  // Probes never allocate a controller or reserve the host for authentication.
+  // A ping through the agent socket measures both legs, even during a session.
+  #probe(ws, id) {
+    const host = id === null ? null : this.hosts.get(id);
+    this.probes.add(ws);
+    const timeout = setTimeout(() => ws.terminate(), 4500);
+    let pending = null;
+    let count = 0;
+    const reply = () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      pending = null;
+      if (count === 4) ws.send(Buffer.alloc(16384));
+      else sendJson(ws, { type: 'sample', queued: host?.ws.bufferedAmount ?? 0 });
+    };
+    const pong = data => {
+      if (pending && data.equals(pending)) reply();
+    };
+    ws.on('error', () => ws.terminate());
+    ws.once('close', () => {
+      clearTimeout(timeout);
+      this.probes.delete(ws);
+      host?.ws.off('pong', pong);
+    });
+    if (id !== null && (!host || host.ws.readyState !== WebSocket.OPEN ||
+        host.ws.listenerCount('pong') >= 8)) {
+      ws.close(4004, 'unavailable');
+      return;
+    }
+    host?.ws.on('pong', pong);
+    ws.on('message', (data, binary) => {
+      if (binary || data.length !== 1 || data[0] !== 63 || ++count > 4) {
+        ws.terminate();
+        return;
+      }
+      if (!host) return reply();
+      if (host.ws.readyState !== WebSocket.OPEN) return ws.terminate();
+      pending = crypto.randomBytes(16);
+      host.ws.ping(pending);
+    });
+  }
+
+  #ticket(id) {
+    return crypto.createHmac('sha256', Buffer.from(this.config.clusterKey, 'hex'))
+      .update('yuanlian-replica-v1:' + id).digest('base64url');
   }
 
   // ---------------------------------------------------------------- agent side
@@ -261,7 +319,15 @@ export class Hub {
   }
 
   #registerHost(ws, ip, msg) {
-    const credentials = this.registry.register(
+    const replica = this.config.replica;
+    if (replica && (!isValidHostId(msg.id) || typeof msg.ticket !== 'string'
+      || !/^[A-Za-z0-9_-]{43}$/.test(msg.ticket)
+      || !crypto.timingSafeEqual(Buffer.from(msg.ticket), Buffer.from(this.#ticket(msg.id))))) {
+      sendJson(ws, { type: 'error', code: 'invalid_ticket', message: '备用中继凭据无效，请检查集群配置' });
+      ws.close(4003, 'invalid_ticket');
+      return null;
+    }
+    const credentials = replica ? { id: msg.id, reused: true } : this.registry.register(
       typeof msg.id === 'string' ? msg.id : null,
       typeof msg.secret === 'string' ? msg.secret : null,
     );
@@ -282,7 +348,8 @@ export class Hub {
     };
     this.hosts.set(host.id, host);
 
-    sendJson(ws, { type: 'registered', e2ee: 1, id: host.id, secret: credentials.secret });
+    const ticket = !replica && this.config.clusterKey ? this.#ticket(host.id) : undefined;
+    sendJson(ws, { type: 'registered', e2ee: 1, id: host.id, secret: credentials.secret, ticket, replica });
     this.logger.info?.(`[hub] host online id=${host.id} ip=${ip} platform=${host.platform} reused=${credentials.reused}`);
     return host;
   }
@@ -430,7 +497,7 @@ export class Hub {
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
     ws.on('error', () => { /* close handler cleans up */ });
-    ws.on('close', () => this.#detachController(ctrl));
+    ws.on('close', code => this.#detachController(ctrl, code === 1006 || code === 4011));
     ws.on('message', (data, isBinary) => this.#fromControl(ctrl, data, isBinary));
 
     if (url.searchParams.get('e2ee') !== '1') {
@@ -484,7 +551,7 @@ export class Hub {
     handshake(ctrl, msg, false);
   }
 
-  #detachController(ctrl) {
+  #detachController(ctrl, interrupted) {
     clearTimeout(ctrl.authTimer);
     this.controls.delete(ctrl.id);
     ctrl.disposeP2P?.();
@@ -499,7 +566,7 @@ export class Hub {
       sendJson(host.ws, { type: 'request_cancelled', requestId: ctrl.id });
     } else if (host.controller === ctrl) {
       host.controller = null;
-      sendJson(host.ws, { type: 'peer_disconnected', requestId: ctrl.id });
+      sendJson(host.ws, { type: 'peer_disconnected', requestId: ctrl.id, ...(interrupted ? { interrupted } : {}) });
       this.logger.info?.(`[hub] session end host=${host.id} controller=${ctrl.id}`);
     }
     ctrl.state = 'closed';

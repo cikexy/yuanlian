@@ -66,6 +66,9 @@ impl VideoPath {
 }
 
 pub struct Shared {
+    pub relay:String,
+    pub route_sample:Option<crate::routing::Sample>,
+    pub switches:u32,
     pub repaint: Option<(egui::Context,egui::ViewportId)>,
     pub files: Option<crate::transfer::Endpoint>,
     pub video_path: VideoPath,
@@ -106,6 +109,7 @@ pub struct Shared {
 
 pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
+        relay:String::new(),route_sample:None,switches:0,
         repaint: None,
         files: None,
         video_path: VideoPath::Relay,
@@ -178,6 +182,7 @@ fn update<F: FnOnce(&mut Shared)>(shared: &State, attempt: u64, f: F) {
 /// Everything needed to start one outgoing connection attempt.
 #[derive(Clone)]
 pub struct ConnectRequest {
+    pub routes: crate::routing::Routes,
     pub server: String,
     pub id: String,
     pub password: String,
@@ -197,6 +202,7 @@ pub fn connect(
     let attempt = {
         let mut guard = lock(&shared);
         guard.attempt += 1;
+        guard.switches=0;
         guard.status = Status::Connecting {
             title: "正在连接…".to_string(),
             detail: "正在通过中继联系对方设备".to_string(),
@@ -229,7 +235,7 @@ pub fn connect(
     let worker_focus = focus.clone();
     let shared_clone = shared.clone();
     rt.spawn(async move {
-        run_attempt(
+        run_routes(
             shared_clone,
             attempt,
             request,
@@ -322,6 +328,143 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+struct RouteAttempt {
+    node: usize,
+    resume: Option<zeroize::Zeroizing<String>>,
+    retry: bool,
+    visible: bool,
+}
+
+impl RouteAttempt {
+    fn resume_from(&mut self, channel: &std::sync::OnceLock<Arc<crate::secure::Channel>>) {
+        self.resume = channel
+            .get()
+            .map(|c| zeroize::Zeroizing::new(c.resume_password()));
+        self.retry = self.resume.is_some();
+    }
+}
+
+async fn run_routes(
+    shared: State,
+    attempt: u64,
+    request: ConnectRequest,
+    history: Option<Arc<HistoryStore>>,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    focus: Arc<std::sync::RwLock<u64>>,
+) {
+    let nodes = request.routes.nodes(&request.server);
+    let auto = request.routes.auto();
+    let mut excluded = Vec::new();
+    let mut attempt = attempt;
+    let mut route = RouteAttempt {
+        node: 0,
+        resume: None,
+        retry: false,
+        visible: true,
+    };
+    loop {
+        if rx.is_closed() || lock(&shared).attempt != attempt {
+            return;
+        }
+        let samples = if auto {
+            crate::routing::race(&nodes, Some(&request.id), true).await
+        } else {
+            Vec::new()
+        };
+        let fixed = request.routes.fixed.filter(|n| *n < nodes.len());
+        let best = samples.iter().find(|s| !excluded.contains(&s.node));
+        let Some(node) = fixed
+            .or_else(|| best.map(|s| s.node))
+            .or_else(|| (0..nodes.len()).find(|n| !excluded.contains(n)))
+        else {
+            fail(
+                &shared,
+                attempt,
+                "线路中断",
+                "可用中继均已尝试，请检查网络后重新连接。".into(),
+            );
+            return;
+        };
+        route.node = node;
+        route.retry = false;
+        update(&shared, attempt, |s| {
+            s.relay = nodes[node].clone();
+            s.route_sample = best.cloned();
+            s.status = Status::Connecting {
+                title: if route.resume.is_some() {
+                    "正在切换线路…"
+                } else {
+                    "正在连接…"
+                }
+                .into(),
+                detail: format!("正在联系中继 {}", node + 1),
+            };
+        });
+        // Don't send input queued while the old link was unavailable.
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Command::Disconnect => {
+                    update(&shared, attempt, |s| s.status = Status::Idle);
+                    return;
+                }
+                Command::Visible(v) => route.visible = v,
+                _ => {}
+            }
+        }
+        if rx.is_closed() {
+            return;
+        }
+        run_attempt(
+            shared.clone(),
+            attempt,
+            request.clone(),
+            history.clone(),
+            rx,
+            focus.clone(),
+            &mut route,
+            &nodes,
+        )
+        .await;
+        if !auto || !route.retry || rx.is_closed() || lock(&shared).attempt != attempt {
+            return;
+        }
+        if lock(&shared).status.is_connected() {
+            excluded.clear();
+            update(&shared, attempt, |s| s.switches += 1);
+        }
+        excluded.push(node);
+        if excluded.len() == nodes.len() {
+            fail(
+                &shared,
+                attempt,
+                "线路中断",
+                "没有其他可用中继，请检查网络后重试。".into(),
+            );
+            return;
+        }
+        update(&shared, attempt, |s| {
+            s.status = Status::Connecting {
+                title: "正在切换线路…".into(),
+                detail: "正在重新检测其他中继".into(),
+            };
+            s.frame = None;
+            s.files = None;
+            s.audio_active = false;
+            s.video_path = VideoPath::Relay;
+            s.cipher = None;
+            s.rtt_ms = None;
+            s.video_target = None;
+            s.lan_note = None;
+            s.video_packets = 0;
+            s.video_error = None;
+            // Invalidate callbacks belonging to the previous decoder and direct path.
+            s.attempt += 1;
+            attempt = s.attempt;
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn run_attempt(
     shared: State,
     attempt: u64,
@@ -329,9 +472,13 @@ async fn run_attempt(
     history_store: Option<Arc<HistoryStore>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     focus: Arc<std::sync::RwLock<u64>>,
+    route: &mut RouteAttempt,
+    nodes:&[String],
 ) {
-    let ConnectRequest { server, id, password, sync_clipboard, viewer } = request;
-    let url = match protocol::control_ws_url(&server, &id) {
+    let ConnectRequest { server, routes, id, password: original_password, sync_clipboard, viewer } = request;
+    let password=route.resume.as_deref().unwrap_or(&original_password);
+    let resuming=route.resume.is_some();
+    let url = match protocol::control_ws_url(&nodes[route.node], &id) {
         Ok(url) => format!("{url}&e2ee=1"),
         Err(error) => {
             let detail = format!("中继服务器地址无效：{error}");
@@ -347,8 +494,9 @@ async fn run_attempt(
         };
     });
 
+    route.retry=routes.auto();
     let mut capabilities=tokio::task::spawn_blocking(crate::native::codec::decoders);
-    let ws = match tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)).await {
+    let ws = match tokio::time::timeout(Duration::from_secs(if routes.auto(){4}else{12}), tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)).await {
         Err(_) => {
             let detail = "连接中继服务器超时，请检查网络或服务器地址。".to_string();
             fail(&shared, attempt, "无法建立连接", detail);
@@ -362,6 +510,8 @@ async fn run_attempt(
         Ok(Ok((ws, _))) => ws,
     };
 
+    route.retry=false;
+    if cmd_rx.is_closed() {return;}
     // The user may have cancelled while the handshake was in flight.
     {
         let active = {
@@ -412,7 +562,8 @@ async fn run_attempt(
                     None=>break,
                 }
             };
-            if sink.send(message).await.is_err() {
+            let closing=message.is_close();
+            if sink.send(message).await.is_err() || closing {
                 break;
             }
         }
@@ -441,7 +592,25 @@ async fn run_attempt(
         let msg=json!({"type":"control","action":"video_fallback"});
         let _=out_tx.send(Message::Text(msg.to_string().into()));
     };
-    let mut visible = true;
+    let mut visible=route.visible;
+    let mut last_pong=tokio::time::Instant::now();
+    let mut allow_resume=false;
+    let mut allow_switch=false;
+    let mut monitor=crate::routing::Monitor::default();
+    let (measure_tx,mut measure_rx)=mpsc::channel(1);
+    let _sampler=routes.auto().then(||{
+        let nodes=nodes.to_vec();
+        let id=id.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let results=crate::routing::race(&nodes,Some(&id),false).await;
+                if measure_tx.send(results).await.is_err(){break;}
+            }
+        }))
+    });
+
+    let mut auth_deadline=tokio::time::Instant::now()+Duration::from_secs(6);
     let focus_revision = || *focus.read().unwrap_or_else(|e| e.into_inner());
     let start_clipboard = |revision| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -481,6 +650,7 @@ async fn run_attempt(
                     }
                     Some(Command::Visible(active)) => {
                         visible = active;
+                        route.visible = active;
                         if connected {
                             let msg = json!({"type":"control","action":"visibility","active":active});
                             let _ = out_tx.send(Message::Text(msg.to_string().into()));
@@ -516,9 +686,14 @@ async fn run_attempt(
             }
             incoming = stream.next() => {
                 let Some(incoming) = incoming else {
+                    if allow_resume {
+                        route.resume_from(&channel);
+                        writer.abort();return;
+                    }
+                    route.retry=routes.auto() && !connected && exchange.is_none();
                     finish_closed(&shared, attempt, None, false);
                     drop(out_tx);
-                    let _ = writer.await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500),writer).await;
                     return;
                 };
                 let encrypted=matches!(incoming,Ok(Message::Binary(_)));
@@ -534,10 +709,15 @@ async fn run_attempt(
                 };
                 match incoming {
                     Err(error) => {
+                        if allow_resume {
+                            route.resume_from(&channel);
+                            writer.abort();return;
+                        }
+                        route.retry=routes.auto() && !connected && exchange.is_none();
                         finish_closed(&shared, attempt, None, true);
                         eprintln!("[net] ws error: {error}");
                         drop(out_tx);
-                        let _ = writer.await;
+                        let _ = tokio::time::timeout(Duration::from_millis(500),writer).await;
                         return;
                     }
                     Ok(Message::Binary(bytes)) => {
@@ -630,9 +810,11 @@ async fn run_attempt(
                         if encrypted==signal || (!encrypted && connected && !matches!(kind,"p2p_start"|"p2p_peer"|"error")) {continue;}
                         match kind {
                             "requesting" if exchange.is_none() && !connected => {
+                                auth_deadline=tokio::time::Instant::now()+Duration::from_secs(95);
                                 if value["e2ee"]!=1 {fail(&shared,attempt,"需要升级",crate::secure::UPGRADE.into());return;}
                                 handshake_id=value["requestId"].as_str().unwrap_or("").to_owned();
                                 let mut identity=json!(viewer);
+                                if resuming {identity["routeResume"]=json!(true);}
                                 identity["clipboard"]=json!(sync_clipboard);
                                 identity["videoDatagrams"]=json!(crate::datagram::enabled());
                                 identity["videoCodecs"]=json!(tokio::time::timeout(Duration::from_millis(400), &mut capabilities).await.ok().and_then(|v|v.ok()).unwrap_or(0));
@@ -668,6 +850,7 @@ async fn run_attempt(
                                 update(&shared,attempt,|s|s.cipher=Some(c.cipher));
                                 let _=channel.set(c);
                                 connected = true;
+                                last_pong=tokio::time::Instant::now();
                                 relay_native=crate::native::enabled() && value["nativeVideo"]==true;
                                 if !relay_native || value["p2p"] != true { p2p_host = None; }
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
@@ -699,7 +882,7 @@ async fn run_attempt(
                                 // verified password so next time needs no retyping.
                                 if let Some(store) = &history_store {
                                     store.connected(&host_id, &peer_name, &platform);
-                                    store.remember_password(&host_id, &password);
+                                    if !resuming {store.remember_password(&host_id, password);}
                                 }
                                 update(&shared, attempt, |s| {
                                     s.files = files.as_ref().map(|f| f.0.clone());
@@ -848,7 +1031,12 @@ async fn run_attempt(
                                     });
                                 })));
                             }
+                            "route_ready" if connected=>{
+                                allow_resume=routes.auto();
+                                allow_switch=allow_resume && value["approval"]==false;
+                            }
                             "pong" => {
+                                last_pong=tokio::time::Instant::now();
                                 if let Some(t) = value.get("t").and_then(Value::as_f64) {
                                     let rtt = ((now_ms() - t).max(0.0).round() as u32).min(9999);
                                     update(&shared, attempt, |s| s.rtt_ms = Some(rtt));
@@ -935,6 +1123,11 @@ async fn run_attempt(
                             "error" => {
                                 let code = value.get("code").and_then(Value::as_str).unwrap_or("");
                                 let message = value.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                                if code=="host_offline" && allow_resume {
+                                    route.resume_from(&channel);
+                                    writer.abort();return;
+                                }
+                                route.retry=routes.auto() && code=="host_offline" && !connected && exchange.is_none();
                                 let title = protocol::error_title(code);
                                 let detail = if message.is_empty() {
                                     default_detail_for_code(code).to_string()
@@ -952,15 +1145,43 @@ async fn run_attempt(
                     }
                     Ok(Message::Close(frame)) => {
                         let close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                        if allow_resume && close.as_ref().is_none_or(|(code,_)|matches!(code,1001|1006|1011|1012|1013)) {
+                            route.resume_from(&channel);
+                            writer.abort();return;
+                        }
                         finish_closed(&shared, attempt, close, false);
                         drop(out_tx);
-                        let _ = writer.await;
+                        let _ = tokio::time::timeout(Duration::from_millis(500),writer).await;
                         return;
                     }
                     Ok(_) => {}
                 }
             }
+            _=tokio::time::sleep_until(auth_deadline), if routes.auto() && !connected=>{
+                route.retry=exchange.is_none();
+                fail(&shared,attempt,"连接超时","中继或被控端没有响应".into());
+                writer.abort();return;
+            }
+            Some(samples)=measure_rx.recv(), if routes.auto()=>{
+                let sample=samples.iter().find(|s|s.node==route.node).cloned();
+                update(&shared,attempt,|s|s.route_sample=sample);
+                let transferring=files.as_ref().is_some_and(|f|{let p=f.0.status();p.active || p.pending.is_some()});
+                if !allow_switch || transferring || lock(&shared).video_path.direct(){
+                    monitor=Default::default();
+                }else if monitor.better(route.node,&samples).is_some() {
+                    route.resume_from(&channel);
+                    let _=signal_tx.send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame{
+                        code:4011.into(),reason:"route_change".into()
+                    })));
+                    let _=tokio::time::timeout(Duration::from_millis(500),writer).await;
+                    return;
+                }
+            }
             _ = ping_timer.tick(), if connected => {
+                if allow_resume && last_pong.elapsed()>Duration::from_secs(12) {
+                    route.resume_from(&channel);
+                    writer.abort();return;
+                }
                 let _ = out_tx.send(Message::Text(json!({"type": "ping", "t": now_ms()}).to_string().into()));
             }
         }
@@ -1173,6 +1394,7 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
                 password: password.to_string(),
@@ -1293,6 +1515,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 state.clone(),
                 ConnectRequest {
+                    routes: Default::default(),
                     server: format!("http://{relay}"),
                     id: id.to_owned(),
                     password: "test-only".into(),
@@ -1652,6 +1875,7 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
                 password: "pw".to_string(),
@@ -1696,6 +1920,7 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "222333444".to_string(),
                 password: "pw".to_string(),
@@ -1798,6 +2023,7 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
                 password: "pw".to_string(),
@@ -1918,6 +2144,7 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
                 password: "pw".to_string(),

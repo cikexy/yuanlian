@@ -14,7 +14,7 @@ use crate::input::{self, InputTracker, Mods};
 use crate::keys::code_for_key;
 use crate::protocol;
 
-mod ui;
+pub(crate) mod ui;
 mod session_window;
 use session_window::SessionWindow;
 
@@ -153,6 +153,9 @@ pub struct App {
     ui: WindowUi,
     name_input: String,
     server_input: String,
+    routes: crate::routing::Routes,
+    probe_rx: Option<Receiver<Vec<crate::routing::Sample>>>,
+    probe_samples: Option<Vec<crate::routing::Sample>>,
     monitor_input: Option<usize>,
     quality: u8,
     max_fps: u8,
@@ -214,7 +217,17 @@ impl App {
         host: Arc<HostState>,
         options: Options,
     ) -> Self {
-        let ctx = &cc.egui_ctx;
+        Self::with_window(&cc.egui_ctx, #[cfg(any(windows,target_os="macos"))] cc, rt, host, options)
+    }
+
+    pub(crate) fn with_window(
+        ctx: &egui::Context,
+        #[cfg(windows)] cc: &dyn raw_window_handle::HasWindowHandle,
+        #[cfg(target_os="macos")] cc: &eframe::CreationContext<'_>,
+        rt: tokio::runtime::Handle,
+        host: Arc<HostState>,
+        options: Options,
+    ) -> Self {
         ui::configure_style(ctx);
         match crate::fonts::install(ctx) {
             Some(path) => eprintln!("[ui] loaded CJK font: {path}"),
@@ -243,6 +256,9 @@ impl App {
             ui: WindowUi::new(host),
             name_input: cfg.name.clone(),
             server_input: cfg.server.clone(),
+            routes: cfg.routes.clone(),
+            probe_rx: None,
+            probe_samples:None,
             monitor_input: cfg.monitor,
             quality: cfg.quality,
             max_fps: cfg.max_fps,
@@ -330,6 +346,9 @@ impl App {
     fn load_settings_form(&mut self, cfg: &Config) {
         self.name_input = cfg.name.clone();
         self.server_input = cfg.server.clone();
+        self.routes=cfg.routes.clone();
+        self.probe_samples=None;
+        self.probe_rx=None;
         self.monitor_input = cfg.monitor;
         self.quality = cfg.quality;
         self.max_fps = cfg.max_fps;
@@ -346,6 +365,7 @@ impl App {
     fn save_settings(&mut self) {
         let payload = HostSettings {
             server: self.server_input.clone(),
+            routes: self.routes.clone(),
             name: self.name_input.clone(),
             monitor: self.monitor_input,
             quality: u32::from(self.quality),
@@ -422,6 +442,7 @@ impl App {
         }
         .sanitized();
         let request = control::ConnectRequest {
+            routes: host_cfg.routes,
             server,
             id: id.clone(),
             password,

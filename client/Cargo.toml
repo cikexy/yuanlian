@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -46,10 +46,11 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["wgpu"] }
+egui-winit = { version = "0.31.1", default-features = false }
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
 openh264 = "=0.9.10"
 windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
