@@ -456,19 +456,33 @@ pub async fn serve(
         .control
         .try_send(Message::Text(msg.to_string().into()))?;
     let mut path = timeout(SETUP, attempt.connect(role)).await??;
-    send_video(&mut path, route, |n| state.record_frame(n)).await
+    send_video(&mut path, route, offer.datagrams, |n| state.record_frame(n)).await
 }
 
 async fn send_video(
     path: &mut Path,
     route: &native::Route,
+    datagrams: bool,
     mut record: impl FnMut(usize),
 ) -> Result<()> {
-    let (mut send, _recv) = path.stream.take().unwrap();
+    let (mut send, recv) = path.stream.take().unwrap();
+    let datagrams = datagrams
+        && path
+            .connection
+            .max_datagram_size()
+            .is_some_and(|n| n >= crate::datagram::QUIC_MIN_SIZE);
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
-    send.write_all(&[2]).await?;
+    send.write_all(&[if datagrams { crate::datagram::MODE } else { 2 }])
+        .await?;
     route.send_replace(Some(tx));
     let result = async {
+        if datagrams {
+            let lane = crate::datagram::Lane::Quic(path.connection.clone());
+            return tokio::select! {
+                r=crate::datagram::send(recv,send,lane,&mut rx,record)=>r,
+                _=path.connection.closed()=>bail!("peer left"),
+            };
+        }
         loop {
             let packet = tokio::select! {
                 _=path.connection.closed()=>bail!("peer left"),
@@ -498,8 +512,13 @@ pub async fn receive(
     let role = Role::viewer(serde_json::from_value(certificate)?)?;
     let mut path = timeout(SETUP, attempt.connect(role)).await??;
     let v6 = path.connection.remote_address().is_ipv6();
-    let (_send, recv) = path.stream.take().unwrap();
-    let result = crate::lan::receive_native(recv, None, feedback, |p| show(p, v6)).await;
+    let (send, recv) = path.stream.take().unwrap();
+    let lane = crate::datagram::Lane::Quic(path.connection.clone());
+    let result =
+        crate::lan::receive_native(recv, None, Some((Box::new(send), lane)), feedback, |p| {
+            show(p, v6)
+        })
+        .await;
     path.connection.close(0u8.into(), b"relay");
     result
 }

@@ -5485,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "yuanlian"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5514,6 +5514,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",

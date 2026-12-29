@@ -932,22 +932,18 @@ impl SessionWindow {
                             stats_row(ui,"连接到首帧",&format!("{ms} ms"));
                         }
                         if let Some(n)=native {
-                            let ms=|us:u32|format!("{:.2} ms", us as f32/1000.);
+                            let ms=|us:u32|if us<5 {"<0.01 ms".into()} else {format!("{:.2} ms", us as f32/1000.)};
                             stats_row(ui,"取帧 / 编码",&format!("{} / {}", ms(n.capture_us),ms(n.encode_us)));
                             if let Some(us)=n.read_us {stats_row(ui,"画面包读取",&ms(us));}
                             stats_row(ui,"解码耗时",&ms(n.decode_us));
                         } else {
                             stats_row(ui,"解码耗时",&decode_ms.map(|ms|format!("{ms} ms")).unwrap_or_else(||"—".into()));
                         }
-                        if let Some(fps)=native.and_then(|n|n.input_fps) {
-                            stats_row(ui, "接收 / 显示", &format!("{fps} / {fps_text} fps"));
-                        } else {
-                            stats_row(ui, "显示帧率", &format!("{fps_text} fps"));
-                        }
+                        stats_row(ui,"解码 / 显示",&format!("{:.0} / {fps_text} fps",self.decoded_fps));
                         if let (Some(_), Some((fps, bps))) = (native, video_target) {
                             stats_row(ui, "编码目标", &format!("{fps} fps · {:.1} Mbps", bps as f32 / 1e6));
                         }
-                        stats_row(ui, "带宽占用", &format!("{:.1} Mbps", self.bandwidth_mbps));
+                        stats_row(ui, "有效带宽", &format!("{:.1} Mbps", self.bandwidth_mbps));
                         stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
                         if let Some(cipher)=cipher {
@@ -956,7 +952,12 @@ impl SessionWindow {
                             stats_row(ui, "会话加密", cipher);
                             stats_row(ui, "中继信令", if secure {"WSS"} else {"WS（未加密）"});
                         }
-                        stats_row(ui, "画面通道", path.label());
+                        let delivery=native.and_then(|n|n.delivery);
+                        stats_row(ui, "画面通道", path.label_for(delivery));
+                        if let Some(d)=delivery {
+                            stats_row(ui,"数据报 / 修复",&format!("{} 帧 / {} 帧",d.frames,d.repaired));
+                            if d.fallback {stats_row(ui,"传输回退","已切回可靠传输");}
+                        }
                         stats_row(
                             ui,
                             "本机版本",

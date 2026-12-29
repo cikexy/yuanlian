@@ -1,6 +1,6 @@
 //! One authenticated, video-only LAN stream per approved relay session.
 //! The relay remains the authority for pairing, input, and disconnect.
-use crate::{host_state::HostState, video};
+use crate::{datagram, host_state::HostState, video};
 use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ pub async fn latest(source: &mut Source) -> Result<Arc<Raw>> {
         .ok_or_else(|| anyhow::anyhow!("empty capture"))
 }
 pub struct Host {
+    pub datagrams: bool,
     pub local_ip: IpAddr,
     pub request: String,
     pub control: mpsc::Sender<Message>,
@@ -48,6 +49,8 @@ pub struct Host {
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
+    #[serde(default)]
+    datagrams: bool,
     #[serde(default)]
     native: bool,
     address: SocketAddrV4,
@@ -98,6 +101,13 @@ fn prioritize(preferred: IpAddr, mut nets: Vec<Network>) -> Vec<Network> {
 }
 
 fn networks(preferred: IpAddr) -> Vec<Network> {
+    #[cfg(test)]
+    if std::env::var_os("YUANLIAN_TEST_LAN").is_some() {
+        return vec![Network {
+            ip: Ipv4Addr::LOCALHOST,
+            prefix: 8,
+        }];
+    }
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return vec![];
     };
@@ -202,7 +212,26 @@ impl Host {
             };
             // A verified LAN path wins. Never replace a live LAN stream with QUIC.
             p2p = None;
-            if hardware == 2 && native {
+            if hardware == datagram::MODE && native {
+                let upgraded = timeout(HANDSHAKE, host_udp(&mut socket)).await;
+                match upgraded {
+                    Ok(Ok(Some(lane))) => {
+                        let (tx, mut rx) = mpsc::channel(4);
+                        route.send_replace(Some(tx));
+                        let (r, w) = tokio::io::split(socket);
+                        let result =
+                            datagram::send(r, w, lane, &mut rx, |n| state.record_frame(n)).await;
+                        route.send_replace(None);
+                        if let Err(err) = result {
+                            state.log("info", format!("局域网数据报通道已结束：{err}"));
+                        }
+                        return;
+                    }
+                    Ok(Ok(None)) => {} // The original TLS socket remains usable.
+                    _ => return,
+                }
+            }
+            if matches!(hardware, 2 | datagram::MODE) && native {
                 let mut codec_failed = false;
                 let mut delivered = 0usize;
                 let mut write_timeout = false;
@@ -302,6 +331,7 @@ impl Host {
             PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
         )?;
         let offer = Offer {
+            datagrams: self.datagrams && native,
             native,
             address: addresses.remove(0),
             alternates: addresses,
@@ -317,6 +347,7 @@ impl Host {
         for (net, listener) in listeners {
             let acceptor = acceptor.clone();
             let expected = offer.token;
+            let datagrams = offer.datagrams;
             attempts.push(async move {
                 let (socket, peer) = listener.accept().await?;
                 ensure!(matches!(peer.ip(), IpAddr::V4(ip) if net.contains(ip)));
@@ -326,7 +357,11 @@ impl Host {
                 stream.read_exact(&mut token).await?;
                 ensure!(expected == token);
                 let hardware = stream.read_u8().await?;
-                ensure!(hardware <= 1 || (hardware == 2 && native));
+                ensure!(
+                    hardware <= 1
+                        || (hardware == 2 && native)
+                        || (hardware == datagram::MODE && datagrams)
+                );
                 Ok::<_, anyhow::Error>((stream, hardware))
             });
         }
@@ -412,6 +447,29 @@ async fn connect_on(
     bail!("no verified LAN path")
 }
 
+async fn host_udp(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+) -> Result<Option<datagram::Lane>> {
+    let (tcp, tls) = stream.get_ref();
+    let secret =
+        zeroize::Zeroizing::new(tls.export_keying_material([0; 64], datagram::EXPORTER, None)?);
+    let (local, remote) = (tcp.local_addr()?, tcp.peer_addr()?);
+    let lane = datagram::negotiate(stream, local, remote, &secret, true).await?;
+    if lane.is_some() {
+        stream.write_u8(datagram::MODE).await?;
+        stream.flush().await?;
+    }
+    Ok(lane)
+}
+async fn viewer_udp(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+) -> Result<Option<datagram::Lane>> {
+    let (tcp, tls) = stream.get_ref();
+    let secret =
+        zeroize::Zeroizing::new(tls.export_keying_material([0; 64], datagram::EXPORTER, None)?);
+    let (local, remote) = (tcp.local_addr()?, tcp.peer_addr()?);
+    datagram::negotiate(stream, local, remote, &secret, false).await
+}
 pub async fn receive(
     local: IpAddr,
     value: serde_json::Value,
@@ -424,28 +482,55 @@ pub async fn receive(
     ensure!(!locals.is_empty(), "no local network");
     let decoder = video::decoder();
     let mode = if offer.native && crate::native::enabled() {
-        2
+        if offer.datagrams && datagram::enabled() {
+            datagram::MODE
+        } else {
+            2
+        }
     } else {
         decoder.is_some() as u8
     };
-    let stream = timeout(HANDSHAKE, connect_on(offer, mode, &locals))
+    let mut stream = timeout(HANDSHAKE, connect_on(offer, mode, &locals))
         .await
         .map_err(|_| anyhow::anyhow!("LAN timeout"))??;
-    if mode != 2 {
+    if mode == datagram::MODE
+        && let Some(lane) = timeout(HANDSHAKE, viewer_udp(&mut stream)).await??
+    {
+        let (r, w) = tokio::io::split(stream);
+        return receive_native(
+            r,
+            Some(HANDSHAKE),
+            Some((Box::new(w), lane)),
+            feedback,
+            native_display,
+        )
+        .await;
+    }
+    if mode < 2 {
         return receive_stream(stream, decoder, display).await;
     }
-    receive_native(stream, Some(HANDSHAKE), feedback, native_display).await
+    receive_native(stream, Some(HANDSHAKE), None, feedback, native_display).await
 }
 
 pub(crate) async fn receive_native(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     idle_timeout: Option<Duration>,
+    datagrams: Option<(
+        Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        datagram::Lane,
+    )>,
     feedback: crate::native::Feedback,
     mut native_display: impl FnMut(Arc<crate::native::Picture>),
 ) -> Result<()> {
-    ensure!(timeout(HANDSHAKE, stream.read_u8()).await?? == 2);
+    let mode = timeout(HANDSHAKE, stream.read_u8()).await??;
+    ensure!(mode == 2 || (mode == datagram::MODE && datagrams.is_some()));
     let (input, mut frames) = crate::native::worker(true, feedback);
     let read = async {
+        if mode == datagram::MODE
+            && let Some((writer, lane)) = datagrams
+        {
+            return datagram::receive(stream, writer, lane, &input).await;
+        }
         loop {
             // QUIC keepalives detect a dead path even when a minimized window
             // intentionally pauses capture. TLS/TCP still needs an idle bound.
@@ -569,6 +654,7 @@ mod tests {
         assert!(!b.contains(Ipv4Addr::new(192, 168, 1, 127)));
         let good = SocketAddrV4::new(Ipv4Addr::new(10, 10, 11, 25), 60123);
         let offer = Offer {
+            datagrams: false,
             native: true,
             address: SocketAddrV4::new(b.ip, 60123),
             alternates: vec![SocketAddrV4::new(*good.ip(), 22), good, good],
@@ -626,6 +712,7 @@ mod tests {
     async fn hardware_roundtrip() -> Result<()> {
         let (control, mut rx) = mpsc::channel(1);
         let host = Host {
+            datagrams: false,
             control,
             request: "test".into(),
             local_ip: Ipv4Addr::LOCALHOST.into(),
@@ -686,7 +773,10 @@ mod tests {
         let (mut sender, receiver) = tokio::io::duplex(16);
         sender.write_u8(2).await.unwrap();
         sender.write_u32(u32::MAX).await.unwrap();
-        let result = receive_native(receiver, Some(HANDSHAKE), None, |_| panic!("unexpected frame")).await;
+        let result = receive_native(receiver, Some(HANDSHAKE), None, None, |_| {
+            panic!("unexpected frame")
+        })
+        .await;
         assert!(result.unwrap_err().to_string().contains("oversized"));
     }
 
@@ -695,6 +785,7 @@ mod tests {
     async fn native_tls_roundtrip() -> Result<()> {
         let (control, mut rx) = mpsc::channel(1);
         let host = Host {
+            datagrams: false,
             control,
             request: "local-test".into(),
             local_ip: Ipv4Addr::LOCALHOST.into(),
@@ -709,9 +800,15 @@ mod tests {
         ensure!(mode == 2);
         sender.write_u8(mode).await?;
         let (ready, mut output) = mpsc::channel(1);
-        let reader = tokio::spawn(receive_native(client, Some(HANDSHAKE), None, move |p| {
-            let _ = ready.try_send(p);
-        }));
+        let reader = tokio::spawn(receive_native(
+            client,
+            Some(HANDSHAKE),
+            None,
+            None,
+            move |p| {
+                let _ = ready.try_send(p);
+            },
+        ));
         for seq in 0u32..4 {
             let mut packet = b"YLV2".to_vec();
             for v in [(320 << 16) | 180, 1, seq, 123, 456] {
@@ -738,10 +835,66 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_udp_tls_roundtrip() -> Result<()> {
+        let (control, mut offers) = mpsc::channel(1);
+        let host = Host {
+            datagrams: true,
+            control,
+            request: "raw-test".into(),
+            local_ip: LOOPBACK.ip.into(),
+        };
+        let task = tokio::spawn(async move {
+            let (mut stream, mode) = host.accept(&[LOOPBACK], true).await?;
+            ensure!(mode == datagram::MODE);
+            let lane = host_udp(&mut stream)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no UDP"))?;
+            Ok::<_, anyhow::Error>((stream, lane))
+        });
+        let msg = offers.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+        let offer: Offer = serde_json::from_value(value["offer"].clone())?;
+        assert!(offer.datagrams);
+        let mut client = connect(offer, datagram::MODE).await?;
+        let viewer = timeout(HANDSHAKE, viewer_udp(&mut client)).await??.unwrap();
+        let (server, sender) = task.await??;
+        assert_eq!(client.read_u8().await?, datagram::MODE);
+        let (ar, aw) = tokio::io::split(server);
+        let (br, bw) = tokio::io::split(client);
+        let (input, mut output) = crate::native::queue(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let run = async {
+            let mut frames = datagram::sample_frames();
+            assert_eq!(frames.len(), 8);
+            // Exercise both single and multi-datagram pictures and a large reliable frame.
+            frames[3].resize(12117, 1);
+            frames[5].resize(60000, 2);
+            for (i, frame) in frames.iter().enumerate() {
+                tx.send(frame.clone()).await?;
+                let (packet, _, _, stats) = output.recv().await.unwrap();
+                assert_eq!(&packet, frame);
+                let d = stats.unwrap();
+                assert!(!d.fallback);
+                assert_eq!(d.frames, i as u64 - u64::from(i >= 5));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(HANDSHAKE, async {
+            tokio::select! {
+                r=datagram::send(ar,aw,sender,&mut rx,|_|{})=>r,
+                r=datagram::receive(br,bw,viewer,&input)=>r,
+                r=run=>r,
+            }
+        })
+        .await?
+    }
+
     #[tokio::test]
     async fn verified_alternate_wins_while_primary_stalls() -> Result<()> {
         let (control, mut rx) = mpsc::channel(1);
         let host = Host {
+            datagrams: false,
             local_ip: LOOPBACK.ip.into(),
             control,
             request: "race".into(),
@@ -764,6 +917,7 @@ mod tests {
         for valid in [false, true] {
             let (control, mut rx) = mpsc::channel(1);
             let host = Host {
+                datagrams: false,
                 control,
                 request: "test".into(),
                 local_ip: Ipv4Addr::LOCALHOST.into(),

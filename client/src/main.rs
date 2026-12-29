@@ -23,6 +23,7 @@ mod lan;
 mod macos_desktop;
 mod native;
 mod p2p;
+mod datagram;
 mod protocol;
 mod secure;
 mod ssh;

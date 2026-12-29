@@ -51,7 +51,7 @@ pub struct Settings {
 pub struct Stats {
     pub codec: Codec,
     pub nvdec: bool,
-    pub input_fps: Option<u32>,
+    pub delivery: Option<crate::datagram::Delivery>,
     pub fallback: Option<&'static str>,
     pub software: bool,
     pub openh264: bool,
@@ -327,6 +327,24 @@ impl ParameterSets {
     }
 }
 
+// Only small inter-predicted pictures are eligible for unordered delivery.
+pub fn is_delta(packet: &[u8]) -> bool {
+    if packet.len() <= HEADER || !packet.starts_with(MAGIC) || packet[12..16] == [0; 4] {
+        return false;
+    }
+    let Ok(codec) = Codec::from_backend(u32::from_be_bytes(packet[8..12].try_into().unwrap()))
+    else {
+        return false;
+    };
+    let data = &packet[HEADER..];
+    match codec {
+        Codec::H264 => ParameterSets::default()
+            .inspect(data)
+            .is_ok_and(|u| u.picture && !u.idr && !u.sps && !u.pps),
+        _ => matches!(codec.inspect(data), Ok((true, false))),
+    }
+}
+
 #[cfg(test)]
 fn independent(data: &[u8]) -> bool {
     ParameterSets::default()
@@ -410,8 +428,7 @@ pub struct Decoder {
     codec: Codec,
     nvdec: bool,
     share: bool,
-    rate: Option<(Instant, u32)>,
-    input_fps: Option<u32>,
+
     fallback: Option<&'static str>,
     #[cfg(all(windows, test))]
     simulate_hardware_stall: bool,
@@ -608,8 +625,7 @@ impl Decoder {
             self.close();
             self.recovering = None;
             self.params = ParameterSets::default();
-            self.rate = None;
-            self.input_fps = None;
+
             self.received = 0;
             self.keyframes = 0;
             self.size = (w, h);
@@ -647,14 +663,6 @@ impl Decoder {
                 bail!(reason);
             }
             return Ok(None);
-        }
-        let (since, count) = self.rate.get_or_insert((start, 0));
-        *count = count.saturating_add(1);
-        let elapsed = start.duration_since(*since);
-        if elapsed >= Duration::from_secs(1) {
-            self.input_fps =
-                Some((count.saturating_sub(1) as f32 / elapsed.as_secs_f32()).round() as u32);
-            self.rate = Some((start, 1));
         }
         let data = if codec == Codec::H264 {
             self.params.with_headers(&unit, data)
@@ -734,7 +742,7 @@ impl Decoder {
         }
         self.misses = 0;
         let stats = Stats {
-            input_fps: self.input_fps,
+            delivery: None,
             fallback: self.fallback,
             software: self.software,
             openh264: self.using_openh264(),
@@ -1384,10 +1392,11 @@ impl Pipeline {
 const STARTUP_PACKETS: usize = 32;
 const RUNNING_PACKETS: usize = 8;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
-type Packet = (
+pub(crate) type Packet = (
     Vec<u8>,
     Option<u32>,
     Option<tokio::sync::OwnedSemaphorePermit>,
+    Option<crate::datagram::Delivery>,
 );
 pub struct Input {
     tx: mpsc::Sender<Packet>,
@@ -1422,20 +1431,28 @@ impl Input {
         else {
             return Ok(false);
         };
-        match self.tx.try_send((data.to_vec(), None, Some(permit))) {
+        match self.tx.try_send((data.to_vec(), None, Some(permit), None)) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Closed(_)) => Err("视频解码中断"),
         }
     }
     pub async fn direct(&self, packet: Vec<u8>, elapsed: u32) -> Result<()> {
+        self.deliver(packet, elapsed, None).await
+    }
+    pub async fn deliver(
+        &self,
+        packet: Vec<u8>,
+        elapsed: u32,
+        delivery: Option<crate::datagram::Delivery>,
+    ) -> Result<()> {
         self.tx
-            .send((packet, Some(elapsed), None))
+            .send((packet, Some(elapsed), None, delivery))
             .await
             .map_err(|_| anyhow::anyhow!("decoder stopped"))
     }
 }
-fn queue(size: usize) -> (Input, mpsc::Receiver<Packet>) {
+pub(crate) fn queue(size: usize) -> (Input, mpsc::Receiver<Packet>) {
     let (tx, rx) = mpsc::channel(size);
     (
         Input {
@@ -1458,7 +1475,7 @@ pub fn worker(direct: bool, feedback: Feedback) -> (Input, watch::Receiver<Optio
     tokio::task::spawn_blocking(move || {
         let mut d = Decoder::default();
         let mut downgrade: Option<Instant> = None;
-        while let Some((packet, read, _permit)) = rx.blocking_recv() {
+        while let Some((packet, read, _permit, delivery)) = rx.blocking_recv() {
             if frames.is_closed() {
                 break;
             }
@@ -1472,7 +1489,8 @@ pub fn worker(direct: bool, feedback: Feedback) -> (Input, watch::Receiver<Optio
                 }
             }
             match d.decode(&packet, read) {
-                Ok(Some(p)) => {
+                Ok(Some(mut p)) => {
+                    p.stats.delivery = delivery;
                     if rx.len() < RUNNING_PACKETS / 2 {
                         ready.store(true, Ordering::Release);
                     }

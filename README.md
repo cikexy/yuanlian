@@ -1,5 +1,14 @@
 # 远联
 
+## v0.17.0 低延迟视频传输
+
+两端都升级到 v0.17.0 后，原生视频会自动尝试数据报传输。可沿用 v0.16.0 中继，无需增加中继端口。任一端仍为 v0.16.0 时继续使用原有可靠传输。
+
+- 局域网在已有 TLS 直连内协商端口和密钥，双向探测通过后用 AES-256-GCM 保护的 Raw UDP 发送小的帧间画面。跨网使用 ICE 建立的 QUIC 连接发送 QUIC DATAGRAM。键鼠、声音和文件仍走原有加密通道。
+- 关键帧和超过 35 KiB 的画面走可靠通道。多片画面带一片冗余数据，可恢复丢失的一片。无法及时补齐时请求重发并切回可靠传输。窗口最小化时允许暂停发送。
+- 点击会话信号图标查看画面通道、数据报帧数和修复数。解码和显示帧率现在按同一时间段统计，前者是交给界面的画面数，后者是界面采用的画面数。编码目标是上限，静止画面不必持续刷新。
+- 如需对比原有传输，请在任一端设置 `YUANLIAN_DISABLE_DATAGRAMS=1` 后完全退出远联并重启。
+
 ## v0.16.0 硬件视频与服务器启动兼容性
 
 两端升级到 v0.16.0 后，程序根据控制端的硬解能力和被控端可用的硬件编码器，依次尝试 AV1、HEVC、H.264。点击会话窗口的信号图标可查看实际编码和解码器。中继至少需要 v0.15.0，使用 v0.15.0 客户端时沿用旧视频格式。
@@ -92,7 +101,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.16.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.16.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.16.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.17.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.17.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.17.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -487,10 +496,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.16.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.17.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.16.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.16.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.17.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.17.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -523,11 +532,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.16.0 \
+makensis -V2 -DVERSION=0.17.0 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.16.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.17.0-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -545,7 +554,7 @@ makensis -V2 -DVERSION=0.16.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.16.0 && git push origin v0.16.0
+git tag v0.17.0 && git push origin v0.17.0
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。

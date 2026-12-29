@@ -29,6 +29,8 @@ pub(super) struct SessionWindow {
     pub(super) was_connected: bool,
     pub(super) fullscreen: bool,
     pub(super) fps: f32,
+    pub(super) decoded_fps: f32,
+    fps_generation: u64,
     pub(super) fps_frames: u32,
     pub(super) fps_window_start: Instant,
     pub(super) session_started: Option<Instant>,
@@ -87,6 +89,8 @@ impl SessionWindow {
             fullscreen,
             fps: 0.0,
             fps_frames: 0,
+            decoded_fps: 0.0,
+            fps_generation: 0,
             fps_window_start: Instant::now(),
             session_started: None,
             bandwidth_mbps: 0.0,
@@ -182,6 +186,8 @@ impl SessionWindow {
 
     pub(super) fn reset_metrics(&mut self) {
         self.fps = 0.0;
+        self.decoded_fps = 0.0;
+        self.fps_generation = self.frame_gen_seen;
         self.fps_frames = 0;
         self.fps_window_start = Instant::now();
         self.bandwidth_mbps = 0.0;
@@ -265,6 +271,9 @@ impl SessionWindow {
     pub(super) fn update_fps(&mut self) {
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
+            // Count published and presented frames over the same interval.
+            self.decoded_fps = self.frame_gen_seen.wrapping_sub(self.fps_generation) as f32 / elapsed.as_secs_f32();
+            self.fps_generation = self.frame_gen_seen;
             self.fps = self.fps_frames as f32 / elapsed.as_secs_f32();
             self.fps_frames = 0;
             self.fps_window_start = Instant::now();

@@ -123,22 +123,30 @@ async fn authentication_and_blocked_udp_never_activate_video() -> Result<()> {
 async fn nat_video_decodes_and_releases_route_on_disconnect() -> Result<()> {
     let (mut a, mut b, _fixture) = timeout(SETUP, pair("127.0.0.1", "nat")).await??;
     let (route, mut routes) = tokio::sync::watch::channel(None);
-    let (_, recv) = b.stream.take().unwrap();
+    let (writer, recv) = b.stream.take().unwrap();
+    let lane = crate::datagram::Lane::Quic(b.connection.clone());
     let (tx, mut picture) = mpsc::channel(1);
-    let reader = tokio::spawn(crate::lan::receive_native(recv, None, None, move |frame| {
-        let _ = tx.try_send(frame);
-    }));
-    let sender = tokio::spawn(async move { send_video(&mut a, &route, |_| {}).await });
+    let reader = tokio::spawn(crate::lan::receive_native(
+        recv,
+        None,
+        Some((Box::new(writer), lane)),
+        None,
+        move |frame| {
+            if frame
+                .stats
+                .delivery
+                .is_some_and(|d| d.frames > 0 && !d.fallback)
+            {
+                let _ = tx.try_send(frame);
+            }
+        },
+    ));
+    let sender = tokio::spawn(async move { send_video(&mut a, &route, true, |_| {}).await });
     timeout(SETUP, routes.changed()).await??;
     let queue = routes.borrow_and_update().clone().unwrap();
     // Pause longer than the LAN idle deadline, like a minimized viewer.
     tokio::time::sleep(Duration::from_millis(3300)).await;
-    for seq in 0u32..4 {
-        let mut packet = b"YLV2".to_vec();
-        for word in [(320 << 16) | 180, 1, seq, 123, 456] {
-            packet.extend(word.to_be_bytes());
-        }
-        packet.extend_from_slice(include_bytes!("../testdata/green.h264"));
+    for packet in crate::datagram::sample_frames() {
         queue.send(packet).await?;
     }
     let frame = timeout(SETUP, picture.recv()).await?.unwrap();

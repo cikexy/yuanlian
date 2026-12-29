@@ -198,7 +198,7 @@ pub async fn run_capture(
     };
     report("starting", None);
     #[cfg(test)]
-    if state.config_snapshot().name=="loopback-video-test" {
+    if state.config_snapshot().name=="loopback-video-test" && std::env::var_os("YUANLIAN_TEST_LAN").is_none() {
         // Exercise the encrypted relay only. Do not open a LAN listener.
         let _=tokio::task::spawn_blocking(move || capture_loop(state,tx,stop,monitor_rx,visible,direct,
             crate::native::Pipeline::new(native_rx,relay_native,codecs),report)).await;

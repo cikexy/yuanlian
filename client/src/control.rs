@@ -43,6 +43,18 @@ pub enum VideoPath {
 impl VideoPath {
     pub fn direct(self) -> bool { self != Self::Relay }
 
+    pub fn label_for(self, delivery: Option<crate::datagram::Delivery>) -> &'static str {
+        if delivery.is_some_and(|d| !d.fallback && d.frames>0) {
+            return match self {
+                Self::Lan => "局域网直连（加密 UDP）",
+                Self::Quic4 => "QUIC 数据报 · IPv4",
+                Self::Quic6 => "QUIC 数据报 · IPv6",
+                Self::Relay => self.label(),
+            };
+        }
+        self.label()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Relay => "中继转发（端到端加密）",
@@ -622,6 +634,7 @@ async fn run_attempt(
                                 handshake_id=value["requestId"].as_str().unwrap_or("").to_owned();
                                 let mut identity=json!(viewer);
                                 identity["clipboard"]=json!(sync_clipboard);
+                                identity["videoDatagrams"]=json!(crate::datagram::enabled());
                                 identity["videoCodecs"]=json!(tokio::time::timeout(Duration::from_millis(400), &mut capabilities).await.ok().and_then(|v|v.ok()).unwrap_or(0));
                                 match crate::secure::Exchange::viewer(&id,&handshake_id,identity,&password) {
                                     Ok((x,data))=>{

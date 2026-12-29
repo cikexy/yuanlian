@@ -40,7 +40,8 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             "loopback-video-test"
         } else {
             "loopback-e2ee-test"
-        }.into(),
+        }
+        .into(),
         send_audio: false,
         sync_clipboard: false,
         require_approval: true,
@@ -133,6 +134,28 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             };
             wait(|| codec() == Some(expected)).await;
             eprintln!("Encrypted session received {}", expected.label());
+            let via_udp = || {
+                let s = viewer.lock().unwrap();
+                if s.video_path != control::VideoPath::Lan {
+                    return None;
+                }
+                let stats = s.frame.as_ref()?.native.as_ref()?.stats;
+                Some((stats.codec, stats.delivery?, stats.software))
+            };
+            let test_lan = std::env::var_os("YUANLIAN_TEST_LAN").is_some();
+            if test_lan {
+                wait(|| {
+                    via_udp()
+                        .is_some_and(|(c, d, _)| c == expected && (d.frames >= 30 || d.fallback))
+                })
+                .await;
+                let (_, d, software) = via_udp().unwrap();
+                eprintln!("LAN {} {d:?} software={software}", expected.label());
+                assert!(!d.fallback && d.frames >= 30);
+                if expected != Codec::H264 {
+                    assert!(!software);
+                }
+            }
             if expected != Codec::H264 {
                 handle
                     .tx
@@ -141,6 +164,11 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
                     ))
                     .unwrap();
                 wait(|| codec() == Some(Codec::H264)).await;
+                if test_lan {
+                    wait(|| via_udp().is_some_and(|(c, d, _)| c == Codec::H264 && d.frames >= 35))
+                        .await;
+                    assert!(!via_udp().unwrap().1.fallback);
+                }
                 eprintln!("Switched to H.264 without disconnect");
             }
         }

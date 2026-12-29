@@ -605,6 +605,7 @@ impl Connection {
                         viewer,
                         peer_clipboard,
                         codecs,
+                        pending.exchange.viewer["videoDatagrams"] == true && crate::datagram::enabled(),
                         value["files"] == true,
                         value["nativeVideo"] == true,
                         value["p2p"] == true,
@@ -1082,6 +1083,7 @@ impl Connection {
         viewer: Option<PeerInfo>,
         peer_clipboard: bool,
         codec_mask: u32,
+        datagrams: bool,
         allow_files: bool,
         native_video: bool,
         p2p_enabled: bool,
@@ -1180,6 +1182,7 @@ impl Connection {
             .map(|host| crate::p2p::session(host, channel.token()))
             .unzip();
         let offer = crate::lan::Host {
+            datagrams,
             local_ip: self.local_ip,
             request: request_id.to_owned(),
             control: ctrl_tx.clone(),

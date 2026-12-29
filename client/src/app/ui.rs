@@ -1042,10 +1042,10 @@ impl SessionWindow {
         if let Some(conn) = &self.conn {
             conn.set_foreground(focused);
         }
-        let (status, frame_gen, rtt, audio_active, files) = {
+        let (status, frame_gen, next_frame, rtt, audio_active, files) = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if !closing && guard.repaint.is_none() {guard.repaint=Some((ctx.clone(),ctx.viewport_id()));}
-            (guard.status.clone(), guard.frame_gen, guard.rtt_ms, guard.audio_active, guard.files.clone())
+            (guard.status.clone(), guard.frame_gen, guard.frame.clone(), guard.rtt_ms, guard.audio_active, guard.files.clone())
         };
         let connected = status.is_connected();
 
@@ -1130,11 +1130,7 @@ impl SessionWindow {
 
         if connected {
             if frame_gen != self.frame_gen_seen {
-                let frame = {
-                    let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.frame.clone()
-                };
-                if let Some(frame) = frame {
+                if let Some(frame) = next_frame {
                     self.apply_frame(ctx, frame);
                 }
                 self.frame_gen_seen = frame_gen;
