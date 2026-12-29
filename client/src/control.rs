@@ -1256,6 +1256,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn minimizing_one_window_pauses_only_its_frames() {
+        // A slow handshake or opening the second window can span a heartbeat.
+        // Bound the entire wait and verify the first non-heartbeat in order.
+        async fn expect_visibility(peer: &mut TestPeer, active: bool) {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let msg: Value = serde_json::from_str(&next_text(peer).await).unwrap();
+                    if msg["type"] == "ping" {
+                        assert!(msg["t"].is_number());
+                        continue;
+                    }
+                    assert_eq!(msg, json!({"type":"control","action":"visibility","active":active}));
+                    break;
+                }
+            }).await.expect("timed out waiting for window visibility");
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = listener.local_addr().unwrap();
         let open = |id: &str| {
@@ -1278,18 +1294,15 @@ mod tests {
         let mut peer_a = test_peer(listener.accept().await.unwrap().0).await;
         let paired = Message::Text(json!({"type":"connected"}).to_string().into());
         peer_a.send(paired.clone()).await.unwrap();
-        let _: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
+        let first_ping: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
+        assert_eq!(first_ping["type"], "ping");
         a.set_foreground(false);
         // Switching OS focus leaves an unminimized desktop drawing live frames.
         let frame = crate::host_protocol::build_frame(32, 24, 1, include_bytes!("testdata/sample.jpg"));
         peer_a.send(Message::Binary(frame.clone().into())).await.unwrap();
         wait_until(&first, "visible unfocused desktop", |s| s.frame_gen == 1).await;
         a.tx.send(Command::Visible(false)).unwrap();
-        let pause: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
-        assert_eq!(
-            pause,
-            json!({"type":"control","action":"visibility","active":false})
-        );
+        expect_visibility(&mut peer_a, false).await;
 
         let (second, b) = open("987654321");
         let mut peer_b = test_peer(listener.accept().await.unwrap().0).await;
@@ -1323,8 +1336,7 @@ mod tests {
         .await;
         a.set_foreground(true);
         a.tx.send(Command::Visible(true)).unwrap();
-        let resume: Value = serde_json::from_str(&next_text(&mut peer_a).await).unwrap();
-        assert_eq!(resume["active"], true);
+        expect_visibility(&mut peer_a, true).await;
         peer_a.send(Message::Binary(frame.into())).await.unwrap();
         wait_until(&first, "resumed first session", |s| {
             s.frame_gen > 1 && s.status.is_connected()
