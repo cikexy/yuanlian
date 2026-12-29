@@ -88,7 +88,8 @@ jobs:
       - name: Build Windows x64 client
         run: cargo build --locked --release --manifest-path client/Cargo.toml
       - name: Test Windows startup, GDI, relay selection and encrypted video recovery
-        run: cargo test --locked --release --manifest-path client/Cargo.toml -- windows_startup:: windows_gdi:: routing::tests datagram::tests encrypted_udp_tls_roundtrip
+        run: |
+          cargo test --locked --release --manifest-path client/Cargo.toml -- windows_startup:: windows_gdi:: routing::tests datagram::tests encrypted_udp_tls_roundtrip
       - name: Package portable zip and NSIS installer
         shell: pwsh
         run: |
@@ -118,4 +119,10 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.pkg dist/*.zip dist/*.exe --repo "$GITHUB_REPOSITORY" --generate-notes --title "远联 $GITHUB_REF_NAME"
+        run: |
+          # Publishing a manually verified build can itself trigger a tag push.
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)" == false ]]; then
+            echo "Already published $GITHUB_REF_NAME"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.pkg dist/*.zip dist/*.exe --repo "$GITHUB_REPOSITORY" --generate-notes --title "远联 $GITHUB_REF_NAME"
