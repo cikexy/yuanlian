@@ -44,7 +44,6 @@ fn main() {
                 "d3d11",
                 "opengl32",
                 "dxgi",
-                "mfplat",
                 "mfuuid",
                 "wmcodecdspuuid",
                 "strmiids",

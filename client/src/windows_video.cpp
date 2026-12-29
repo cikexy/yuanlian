@@ -46,7 +46,30 @@ struct Device {
     }
 };
 struct Runtime {
+    // Some Windows Server installations omit Media Foundation. Resolve its
+    // APIs only when opening a codec so startup and the fallback paths work.
+    static FARPROC resolve(const char* name) {
+        static HMODULE const lib=LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return lib ? GetProcAddress(lib,name) : nullptr;
+    }
+#define YL_MF_API(name) decltype(&::name) name=reinterpret_cast<decltype(&::name)>(resolve(#name))
+    YL_MF_API(MFStartup);
+    YL_MF_API(MFShutdown);
+    YL_MF_API(MFCreateMediaType);
+    YL_MF_API(MFCreateSample);
+    YL_MF_API(MFCreateMemoryBuffer);
+    YL_MF_API(MFCreateAlignedMemoryBuffer);
+    YL_MF_API(MFCreateDXGIDeviceManager);
+    YL_MF_API(MFCreateDXGISurfaceBuffer);
+    YL_MF_API(MFTEnumEx);
+#undef YL_MF_API
     bool com=false,mf=false;
+    void startMedia() {
+        REQUIRE(MFStartup && MFShutdown && MFCreateMediaType && MFCreateSample &&
+                MFCreateMemoryBuffer && MFCreateAlignedMemoryBuffer &&
+                MFCreateDXGIDeviceManager && MFCreateDXGISurfaceBuffer && MFTEnumEx);
+        HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
+    }
     ~Runtime(){if(mf) MFShutdown();if(com) CoUninitialize();}
 };
 // AMD and Intel drivers can expose an asynchronous hardware H.264
@@ -64,7 +87,7 @@ struct HardwareMft : Runtime {
         fps=rate;
         HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         com=SUCCEEDED(status);if(status!=RPC_E_CHANGED_MODE) HR(status);
-        HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
+        startMedia();
         UINT token;
         HR(MFCreateDXGIDeviceManager(&token,&manager));
         HR(manager->ResetDevice(device,token));
@@ -493,7 +516,7 @@ struct Decoder : Runtime, Device {
         w=width;h=height;software=cpu;
         HRESULT c=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         com=SUCCEEDED(c);if(c!=RPC_E_CHANGED_MODE) HR(c);
-        HR(MFStartup(MF_VERSION,MFSTARTUP_LITE));mf=true;
+        startMedia();
         if(!software) {
             init(nullptr);
             reader=std::make_shared<Readback>();

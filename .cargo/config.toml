@@ -1,0 +1,4 @@
+# Keep the Windows installer and portable client independent of VC Redist.
+# cc-rs also picks up crt-static for the native video and OpenH264 builds.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
