@@ -332,7 +332,18 @@ impl App {
             );
             ui.add_space(12.0);
         });
-        settings_card(ui, "中继与线路", |ui| self.route_settings(ui));
+        settings_card(ui, "中继与线路", |ui| {
+            self.route_settings(ui);
+            ui.add_space(10.);
+            ui.horizontal(|ui|{
+                ui.label("跨网直连 UDP 端口");
+                ui.add(egui::DragValue::new(&mut self.direct.port));
+                if ui.button("自动").clicked(){self.direct.port=0;}
+            });
+            hint(ui,"0 自动分配，指定 1024–65535 时优先使用该端口，已被占用时自动另选。");
+            ui.checkbox(&mut self.direct.map,"允许通过 UPnP / NAT-PMP / PCP 申请临时 UDP 端口映射");
+            hint(ui,"仅在信任的网络开启。建立跨网连接时可能将本次会话的 UDP 端口暴露到公网，退出时请求释放。");
+        });
 
         // ------------------------------------------------- 安全与连接密码
         settings_card(ui, "安全与连接密码", |ui| {
@@ -361,6 +372,45 @@ impl App {
                 ui.checkbox(&mut self.clear_password, "保存时清除固定密码，恢复随机临时密码");
             }
             hint(ui,"固定密码为 4–64 个字符，仅保存验证信息，不能找回原文。已连接设备的密码由系统凭据库保管。");
+        });
+
+        settings_card(ui,"无人值守与二次验证",|ui|{
+            let cfg=self.ui.host.config_snapshot();
+            let busy={let rt=self.ui.host.runtime.lock().unwrap();rt.connected.is_some()||rt.pending_approval.is_some()};
+            if busy{
+                self.access.seed=Default::default();
+                self.access.verify=Default::default();
+                hint(ui,"请在本机结束协助后调整授权。");
+                return;
+            }
+            ui.add_enabled_ui(cfg.verifier.is_some() || !self.custom_password_input.is_empty(),|ui|{
+                ui.checkbox(&mut self.unattended,"允许已验证设备凭固定密码无人值守连接");
+            });
+            hint(ui,"新设备首次连接仍需本机确认。开启「新连接需要人工确认」会对所有设备要求确认。");
+            ui.add_space(8.);
+            ui.collapsing(if cfg.totp{"动态码已开启 · 管理"}else{"设置动态码（TOTP）"},|ui|{
+                hint(ui,"开启后，每次新连接都要输入验证器的 6 位动态码。密钥保存在本机系统凭据库。请妥善备份，关闭时也需要动态码。");
+                if !cfg.totp && self.access.seed.is_empty() && ui.button("生成绑定密钥").clicked(){
+                    self.access.seed=zeroize::Zeroizing::new(data_encoding::BASE32_NOPAD.encode(&rand::random::<[u8;20]>()));
+                }
+                if cfg.totp || !self.access.seed.is_empty(){
+                    if !cfg.totp{
+                        ui.label("在验证器中手动添加，选择基于时间、SHA-1、30 秒。");
+                        ui.monospace(self.access.seed.as_str());
+                    }
+                    ui.horizontal(|ui|{
+                        ui.add(TextEdit::singleline(&mut *self.access.verify).password(true).char_limit(6).desired_width(100.).hint_text("动态码"));
+                        if ui.button(if cfg.totp{"验证并关闭"}else{"验证并开启"}).clicked(){
+                            match crate::access::enroll(&self.ui.host,&self.access.seed,&self.access.verify){
+                                Ok(())=>{self.access.seed=Default::default();self.ui.toast("设置已生效，下次连接请使用新动态码",false);}
+                                Err(e)=>self.ui.toast(e.to_string(),true)
+                            }
+                            self.access.verify=Default::default();
+                        }
+                        if !cfg.totp && ui.button("取消").clicked(){self.access.seed=Default::default();self.access.verify=Default::default();}
+                    });
+                }
+            });
         });
 
         settings_card(ui,"设备身份",|ui|{
@@ -491,6 +541,13 @@ impl App {
                 "开启后，对方通过密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。",
             );
             ui.add_space(14.0);
+            switch_row(
+                ui,
+                &mut self.lock_on_disconnect,
+                "远程协助结束后锁定本机",
+                "下次连接生效。连接中断也会触发锁屏，重新登录需使用系统凭据。Mac 需允许辅助功能和自动化。",
+            );
+            ui.add_space(14.);
             switch_row(
                 ui,
                 &mut self.allow_input,
@@ -631,6 +688,9 @@ impl App {
         self.monitor_input = defaults.monitor;
         self.allow_input = defaults.allow_input;
         self.require_approval = defaults.require_approval;
+        self.lock_on_disconnect=defaults.lock_on_disconnect;
+        self.direct=defaults.direct;
+        self.unattended=defaults.unattended;
         self.send_audio = defaults.send_audio;
         self.sync_clipboard = defaults.sync_clipboard;
         self.mac_keys = defaults.mac_keys;

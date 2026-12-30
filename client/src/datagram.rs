@@ -174,16 +174,16 @@ fn xor(dst: &mut [u8], src: &[u8]) {
         *a ^= *b;
     }
 }
-async fn transmit(lane: &Lane, id: u64, packet: &[u8]) -> Result<()> {
+async fn transmit(lane: &Lane, id: u64, packet: &[u8], fec: bool) -> Result<()> {
     let count = packet.len().div_ceil(PART);
     let mut parity = [0; PART];
     for (i, chunk) in packet.chunks(PART).enumerate() {
-        if count > 1 {
+        if fec && count > 1 {
             xor(&mut parity, chunk);
         }
         lane.emit(fragment(id, packet.len(), i, chunk)).await?;
     }
-    if count > 1 {
+    if fec && count > 1 {
         lane.emit(fragment(id, packet.len(), count, &parity))
             .await?;
     }
@@ -255,6 +255,8 @@ pub async fn send(
     let mut id = 0u64;
     let mut active = true;
     let mut switched = false;
+    let mut losses = 0;
+    let mut protect_until = Instant::now() + Duration::from_secs(2);
     // Keep monitoring EOF after switching back (including minimized sessions).
     let mut requested = [0u8; 8];
     let mut used = 0;
@@ -301,8 +303,20 @@ pub async fn send(
         let size = frame.len();
         let mut sent = false;
         if active && size <= MAX_DELTA && native::is_delta(&frame) {
+            let fec = match &lane {
+                Lane::Lan(..) => true,
+                Lane::Quic(connection) => {
+                    let now = Instant::now();
+                    let lost = connection.stats().path.lost_packets;
+                    if lost > losses {
+                        protect_until = now + Duration::from_secs(5);
+                        losses = lost;
+                    }
+                    now < protect_until || size >= 8 * PART || id % 4 == 0
+                }
+            };
             sent = matches!(
-                timeout(lane.grace(), transmit(&lane, id, &frame)).await,
+                timeout(lane.grace(), transmit(&lane, id, &frame, fec)).await,
                 Ok(Ok(()))
             );
             if !sent {

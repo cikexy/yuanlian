@@ -1,5 +1,31 @@
 # 远联
 
+## v0.18.1 全通道直连、文件续传与隐私遮罩
+
+两端都要升级到 v0.18.1。点击会话顶部的信号图标，确认「控制通道」显示 P2P 直连（QUIC），「文件通道」显示已就绪。中继仍负责认证和信令。直连建立前或中途断开时，画面、系统声音、键鼠和剪贴板可以通过加密中继继续工作。文件、远程麦克风和多屏预览仅走直连。
+
+- 跨网连接需要 WSS 和开启 P2P_PORT 的中继。仅支持 JPEG 的设备需要v0.18.1 中继才能跨网直连。可在设置中指定首选 UDP 端口，端口被占用时自动选择。路由器映射默认关闭，仅在受信任网络按需开启。
+- 文件传输支持多选、拖入文件夹和两栏间拖拽。点击「共享所选」后，对方只能浏览本次分享的清单。接收前可查看清单。每批最多 4096 项、合计 1 TiB，跳过点号开头的子项，不支持符号链接及重解析点。接收目录默认为「下载 / 远联接收」。完成后核对 SHA-256，不覆盖同名文件。
+- 关闭文件窗口后，同一次远程会话内继续传输。暂停后由发送方点「继续发送」，接收方重新确认。会话断开后，重新连接同一设备并选择原文件或目录，已保存的分块经校验后可复用。请保留接收目录内的 .part 文件。
+- 在「SSH 工具」使用系统 SSH。远端已安装 tmux 时，点击「创建或恢复终端」，断线后再用同一账号、主机和会话名进入。TCP 和 SOCKS5 转发只监听本机 127.0.0.1，需先核对主机指纹并配置密钥或 SSH 代理。
+- 多屏概览和独立预览窗口最多展示 8 屏，只有当前选中的桌面接受键鼠操作。麦克风须由被控方在连接确认时单独勾选，仅对本次直连有效。
+- 固定密码连接默认需本机确认。无人值守须自行开启，且对方设备证书已受信任，人工确认选项优先。可选的 TOTP 使用系统凭据库，启用前请备份绑定密钥。断连锁屏也需要单独开启。
+
+### 隐私与系统确认
+
+- 被控方在允许连接前，可以只为本次协助勾选「本次遮住本机屏幕」。Windows 10 2004 及更新版本的本地桌面用 Ctrl+Alt+F10 结束协助。Mac 点击本机屏幕上的「结束协助并恢复显示」。未开启人工确认时不会自动启用。会话结束后遮罩自动撤下。
+- 这是遮挡旁观视线的本机窗口。系统弹窗、切换桌面、显示器热插拔、其他置顶窗口和不同显卡的采集方式都可能影响效果。先用不含隐私的画面验证两端。Windows RDP 会话及老系统不会显示该选项。Mac 依赖 ScreenCaptureKit，兼容采集可能把遮罩一并传出。
+- Windows 上出现锁屏、UAC 安全桌面或交互桌面不可用时，暂停桌面采集和远程键鼠。回到已解锁的普通桌面后重新选择显示器并重启编码。不会接管登录界面或代替本机确认 UAC，文件和音频不会因此自动停止。如需暂停所有共享，请断开协助。
+
+### 独立 STUN 节点（可选）
+
+先配置 WSS 和主中继的 P2P_PORT。每个独立节点需要可达的公网 UDP 地址，且可向主中继发起 WSS 连接。独立节点只做短期 UDP 地址验证，主中继仍负责信令。请只使用自己管理的节点。
+
+1. 每个节点单独运行 `openssl rand -hex 32` 生成密钥，妥善保存在主中继和对应节点的环境变量中，勿提交到仓库。不要使用设备密码或集群密钥。
+2. 主中继配置 `STUN_NODES`，格式为 `公网IP:端口=密钥`。IPv6 地址需用方括号包裹。多项用逗号分隔，最多 4 项。反向代理需支持 `/ws/stun-node` 的 WebSocket 升级并保留授权头。更新主中继后重启服务。
+3. 备用服务器在 server 目录运行 `npm ci --omit=dev`。设置 `STUN_PRIMARY` 为主中继的 wss 地址，`STUN_ENDPOINT` 为与主中继配置一致的 IP 和端口，`STUN_KEY` 为该节点密钥。只需开放对应 UDP 端口并运行 `node src/stun-node.js`。日志出现 `STUN listener connected` 后，后续新会话即可使用。不要把这些密钥提供给桌面端。
+4. 每种地址族先试主节点，再尝试在线的备用节点或其他 DNS 地址，每族最多 3 个地址。直连只采用已验证的地址和端口。切换网卡时控制端尝试迁移 QUIC 连接。公网地址、NAT 或信令同时失效时仍可能需要重连。
+
 ## v0.18.0 多中继选路与 Windows Server 启动兼容
 
 - 只用一台中继可保留原设置和 v0.16.0 中继，也能使用新的 Windows 界面兼容模式。
@@ -72,8 +98,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 ## 桌面功能
 
 - **局域网配对**。两台电脑都打开「局域网配对」。允许协助且中继在线时，每 3 秒在本地网络广播设备 ID、名称和系统（IPv4 UDP 39741），不广播验证码。选择「配对」后核对设备 ID、输入验证码，仍通过原有中继验证。找不到时可直接输入 ID。请只在可信网络中打开该页。
-- **SSH 工具**。输入已开通 SSH 的主机地址、用户名和端口（默认 22），用系统终端登录并核对指纹。端口映射仅将本机 127.0.0.1 的 TCP 端口转到 SSH 主机的 127.0.0.1 端口，需要已信任的主机和默认密钥或 SSH 代理。映射独立运行，不加载自定义 SSH 配置，收起到托盘后继续，点击「停止」或退出远联后结束。
-- **文件传输**。两端客户端和中继都需升级到 0.11.0 或更新版本。连接后，从会话顶部或被控端的连接提示打开「文件传输」，选择、拖入文件或填写完整路径。每次发送一个普通文件（最大 8 GiB），接收方确认后分块传输，SHA-256 校验通过才写入下载目录下的「远联接收」。不覆盖同名文件，取消或断开会清理未完成的临时文件。文件通过中继传输，中继可读取内容，请使用可信中继和 WSS。
+- 文件与终端的最新操作方式见文首。
 - **Mac 键盘映射**。控制端打开「设置 → Mac 键盘映射」修改 Control、Command、Option、Shift，点击「保存并应用」。任意一端为 Mac 时生效，可恢复自动映射。
 
 - 关闭主窗口时，Windows 自动收起到托盘，macOS 自动收起到菜单栏。远联继续运行，已打开的远程窗口不受影响。要结束程序，请从 Windows 托盘右键菜单或 Mac 菜单栏图标中选择「退出远联」。Windows 登录自启默认关闭，启用后启动到托盘。
@@ -115,7 +140,7 @@ Windows x64 客户端内置 VC++ 运行库，修复缺少 VCRUNTIME140_1.dll 时
 - **双向剪贴板同步（纯文本 + 截图/图片）**：会话期间任意一方复制文本或截图，另一方在本地/远程会话中直接粘贴即可；文本最多 32768 个字符，80 ms 轮询；截图/图片以 `YLI1` 二进制帧（`[4B "YLI1"][u32 BE 宽][u32 BE 高][PNG...]`）经中继双向转发，最长边 ≤ 8192、总像素 ≤ 1677 万、单帧 ≤ 24 MB，700 ms 轮询并用摘要去重。跨 macOS 与 Windows/Linux 自动转换 Cmd/Ctrl；粘贴时先发送剪贴板内容再发粘贴键，被控端等写入成功后才注入按键；写入失败重试并提示。非文本剪贴板中不支持的格式会被忽略。
 - **画质最高 4K / 120 fps**：帧率上限可选 5–120 fps、画面最大宽度可选 640–3840 px，内置「1080p · 60 fps」「4K · 120 fps」「省流」预设；实际帧率取决于 CPU 编码速度、网络带宽与显示器刷新率。
 - **跨平台开机自动启动**：设置页开关即时生效——macOS 注册/注销 `~/Library/LaunchAgents/io.yuanlian.desktop.plist`（LaunchAgent，`launchctl bootstrap` 到当前用户 GUI 域）；Windows 写入/删除当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YuanLian`（安装向导写入同一项）；Linux 写入/删除 XDG 自启动项 `~/.config/autostart/io.yuanlian.desktop.desktop`。程序更新或移动位置后再次打开会自动刷新启动项路径。
-- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.18.0-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.18.0-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.18.0-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
+- **安装包 / 安装形式交付**：Windows 提供 NSIS 中文安装向导 `YuanLian-Setup-0.18.1-x64.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\YuanLian`、开始菜单/可选桌面快捷方式、可选随 Windows 启动、应用卸载项，无需管理员权限；另保留免安装 zip）；macOS 提供拖拽安装 `YuanLian-0.18.1-macos-universal.dmg`（内含 Applications 快捷方式）、安装器 `YuanLian-0.18.1-macos-universal.pkg`（安装到 /Applications）与 app 压缩包；应用图标与 Windows exe 资源（图标、产品名、版本）已内嵌。
 - **更完整的设置页**：单列圆角卡片分组（常规 / 安全与连接密码 / 画面与显示 / 权限与确认 / 声音与剪贴板 / 系统与启动），底部固定「保存并应用」操作栏，新增「填入默认选项」（只重置画质、帧率、权限等选项，保留服务器地址、设备名称与验证码，保存后生效）；不再显示运行日志面板。
 - **可选人工确认**：开启后，对方通过密码验证还需在本机客户端点击「允许」；60 秒未确认自动拒绝。
 - **仅观看模式**：可关闭远程键鼠注入，只允许观看画面。
@@ -510,10 +535,10 @@ bash scripts/build-dist.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/YuanLian-Setup-0.18.0-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
+| `dist/YuanLian-Setup-0.18.1-x64.exe` | Windows x64 中文安装向导（NSIS，每用户安装，无需管理员权限） |
 | `dist/yuanlian-windows-x64.zip` | Windows 免安装压缩包（远联.exe、可选助手安装包和使用说明） |
-| `dist/YuanLian-0.18.0-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
-| `dist/YuanLian-0.18.0-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
+| `dist/YuanLian-0.18.1-macos-universal.dmg` | macOS 拖拽安装磁盘映像（`远联.app` + `Applications` 快捷方式） |
+| `dist/YuanLian-0.18.1-macos-universal.pkg` | macOS 安装器包（安装到 `/Applications`） |
 | `dist/yuanlian-macos-universal.zip` | macOS 通用 app 压缩包 |
 | `dist/远联.app` | 通用二进制（arm64 + x86_64）应用包，含 `AppIcon.icns` |
 | `dist/README.txt` | 使用说明（同 `packaging/README.txt`） |
@@ -546,11 +571,11 @@ mkdir -p dist/yuanlian-windows-x64
 cp client/target/x86_64-pc-windows-gnu/release/yuanlian.exe dist/yuanlian-windows-x64/远联.exe
 cp packaging/README.txt dist/yuanlian-windows-x64/README.txt
 (cd dist && rm -f yuanlian-windows-x64.zip && zip -qr yuanlian-windows-x64.zip yuanlian-windows-x64)
-makensis -V2 -DVERSION=0.18.0 \
+makensis -V2 -DVERSION=0.18.1 \
   -DSOURCE_EXE="$PWD/dist/yuanlian-windows-x64/远联.exe" \
   -DICON_PATH="$PWD/client/assets/AppIcon.ico" \
   -DREADME_PATH="$PWD/packaging/README.txt" \
-  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.18.0-x64.exe" \
+  -DOUT_FILE="$PWD/dist/YuanLian-Setup-0.18.1-x64.exe" \
   scripts/windows-installer.nsi
 ```
 
@@ -568,7 +593,7 @@ makensis -V2 -DVERSION=0.18.0 \
 - 推送 `v*` 标签时自动创建 GitHub Release 并挂上 Windows 安装包/zip 与 macOS DMG/PKG/zip。
 
 ```bash
-git tag v0.18.0 && git push origin v0.18.0
+git tag v0.18.1 && git push origin v0.18.1
 ```
 
 下载后的安装包内均附带 `README.txt`（服务端 Docker 部署、安装步骤、设备列表、记住验证码说明、权限与安全提示）。

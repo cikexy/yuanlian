@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct SessionWindow {
+    pub(super) overview:crate::overview::Windows,
     pub(super) ui: WindowUi,
     rt: tokio::runtime::Handle,
     request: control::ConnectRequest,
@@ -61,6 +62,7 @@ impl SessionWindow {
         screenshot: Option<ScreenshotJob>,
     ) -> Self {
         let mut session = Self {
+            overview:Default::default(),
             ui: WindowUi::new(host),
             rt,
             request,
@@ -114,12 +116,13 @@ impl SessionWindow {
         session
     }
 
-    pub(super) fn retry_from_home(&mut self, password: &str, view_only: bool) {
+    pub(super) fn retry_from_home(&mut self, password: &str, view_only: bool,code:zeroize::Zeroizing<String>) {
         if matches!(
             self.shared.lock().unwrap_or_else(|e| e.into_inner()).status,
             Status::Error { .. }
         ) {
             self.request.password = password.to_owned();
+            self.request.code=code;
             self.view_only = view_only;
             self.reconnect();
         }
@@ -130,13 +133,14 @@ impl SessionWindow {
         self.closed = false;
         self.shared = control::new_state();
         let cfg=self.ui.host.config_snapshot();
-        if cfg.server==self.request.server {self.request.routes=cfg.routes;}
+        if cfg.server==self.request.server {self.request.routes=cfg.routes;self.request.direct=cfg.direct;}
         self.conn = Some(control::connect(
             &self.rt,
             self.shared.clone(),
             self.request.clone(),
             Some(self.ui.host.history.clone()),
         ));
+        self.request.code=Default::default();
         self.minimized = false;
         self.frame_gen_seen = 0;
         self.texture = None;

@@ -3,5 +3,6 @@ services:
   yuanlian:
     environment:
       P2P_PORT: "3478"
+      STUN_NODES: "${STUN_NODES:-}"
     ports:
       - "3478:3478/udp"

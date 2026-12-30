@@ -1,4 +1,4 @@
-//! One approved, video-only QUIC stream. The existing WSS session carries
+//! One approved QUIC session with independent streams. The existing WSS session carries
 //! pairing, ephemeral credentials, relay fallback and the lifetime signal.
 use crate::{host_state::HostState, native};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -32,8 +32,12 @@ const SETUP: Duration = Duration::from_secs(9);
 mod tests;
 
 pub fn domain(url: &str) -> Option<String> {
-    if !native::enabled() || std::env::var_os("YUANLIAN_DISABLE_P2P").is_some() {
+    if std::env::var_os("YUANLIAN_DISABLE_P2P").is_some() {
         return None;
+    }
+    #[cfg(test)]
+    if std::env::var_os("YUANLIAN_TEST_WAN").is_some() && url.starts_with("ws://127.0.0.1:") {
+        return Some("127.0.0.1".into());
     }
     secure_host(url)
 }
@@ -75,6 +79,8 @@ fn allowed(ip: IpAddr) -> bool {
 #[derive(Deserialize)]
 struct Config {
     port: u16,
+    #[serde(default)]
+    nodes: Vec<String>,
     tickets: Tickets,
     #[serde(rename = "bindingKey")]
     binding_key: [u8; 32],
@@ -97,14 +103,22 @@ pub struct Signals {
     v4: Option<oneshot::Sender<SocketAddr>>,
     v6: Option<oneshot::Sender<SocketAddr>>,
 }
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Options {
+    pub port: u16,
+    pub map: bool,
+}
+
 pub struct Attempt {
+    options: Options,
     host: String,
     start: oneshot::Receiver<Config>,
     v4: oneshot::Receiver<SocketAddr>,
     v6: oneshot::Receiver<SocketAddr>,
 }
 
-pub fn session(host: String, token: [u8; 32]) -> (Signals, Attempt) {
+pub fn session(host: String, token: [u8; 32], options: Options) -> (Signals, Attempt) {
     let (start, config) = oneshot::channel();
     let (v4, rx4) = oneshot::channel();
     let (v6, rx6) = oneshot::channel();
@@ -116,6 +130,7 @@ pub fn session(host: String, token: [u8; 32]) -> (Signals, Attempt) {
             v6: Some(v6),
         },
         Attempt {
+            options,
             host,
             start: config,
             v4: rx4,
@@ -277,7 +292,8 @@ async fn nominate(
 
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(1u8.into())
+    t.max_concurrent_bidi_streams(5u8.into())
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
         .max_concurrent_uni_streams(0u8.into())
         .keep_alive_interval(Some(Duration::from_secs(1)))
         .send_window(1024 * 1024)
@@ -298,7 +314,7 @@ impl Role {
             vec![cert.der().clone()],
             PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
         )?;
-        config.migration(false).transport_config(transport());
+        config.migration(true).transport_config(transport());
         Ok((Self::Host(config), cert.der().to_vec()))
     }
     fn viewer(cert: Vec<u8>) -> Result<Self> {
@@ -311,8 +327,43 @@ impl Role {
     }
 }
 
-struct Path {
-    _endpoint: quinn::Endpoint,
+struct Lease(portmapper::Client);
+impl Lease {
+    async fn open(local: SocketAddr, enabled: bool) -> Option<Self> {
+        let IpAddr::V4(ip) = local.ip() else {
+            return None;
+        };
+        if !enabled || !ip.is_private() {
+            return None;
+        }
+        let lease = Self(portmapper::Client::default());
+        let mut external = lease.0.watch_external_address();
+        let _ = timeout(Duration::from_millis(750), lease.0.probe()).await;
+        lease
+            .0
+            .update_local_port(std::num::NonZeroU16::new(local.port())?);
+        // Still use authenticated STUN on the very same socket. A gateway
+        // response alone never grants authority to contact another address.
+        let _ = timeout(Duration::from_millis(600), external.changed()).await;
+        Some(lease)
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.deactivate();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let service = self.0.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(service);
+            });
+        }
+    }
+}
+
+pub(crate) struct Path {
+    lease: Option<Lease>,
+    endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     stream: Option<(quinn::SendStream, quinn::RecvStream)>,
 }
@@ -367,19 +418,73 @@ async fn handshake(
         }
     };
     Ok(Path {
-        _endpoint: endpoint,
+        lease: None,
+        endpoint: endpoint,
         connection,
         stream,
     })
 }
 
+async fn bind_udp(ip: IpAddr, preferred: u16) -> Result<UdpSocket> {
+    if preferred >= 1024
+        && let Ok(s) = UdpSocket::bind((ip, preferred)).await
+    {
+        return Ok(s);
+    }
+    if let Some(port) = std::env::var("YUANLIAN_P2P_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p >= 1024)
+        && let Ok(s) = UdpSocket::bind((ip, port)).await
+    {
+        return Ok(s);
+    }
+    Ok(UdpSocket::bind((ip, 0)).await?)
+}
+
+// Only addresses supplied on the authenticated signaling connection are
+// eligible. Prefer independent listeners over repeated A/AAAA answers.
+fn listeners(primary: &[SocketAddr], nodes: &[String], v4: bool) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    let primary = primary.iter().copied().filter(|a| a.is_ipv4() == v4);
+    for a in primary
+        .clone()
+        .take(1)
+        .chain(
+            nodes
+                .iter()
+                .take(4)
+                .filter_map(|s| s.parse::<SocketAddr>().ok()),
+        )
+        .chain(primary.skip(1))
+    {
+        if a.is_ipv4() == v4
+            && a.port() >= 1024
+            && allowed(a.ip())
+            && !out.contains(&a)
+            && !matches!(a,SocketAddr::V6(ip) if ip.scope_id()!=0)
+        {
+            out.push(a);
+            if out.len() == 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 async fn path(
-    server: SocketAddr,
+    servers: Vec<SocketAddr>,
+    options: Options,
     ticket: &str,
     remote: oneshot::Receiver<SocketAddr>,
     role: Role,
     cfg: &Config,
 ) -> Result<Path> {
+    let server = servers[0];
+    if server.is_ipv4() {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
     let route = UdpSocket::bind(if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -387,13 +492,29 @@ async fn path(
     })
     .await?;
     route.connect(server).await?;
-    let socket = UdpSocket::bind((route.local_addr()?.ip(), 0)).await?;
+    let socket = bind_udp(route.local_addr()?.ip(), options.port).await?;
     drop(route);
-    let mapped = discover(&socket, server, ticket, &cfg.binding_key).await?;
+    let lease = Lease::open(socket.local_addr()?, options.map).await;
+    let mut mapped = None;
+    for (i, addr) in servers.iter().enumerate() {
+        let budget = if i + 1 < servers.len() { 780 } else { 4200 };
+        if let Ok(Ok(found)) = timeout(
+            Duration::from_millis(budget),
+            discover(&socket, *addr, ticket, &cfg.binding_key),
+        )
+        .await
+        {
+            mapped = Some(found);
+            break;
+        }
+    }
+    let mapped = mapped.ok_or_else(|| anyhow!("no authenticated STUN response"))?;
     let peer = remote.await?;
     ensure!(mapped != peer && allowed(peer.ip()) && peer.port() >= 1024);
     nominate(&socket, mapped, peer, cfg, matches!(role, Role::Host(..))).await?;
-    handshake(socket, peer, role, &cfg.token).await
+    let mut result = handshake(socket, peer, role, &cfg.token).await?;
+    result.lease = lease;
+    Ok(result)
 }
 
 impl Attempt {
@@ -410,17 +531,23 @@ impl Attempt {
                         .all(|c| c.is_ascii_hexdigit())
             );
         }
-        let addresses = tokio::net::lookup_host((self.host.as_str(), cfg.port))
-            .await?
-            .filter(|a| allowed(a.ip()))
-            .collect::<Vec<_>>();
+        let addresses = timeout(
+            Duration::from_millis(1200),
+            tokio::net::lookup_host((self.host.as_str(), cfg.port)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|a| a.filter(|a| allowed(a.ip())).collect::<Vec<_>>())
+        .unwrap_or_default();
         let mut race = FuturesUnordered::new();
         for (v4, rx, ticket) in [
             (true, self.v4, &cfg.tickets.v4),
             (false, self.v6, &cfg.tickets.v6),
         ] {
-            if let Some(&addr) = addresses.iter().find(|a| a.is_ipv4() == v4) {
-                race.push(path(addr, ticket, rx, role.clone(), &cfg));
+            let servers = listeners(&addresses, &cfg.nodes, v4);
+            if !servers.is_empty() {
+                race.push(path(servers, self.options, ticket, rx, role.clone(), &cfg));
             }
         }
         while let Some(result) = race.next().await {
@@ -448,6 +575,7 @@ pub async fn serve(
     offer: &crate::lan::Host,
     state: &HostState,
     route: &native::Route,
+    link: &crate::mux::Link,
 ) -> Result<()> {
     let (role, certificate) = Role::host()?;
     let msg =
@@ -455,8 +583,66 @@ pub async fn serve(
     offer
         .control
         .try_send(Message::Text(msg.to_string().into()))?;
-    let mut path = timeout(SETUP, attempt.connect(role)).await??;
-    send_video(&mut path, route, offer.datagrams, |n| state.record_frame(n)).await
+    let path = timeout(SETUP, attempt.connect(role)).await??;
+    host_session(path, route, offer.datagrams, state, link).await
+}
+
+pub(crate) async fn lan_upgrade(
+    io: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    local: IpAddr,
+    mut remote: SocketAddr,
+    host: bool,
+    token: [u8; 32],
+) -> Result<Path> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = bind_udp(local, 0).await?;
+    io.write_u16(socket.local_addr()?.port()).await?;
+    io.flush().await?;
+    remote.set_port(io.read_u16().await?);
+    ensure!(remote.port() >= 1024);
+    let role = if host {
+        let (role, cert) = Role::host()?;
+        io.write_u16(cert.len() as u16).await?;
+        io.write_all(&cert).await?;
+        io.flush().await?;
+        role
+    } else {
+        let len = io.read_u16().await? as usize;
+        ensure!((128..=2048).contains(&len));
+        let mut cert = vec![0; len];
+        io.read_exact(&mut cert).await?;
+        Role::viewer(cert)?
+    };
+    let mut path = handshake(socket, remote, role, &token).await?;
+    if !host {
+        let (mut tx, rx) = path.connection.open_bi().await?;
+        tx.write_all(&token).await?;
+        path.stream = Some((tx, rx));
+    }
+    Ok(path)
+}
+
+pub(crate) async fn host_session(
+    mut path: Path,
+    route: &native::Route,
+    datagrams: bool,
+    state: &HostState,
+    link: &crate::mux::Link,
+) -> Result<()> {
+    let conn = path.connection.clone();
+    let result = tokio::select! {
+        r=link.run(conn.clone(),true)=>r,
+        r=async{
+            let result=send_video(&mut path,route,datagrams,|n|state.record_frame(n)).await;
+            // A codec fallback must not tear down a file transfer. JPEG
+            // continues on its own reliable stream through the session pump.
+            if link.live(){conn.closed().await;}
+            result
+        }=>r,
+    };
+    route.send_replace(None);
+    conn.close(0u8.into(), b"done");
+    result
 }
 
 async fn send_video(
@@ -499,7 +685,6 @@ async fn send_video(
     }
     .await;
     route.send_replace(None);
-    path.connection.close(0u8.into(), b"relay");
     result
 }
 
@@ -507,18 +692,75 @@ pub async fn receive(
     attempt: Attempt,
     certificate: Value,
     feedback: native::Feedback,
+    link: &crate::mux::Link,
     mut show: impl FnMut(Arc<native::Picture>, bool),
 ) -> Result<()> {
     let role = Role::viewer(serde_json::from_value(certificate)?)?;
-    let mut path = timeout(SETUP, attempt.connect(role)).await??;
+    let path = timeout(SETUP, attempt.connect(role)).await??;
     let v6 = path.connection.remote_address().is_ipv6();
+    viewer_session(path, link, feedback, |p| show(p, v6)).await
+}
+
+async fn move_client(endpoint: &quinn::Endpoint, peer: IpAddr, source: IpAddr) -> Result<bool> {
+    let current = endpoint.local_addr()?;
+    if current.ip() == source || source.is_unspecified() || source.is_ipv4() != peer.is_ipv4() {
+        return Ok(false);
+    }
+    // A previously authenticated private address must remain on the local
+    // subnet. Don't forward LAN traffic to the default internet route.
+    if !allowed(peer) && !crate::lan::same_lan(source, peer) {
+        return Ok(false);
+    }
+    let socket = bind_udp(source, current.port()).await?;
+    endpoint.rebind(socket.into_std()?)?;
+    Ok(true)
+}
+
+// Only QUIC clients can start active migration. Keep the authenticated
+// connection (including stream offsets) when the OS picks a new source IP.
+// No probes leave this socket. connect() on UDP only performs a route lookup.
+async fn watch_route(endpoint: &quinn::Endpoint, connection: &quinn::Connection) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let peer = connection.remote_address();
+        let any = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let Ok(probe) = UdpSocket::bind(any).await else {
+            continue;
+        };
+        if probe.connect(peer).await.is_err() {
+            continue;
+        }
+        let Ok(addr) = probe.local_addr() else {
+            continue;
+        };
+        let _ = move_client(endpoint, peer.ip(), addr.ip()).await;
+    }
+}
+
+pub(crate) async fn viewer_session(
+    mut path: Path,
+    link: &crate::mux::Link,
+    feedback: native::Feedback,
+    show: impl FnMut(Arc<native::Picture>),
+) -> Result<()> {
     let (send, recv) = path.stream.take().unwrap();
     let lane = crate::datagram::Lane::Quic(path.connection.clone());
-    let result =
-        crate::lan::receive_native(recv, None, Some((Box::new(send), lane)), feedback, |p| {
-            show(p, v6)
-        })
-        .await;
-    path.connection.close(0u8.into(), b"relay");
+    let conn = path.connection.clone();
+    let result = tokio::select! {
+        _=watch_route(&path.endpoint,&conn)=>bail!("route watcher stopped"),
+        r=link.run(conn.clone(),false)=>r,
+        r=async{
+            let result=crate::lan::receive_native(recv,None,Some((Box::new(send),lane)),feedback,show).await;
+            if link.live(){conn.closed().await;}
+            result
+        }=>r,
+    };
+    conn.close(0u8.into(), b"done");
     result
 }

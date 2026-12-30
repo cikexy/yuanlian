@@ -30,6 +30,12 @@ jobs:
         run: cd client && cargo test --locked encrypted_relay_end_to_end -- --ignored --test-threads=1
       - name: Test ICE and QUIC on loopback and simulated NAT
         run: cd client && cargo test --locked p2p::tests -- --ignored
+      - name: Verify no relay payload after direct connection
+        working-directory: client
+        run: |
+          YUANLIAN_TEST_LAN=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
+          YUANLIAN_TEST_WAN=1 YUANLIAN_DISABLE_NATIVE_VIDEO=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
+          YUANLIAN_TEST_STUN=1 YUANLIAN_TEST_WAN=1 YUANLIAN_DISABLE_NATIVE_VIDEO=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
       - name: Docker build relay server
         run: docker build -t yuanlian-server:ci ./server
 

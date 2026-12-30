@@ -1,5 +1,4 @@
-//! One authenticated, video-only LAN stream per approved relay session.
-//! The relay remains the authority for pairing, input, and disconnect.
+//! Upgrade an authenticated LAN rendezvous to QUIC, retaining legacy video support.
 use crate::{datagram, host_state::HostState, video};
 use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -49,6 +48,8 @@ pub struct Host {
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
+    #[serde(default)]
+    mux: bool,
     #[serde(default)]
     datagrams: bool,
     #[serde(default)]
@@ -102,6 +103,10 @@ fn prioritize(preferred: IpAddr, mut nets: Vec<Network>) -> Vec<Network> {
 
 fn networks(preferred: IpAddr) -> Vec<Network> {
     #[cfg(test)]
+    if std::env::var_os("YUANLIAN_TEST_WAN").is_some() {
+        return Vec::new();
+    }
+    #[cfg(test)]
     if std::env::var_os("YUANLIAN_TEST_LAN").is_some() {
         return vec![Network {
             ip: Ipv4Addr::LOCALHOST,
@@ -123,6 +128,17 @@ fn networks(preferred: IpAddr) -> Vec<Network> {
         })
         .collect();
     prioritize(preferred, nets)
+}
+
+pub(crate) fn same_lan(local: IpAddr, peer: IpAddr) -> bool {
+    let (IpAddr::V4(local), IpAddr::V4(peer)) = (local, peer) else {
+        return false;
+    };
+    local.is_private()
+        && peer.is_private()
+        && networks(local.into())
+            .iter()
+            .any(|n| n.ip == local && n.contains(peer))
 }
 
 fn paths(offer: &Offer, nets: &[Network]) -> Vec<(Ipv4Addr, SocketAddrV4)> {
@@ -159,11 +175,12 @@ impl Host {
         state: Arc<HostState>,
         route: crate::native::Route,
         p2p: Option<crate::p2p::Attempt>,
+        link: crate::mux::Link,
     ) {
         let locals = networks(self.local_ip);
         let mut p2p = p2p;
         let fallback = |attempt| async {
-            if let Err(error) = crate::p2p::serve(attempt, &self, &state, &route).await {
+            if let Err(error) = crate::p2p::serve(attempt, &self, &state, &route, &link).await {
                 state.log(
                     "info",
                     format!("P2P 画面通道未建立或已断开，使用中继：{error}"),
@@ -180,6 +197,7 @@ impl Host {
         let mut allow_hardware = true;
         let mut native = crate::native::enabled();
         let mut reconnects = 0;
+        let mut mux = true;
         // Refresh the offer after a resolution change. Never loop on a broken
         // device or network. No subscriber during setup means JPEG via relay.
         for _ in 0..8 {
@@ -189,7 +207,7 @@ impl Host {
                 } else {
                     HANDSHAKE
                 },
-                self.accept(&locals, native),
+                self.accept_mode(&locals, native, mux),
             )
             .await
             {
@@ -210,6 +228,29 @@ impl Host {
                     return;
                 }
             };
+            if hardware == 4 {
+                let (tcp, tls) = socket.get_ref();
+                let (Ok(addr), Ok(peer), Ok(token)) = (
+                    tcp.local_addr(),
+                    tcp.peer_addr(),
+                    tls.export_keying_material([0; 32], b"EXPORTER-Yuanlian-QUIC-v1", None),
+                ) else {
+                    return;
+                };
+                let upgrade = crate::p2p::lan_upgrade(&mut socket, addr.ip(), peer, true, token);
+                if let Ok(Ok(path)) = timeout(Duration::from_millis(1250), upgrade).await {
+                    drop(socket);
+                    let _ =
+                        crate::p2p::host_session(path, &route, self.datagrams, &state, &link).await;
+                    if reconnects >= 2 {
+                        return;
+                    }
+                    reconnects += 1;
+                } else {
+                    mux = false;
+                }
+                continue;
+            }
             // A verified LAN path wins. Never replace a live LAN stream with QUIC.
             p2p = None;
             if hardware == datagram::MODE && native {
@@ -299,10 +340,19 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
     async fn accept(
         &self,
         locals: &[Network],
         native: bool,
+    ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, u8)> {
+        self.accept_mode(locals, native, true).await
+    }
+    async fn accept_mode(
+        &self,
+        locals: &[Network],
+        native: bool,
+        mux: bool,
     ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, u8)> {
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
@@ -331,6 +381,7 @@ impl Host {
             PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
         )?;
         let offer = Offer {
+            mux: mux && std::env::var_os("YUANLIAN_DISABLE_P2P").is_none(),
             datagrams: self.datagrams && native,
             native,
             address: addresses.remove(0),
@@ -359,6 +410,7 @@ impl Host {
                 let hardware = stream.read_u8().await?;
                 ensure!(
                     hardware <= 1
+                        || (hardware == 4 && mux)
                         || (hardware == 2 && native)
                         || (hardware == datagram::MODE && datagrams)
                 );
@@ -473,6 +525,7 @@ async fn viewer_udp(
 pub async fn receive(
     local: IpAddr,
     value: serde_json::Value,
+    link: &crate::mux::Link,
     feedback: crate::native::Feedback,
     display: impl FnMut(video::Decoded),
     native_display: impl FnMut(Arc<crate::native::Picture>),
@@ -481,7 +534,9 @@ pub async fn receive(
     let locals = networks(local);
     ensure!(!locals.is_empty(), "no local network");
     let decoder = video::decoder();
-    let mode = if offer.native && crate::native::enabled() {
+    let mode = if offer.mux && std::env::var_os("YUANLIAN_DISABLE_P2P").is_none() {
+        4
+    } else if offer.native && crate::native::enabled() {
         if offer.datagrams && datagram::enabled() {
             datagram::MODE
         } else {
@@ -493,6 +548,21 @@ pub async fn receive(
     let mut stream = timeout(HANDSHAKE, connect_on(offer, mode, &locals))
         .await
         .map_err(|_| anyhow::anyhow!("LAN timeout"))??;
+    if mode == 4 {
+        let (tcp, tls) = stream.get_ref();
+        let (addr, peer, token) = (
+            tcp.local_addr()?,
+            tcp.peer_addr()?,
+            tls.export_keying_material([0; 32], b"EXPORTER-Yuanlian-QUIC-v1", None)?,
+        );
+        let path = timeout(
+            HANDSHAKE,
+            crate::p2p::lan_upgrade(&mut stream, addr.ip(), peer, false, token),
+        )
+        .await??;
+        drop(stream);
+        return crate::p2p::viewer_session(path, link, feedback, native_display).await;
+    }
     if mode == datagram::MODE
         && let Some(lane) = timeout(HANDSHAKE, viewer_udp(&mut stream)).await??
     {
@@ -654,6 +724,7 @@ mod tests {
         assert!(!b.contains(Ipv4Addr::new(192, 168, 1, 127)));
         let good = SocketAddrV4::new(Ipv4Addr::new(10, 10, 11, 25), 60123);
         let offer = Offer {
+            mux: std::env::var_os("YUANLIAN_DISABLE_P2P").is_none(),
             datagrams: false,
             native: true,
             address: SocketAddrV4::new(b.ip, 60123),

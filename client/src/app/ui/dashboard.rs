@@ -183,11 +183,25 @@ impl App {
                 ui.add_space(16.0);
                 card(ui, |ui| {
                     ui.label(title("连接同一局域网的设备", 19.0));
-                    ui.label(RichText::new("输入对方的设备 ID 和验证码。通过中继验证后，远联会自动尝试直传画面，无法直连时继续使用中继。").color(MUTED));
+                    ui.label(RichText::new("输入对方的设备 ID 和验证码。认证后优先使用 P2P，连接失败时文件传输暂停。").color(MUTED));
                     ui.add_space(12.0);
                     self.partner_device(ui, ctx);
                 });
                 ui.add_space(16.0);
+                card(ui,|ui|{
+                    ui.label(title("局域网唤醒",18.));
+                    ui.label(RichText::new("目标网卡需支持并启用 Wake-on-LAN。只在本地网络发送唤醒包。").color(MUTED));
+                    ui.horizontal(|ui|{
+                        ui.add(TextEdit::singleline(&mut self.access.mac).char_limit(17).hint_text("网卡地址 02:11:22:33:44:55").desired_width(260.));
+                        if small_secondary(ui,"发送唤醒包").clicked(){
+                            match crate::access::wake(&self.access.mac){
+                                Ok(())=>self.ui.toast("已发送，设备上线后可连接",false),
+                                Err(e)=>self.ui.toast(e.to_string(),true)
+                            }
+                        }
+                    });
+                });
+                ui.add_space(16.);
                 ui.label(title("当前连接", 18.0));
                 let mut count = 0;
                 for window in &self.windows {
@@ -404,6 +418,7 @@ impl App {
                 if link_button(ui, "观看模式").clicked() {
                     self.begin_connect_with(ctx, true);
                 }
+                ui.add(TextEdit::singleline(&mut *self.access.code).password(true).char_limit(6).hint_text("动态码（可选）").desired_width(112.));
             });
         });
         ui.add_space(5.0);
@@ -438,6 +453,7 @@ impl App {
                 None,
             );
             if resp.changed() {
+                self.access.code=Default::default();
                 self.form_error = None;
 
                 let mut raw = self.device_id.clone();
@@ -675,6 +691,10 @@ impl WindowUi {
         let remaining = APPROVAL_TIMEOUT_SECS.saturating_sub(elapsed);
         let request_id = pending.request_id.clone();
         let mut decision: Option<bool> = None;
+        let shield=Id::new(("curtain",&request_id));
+        let mut curtain=ui.data(|d|d.get_temp::<bool>(shield).unwrap_or(false));
+        let key=Id::new(("mic",&request_id));
+        let mut microphone=ui.data(|d|d.get_temp::<bool>(key).unwrap_or(false));
         ribbon(
             ui,
             Color32::from_rgba_unmultiplied(251, 191, 36, 18),
@@ -702,6 +722,15 @@ impl WindowUi {
                             )
                             .wrap(),
                         );
+                        #[cfg(windows)]
+                        let supported=crate::windows_startup::supports_curtain();
+                        #[cfg(not(windows))]
+                        let supported=cfg!(target_os="macos");
+                        if supported {
+                            let note=if cfg!(windows){"本次遮住本机屏幕 · Ctrl+Alt+F10 结束协助"}else{"本次遮住本机屏幕 · 点击本机按钮结束协助"};
+                            if ui.checkbox(&mut curtain,note).changed(){ui.data_mut(|d|d.insert_temp(shield,curtain));}
+                        }
+                        if ui.checkbox(&mut microphone,"仅本次直连共享麦克风").changed(){ui.data_mut(|d|d.insert_temp(key,microphone));}
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small_primary(ui, "允许").clicked() {
@@ -716,7 +745,7 @@ impl WindowUi {
             },
         );
         if let Some(allow) = decision {
-            match host_ops::approve(&self.host, &request_id, allow) {
+            match host_ops::approve(&self.host, &request_id, allow,microphone,curtain) {
                 Ok(()) => self.toast(
                     if allow {
                         "已允许对方控制本机"
@@ -742,7 +771,7 @@ impl App {
         let audio_mode = if cfg.send_audio {
             "共享系统声音"
         } else {
-            "不共享声音"
+            "不共享系统声音"
         };
         let clipboard_mode = if cfg.sync_clipboard {
             "同步剪贴板"
@@ -793,6 +822,9 @@ impl App {
                         }
                     });
                 });
+                if connected.microphone && small_secondary(ui,"停止本次麦克风共享").clicked(){
+                    let _=self.ui.host.host_tx.try_send(crate::host_state::HostCommand::StopMicrophone);
+                }
                 if rt.files.is_some() && small_secondary(ui, "文件传输").clicked() {
                     self.ui.files_open = true;
                 }

@@ -14,7 +14,7 @@ mod session;
 mod session_bar;
 mod settings;
 mod ssh_tools;
-mod files;
+pub(super) mod files;
 
 use crate::control::Status as ControlStatus;
 use crate::host_config::Config;
@@ -1015,7 +1015,7 @@ impl App {
             HomeTab::Devices => self.ui_devices_tab(ctx, &rt, &cfg),
             HomeTab::Settings => self.ui_settings_tab(ctx, &rt, &cfg),
         }
-        self.ui.ui_files(ctx, rt.files.as_ref(), true);
+        self.ui.ui_files(ctx, rt.files.as_ref(), true, rt.connected.as_ref().and_then(|c|c.viewer.as_ref()).map(|v|v.name.as_str()).unwrap_or("远端设备"));
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
         // winit positions the native IME popup in unscaled window coordinates.
@@ -1147,7 +1147,7 @@ impl SessionWindow {
             self.update_fps();
             self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
-                let input_blocked = closing || !focused || host_pending
+                let input_blocked = closing || !focused || host_pending || self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused
                     || self.ui.files_open || files.as_ref().is_some_and(|f| f.status().pending.is_some())
                     || self.view_only
                     || self.show_control_center
@@ -1202,7 +1202,15 @@ impl SessionWindow {
         }
 
         self.ui_session(ctx, &status, rtt, audio_active, &host_rt, &host_cfg);
-        self.ui.ui_files(ctx, files.as_ref().filter(|_| connected && !closing), !self.view_only);
+        let (count,screens,live)={
+            let s=self.shared.lock().unwrap();
+            (s.monitor_count,s.screens.clone(),!s.desktop_paused && s.link.as_ref().is_some_and(|l|l.live()))
+        };
+        if !connected || closing || !live{self.overview.active=false;}
+        if let Some(active)=self.overview.draw(ctx,count,screens){
+            self.send_host_control("overview",Some(if active{"on"}else{"off"}));
+        }
+        self.ui.ui_files(ctx, files.as_ref().filter(|_| connected && !closing), !self.view_only,match &status{ControlStatus::Connected{peer_name,..}=>peer_name,_=>"远端设备"});
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
 

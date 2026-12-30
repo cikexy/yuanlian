@@ -66,6 +66,7 @@ impl VideoPath {
 }
 
 pub struct Shared {
+    pub link:Option<crate::mux::Link>,
     pub relay:String,
     pub route_sample:Option<crate::routing::Sample>,
     pub switches:u32,
@@ -97,10 +98,13 @@ pub struct Shared {
     pub recv_bytes: u64,
     pub video_packets: u64,
     pub video_error: Option<String>,
+    pub desktop_paused: bool,
     /// Time spent decoding the latest displayed video frame, in milliseconds.
     pub frame_latency_ms: Option<u32>,
     /// Zero-based index of the display currently shared by the host.
     pub monitor_index: u32,
+    pub monitor_count:u32,
+    pub screens:crate::overview::Screens,
     /// Temporary capture-quality preset chosen in 控制中心 ("auto" by default).
     pub quality_preset: String,
     /// One-shot status message from the host (shown as a toast by the UI).
@@ -111,6 +115,7 @@ pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
         relay:String::new(),route_sample:None,switches:0,
         repaint: None,
+        link:None,
         files: None,
         video_path: VideoPath::Relay,
         lan_note: None,
@@ -132,8 +137,11 @@ pub fn new_state() -> State {
         recv_bytes: 0,
         video_packets: 0,
         video_error: None,
+        desktop_paused:false,
         frame_latency_ms: None,
         monitor_index: 0,
+        monitor_count:1,
+        screens:Default::default(),
         quality_preset: "auto".to_string(),
         session_notice: None,
     }))
@@ -182,6 +190,8 @@ fn update<F: FnOnce(&mut Shared)>(shared: &State, attempt: u64, f: F) {
 /// Everything needed to start one outgoing connection attempt.
 #[derive(Clone)]
 pub struct ConnectRequest {
+    pub direct:crate::p2p::Options,
+    pub code:zeroize::Zeroizing<String>,
     pub routes: crate::routing::Routes,
     pub server: String,
     pub id: String,
@@ -225,6 +235,7 @@ pub fn connect(
         guard.host_version = None;
         guard.video_target = None;
         guard.video_error = None;
+        guard.desktop_paused=false;
         guard.frame_latency_ms = None;
         guard.monitor_index = 0;
         guard.quality_preset = "auto".to_string();
@@ -451,6 +462,7 @@ async fn run_routes(
             s.files = None;
             s.audio_active = false;
             s.video_path = VideoPath::Relay;
+            s.desktop_paused=false;
             s.cipher = None;
             s.rtt_ms = None;
             s.video_target = None;
@@ -475,7 +487,7 @@ async fn run_attempt(
     route: &mut RouteAttempt,
     nodes:&[String],
 ) {
-    let ConnectRequest { server, routes, id, password: original_password, sync_clipboard, viewer } = request;
+    let ConnectRequest { direct:direct_options,code,server, routes, id, password: original_password, sync_clipboard, viewer } = request;
     let password=route.resume.as_deref().unwrap_or(&original_password);
     let resuming=route.resume.is_some();
     let url = match protocol::control_ws_url(&nodes[route.node], &id) {
@@ -546,6 +558,8 @@ async fn run_attempt(
     let (signal_tx,mut signal_rx)=mpsc::unbounded_channel::<Message>();
     let mut exchange:Option<crate::secure::Exchange>=None;
     let channel=Arc::new(std::sync::OnceLock::<Arc<crate::secure::Channel>>::new());
+    let (link,mut direct_rx)=crate::mux::Link::new();
+    let router=link.clone();
     let encryption=channel.clone();
     let writer = tokio::spawn(async move {
         loop {
@@ -556,6 +570,7 @@ async fn run_attempt(
                     Some(close @ Message::Close(_))=>close,
                     Some(msg)=>{
                         let Some(c)=encryption.get() else {break};
+                        let Some(msg)=router.route(msg).await else {continue};
                         let Ok(wire)=c.seal(msg) else {break};
                         wire
                     }
@@ -580,6 +595,9 @@ async fn run_attempt(
 
     let mut handshake_id=String::new();
     let mut connected = false;
+    let mut previews=None;
+    let mut mic:Option<crate::audio::AudioPlayer>=None;
+    let mut mic_failed=false;
     let mut audio: Option<crate::audio::AudioPlayer> = None;
     let mut audio_failed = false;
     let mut audio_retry_at: Option<std::time::Instant> = None;
@@ -640,6 +658,7 @@ async fn run_attempt(
                         clipboard_tx = None;
                         if !active {
                             audio = None;
+                            mic=None;
                             update(&shared, attempt, |s| s.audio_active = false);
                         }
                         if connected {
@@ -684,7 +703,12 @@ async fn run_attempt(
                     }
                 }
             }
-            incoming = stream.next() => {
+            (incoming,via_quic)=async{
+                tokio::select!{
+                    m=stream.next()=>(m,false),
+                    Some(m)=direct_rx.recv()=>(Some(Ok(m)),true),
+                }
+            }=>{
                 let Some(incoming) = incoming else {
                     if allow_resume {
                         route.resume_from(&channel);
@@ -696,9 +720,9 @@ async fn run_attempt(
                     let _ = tokio::time::timeout(Duration::from_millis(500),writer).await;
                     return;
                 };
-                let encrypted=matches!(incoming,Ok(Message::Binary(_)));
+                let encrypted=via_quic || matches!(incoming,Ok(Message::Binary(_)));
                 let incoming=match incoming {
-                    Ok(Message::Binary(bytes))=>{
+                    Ok(Message::Binary(bytes)) if !via_quic=>{
                         let Some(c)=channel.get() else {fail(&shared,attempt,"连接被阻止",crate::secure::UPGRADE.into());return;};
                         match c.open(&bytes){
                             Ok(msg)=>Ok(msg),
@@ -724,14 +748,33 @@ async fn run_attempt(
                         if !connected {
                             continue;
                         }
-                        if !visible { continue; }
+                        if via_quic && bytes.starts_with(crate::transfer::MAGIC){
+                            if let Some(session)=&files{session.receive_chunk(&bytes);}
+                            continue;
+                        }
+                        if via_quic && bytes.starts_with(crate::overview::MAGIC){
+                            if bytes.len()<=1024*1024+5 {
+                                let tx=previews.get_or_insert_with(||lock(&shared).screens.decoder());
+                                let _=tx.try_send(bytes.to_vec());
+                            }
+                            continue;
+                        }
+                        if !visible && !bytes.starts_with(crate::clipboard::IMAGE_MAGIC) { continue; }
                         let len = bytes.len() as u64;
                         update(&shared, attempt, |s| {
                             if s.status.is_connected() {
                                 s.recv_bytes = s.recv_bytes.saturating_add(len);
                             }
                         });
-                        if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
+                        if via_quic && bytes.starts_with(crate::audio::MIC_MAGIC){
+                            if focus_revision()%2!=0 || lock(&shared).audio_muted || mic_failed{continue;}
+                            if mic.is_none(){mic=crate::audio::AudioPlayer::start().ok();mic_failed=mic.is_none();}
+                            if let Some(p)=&mic{
+                                let mut data=bytes.to_vec();
+                                data[..4].copy_from_slice(crate::audio::AUDIO_MAGIC);
+                                p.push_frame(&data);
+                            }
+                        }else if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
                             if focus_revision() % 2 != 0 { continue; }
                             // Retry opening the local output device every 3 s so
                             // a missing/changed output device recovers mid-session.
@@ -781,6 +824,9 @@ async fn run_attempt(
                                 }
                             }
                         } else {
+                            // Compatibility frames on the reliable QUIC lane
+                            // replace the failed datagram decoder, including H.264.
+                            if via_quic {update(&shared,attempt,|s|s.video_path=VideoPath::Relay);}
                             // Decoder handles gaps by resuming on the next IDR.
                             if bytes.starts_with(crate::native::MAGIC) {
                                 if !relay_native || lock(&shared).video_path.direct() {continue;}
@@ -821,7 +867,7 @@ async fn run_attempt(
                                 match crate::secure::Exchange::viewer(&id,&handshake_id,identity,&password) {
                                     Ok((x,data))=>{
                                         exchange=Some(x);
-                                        let auth=json!({"type":"auth","requestId":handshake_id,"data":data,"files":true,"nativeVideo":crate::native::enabled(),"p2p":p2p_host.is_some(),"clipboard":sync_clipboard});
+                                        let auth=json!({"type":"auth","requestId":handshake_id,"data":data,"files":true,"nativeVideo":crate::native::enabled(),"mux":true,"p2p":p2p_host.is_some(),"clipboard":sync_clipboard});
                                         let _=signal_tx.send(Message::text(auth.to_string()));
                                         update(&shared,attempt,|s|s.status=Status::Connecting{title:"正在验证设备…".into(),detail:"正在建立端到端加密连接，如需确认请在对方设备上点允许".into()});
                                     }
@@ -830,7 +876,7 @@ async fn run_attempt(
                             }
                             "auth" if !connected && value["requestId"]==handshake_id=>{
                                 let Some(x)=exchange.as_mut() else {continue;};
-                                match x.step(value["data"].as_str().unwrap_or(""),None,&password){
+                                match x.step_with_code(value["data"].as_str().unwrap_or(""),None,&password,if resuming{""}else{&code}){
                                     Ok(Some(data))=>{
                                         let _=signal_tx.send(Message::text(json!({"type":"auth","requestId":handshake_id,"data":data}).to_string()));
                                     }
@@ -847,18 +893,15 @@ async fn run_attempt(
                                 if let Some(store)=&history_store && let Err(e)=store.pin(&server,&id,&c.fingerprint){
                                     fail(&shared,attempt,"证书变化",e.to_string());return;
                                 }
-                                update(&shared,attempt,|s|s.cipher=Some(c.cipher));
+                                update(&shared,attempt,|s|{s.cipher=Some(c.cipher);s.link=Some(link.clone());});
                                 let _=channel.set(c);
                                 connected = true;
                                 last_pong=tokio::time::Instant::now();
                                 relay_native=crate::native::enabled() && value["nativeVideo"]==true;
-                                if !relay_native || value["p2p"] != true { p2p_host = None; }
+                                if value["p2p"] != true { p2p_host = None; }
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
-                                    let tx = out_tx.downgrade();
-                                    files = Some(crate::transfer::Session::start(id, move |msg| {
-                                        tx.upgrade().is_some_and(|tx| tx.send(msg).is_ok())
-                                    }));
+                                    files = Some(crate::transfer::Session::direct(id,link.clone(),&channel.get().unwrap().fingerprint));
                                 }
                                 let clipboard_enabled = sync_clipboard && value["clipboard"] != false;
                                 let host = value.get("host");
@@ -904,6 +947,7 @@ async fn run_attempt(
                                     s.audio_remote_error = None;
                                     s.clipboard_enabled = clipboard_enabled;
                                     s.monitor_index = 0;
+                                    s.monitor_count = 1;
                                     s.quality_preset = "auto".to_string();
                                     s.session_notice = None;
                                 });
@@ -919,13 +963,18 @@ async fn run_attempt(
                                     json!({"type": "ping", "t": now_ms()}).to_string().into(),
                                 ));
                             }
-                            "file" if connected && request_id.is_some()
+                            "file" if via_quic && connected && request_id.is_some()
                                 && request_id.as_deref() == value["requestId"].as_str() => {
                                 if let Some(channel) = &files { channel.receive(&mut value); }
                             }
                             "video_status" if connected && request_id.is_some()
                                 && request_id.as_deref() == value["requestId"].as_str() => {
                                 update(&shared, attempt, |s| {
+                                    match value["reason"].as_str(){
+                                        Some("desktop_paused")=>s.desktop_paused=true,
+                                        Some("desktop_resumed"|"rate")=>s.desktop_paused=false,
+                                        _=>{}
+                                    }
                                     if let Some(v) = value["version"].as_str().filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
                                         s.host_version = Some(v.to_owned());
                                     }
@@ -948,7 +997,7 @@ async fn run_attempt(
                                     }
                                 });
                             }
-                            "p2p_start" if connected && relay_native && p2p_host.is_some()
+                            "p2p_start" if connected && p2p_host.is_some()
                                 && request_id.is_some() && request_id.as_deref() == value["requestId"].as_str() => {
                                 if lock(&shared).video_path.direct() {continue;}
                                 let c=channel.get().unwrap();
@@ -959,7 +1008,7 @@ async fn run_attempt(
                                     previous.0.abort();
                                     let _ = (&mut previous.0).await;
                                 }
-                                let (mut tx, attempt_p2p) = crate::p2p::session(p2p_host.take().unwrap(),c.token());
+                                let (mut tx, attempt_p2p) = crate::p2p::session(p2p_host.take().unwrap(),c.token(),direct_options);
                                 tx.deliver(&value);
                                 signals = Some(tx);
 
@@ -969,8 +1018,9 @@ async fn run_attempt(
                                     s.lan_note = Some("正在尝试跨网 P2P");
                                 });
                                 let feedback=Some(out_tx.downgrade());
+                                let direct=link.clone();
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
-                                    let _ = crate::p2p::receive(attempt_p2p, certificate, feedback, |p, v6| {
+                                    let _ = crate::p2p::receive(attempt_p2p, certificate, feedback, &direct, |p, v6| {
                                         let path = if v6 { VideoPath::Quic6 } else { VideoPath::Quic4 };
                                         show_native(&session, attempt, p, path);
                                     }).await;
@@ -999,8 +1049,9 @@ async fn run_attempt(
                                 let offer = value["offer"].clone();
                                 update(&shared,attempt,|s|s.lan_note=Some("正在尝试直连"));
                                 let feedback=Some(out_tx.downgrade());
+                                let direct=link.clone();
                                 lan_task = Some(AbortOnDrop(tokio::spawn(async move {
-                                    let result = crate::lan::receive(ip, offer, feedback, |decoded| {
+                                    let result = crate::lan::receive(ip, offer, &direct, feedback, |decoded| {
                                         let (width, height) = decoded.image.dimensions();
                                         let image = Arc::new(FrameImage {native:None,width, height, rgba: decoded.image.into_raw()});
                                         update(&session, attempt, |s| {
@@ -1030,6 +1081,12 @@ async fn run_attempt(
                                         s.video_path = VideoPath::Relay;
                                     });
                                 })));
+                            }
+                            "displays" if connected=>{
+                                update(&shared,attempt,|s|{
+                                    s.monitor_count=value["count"].as_u64().unwrap_or(1).clamp(1,32) as u32;
+                                    s.monitor_index=value["index"].as_u64().unwrap_or(0).min(s.monitor_count as u64-1) as u32;
+                                });
                             }
                             "route_ready" if connected=>{
                                 allow_resume=routes.auto();
@@ -1070,7 +1127,7 @@ async fn run_attempt(
                                 let display_index = value
                                     .get("displayIndex")
                                     .and_then(Value::as_u64)
-                                    .map(|index| index.min(15) as u32);
+                                    .map(|index| index.min(31) as u32);
                                 let preset = value
                                     .get("preset")
                                     .and_then(Value::as_str)
@@ -1166,7 +1223,7 @@ async fn run_attempt(
                 let sample=samples.iter().find(|s|s.node==route.node).cloned();
                 update(&shared,attempt,|s|s.route_sample=sample);
                 let transferring=files.as_ref().is_some_and(|f|{let p=f.0.status();p.active || p.pending.is_some()});
-                if !allow_switch || transferring || lock(&shared).video_path.direct(){
+                if !allow_switch || transferring || link.live() || lock(&shared).video_path.direct(){
                     monitor=Default::default();
                 }else if monitor.better(route.node,&samples).is_some() {
                     route.resume_from(&channel);
@@ -1394,6 +1451,8 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                 routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
@@ -1433,7 +1492,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_current_session_can_offer_a_file() {
+    async fn desktop_pause_requires_current_session_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (proceed,wait)=tokio::sync::oneshot::channel();
+        let server=tokio::spawn(async move{
+            let (stream,_)=listener.accept().await.unwrap();
+            let mut ws=test_peer(stream).await;
+            ws.send(Message::text(json!({"type":"requesting","requestId":"live"}).to_string())).await.unwrap();
+            let _=next_text(&mut ws).await;
+            for msg in [
+                json!({"type":"connected","requestId":"live"}),
+                json!({"type":"video_status","requestId":"live","reason":"desktop_paused"}),
+                json!({"type":"video_status","requestId":"old","reason":"desktop_resumed"}),
+                json!({"type":"pong","t":now_ms()}),
+            ]{ws.send(Message::text(msg.to_string())).await.unwrap();}
+            wait.await.unwrap();
+            ws.send(Message::text(json!({"type":"video_status","requestId":"live","reason":"desktop_resumed"}).to_string())).await.unwrap();
+            drain_until_close(&mut ws).await;
+        });
+        let (state,conn)=connect_test(addr,"pw").await;
+        wait_until(&state,"pause notice",|s|s.rtt_ms.is_some()).await;
+        assert!(lock(&state).desktop_paused);
+        proceed.send(()).unwrap();
+        wait_until(&state,"resume notice",|s|!s.desktop_paused && s.status.is_connected()).await;
+        let _=conn.tx.send(Command::Disconnect);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_even_current_session_files_over_relay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1449,19 +1537,13 @@ mod tests {
             ] {
                 ws.send(Message::Text(msg.to_string().into())).await.unwrap();
             }
-            loop {
-                let msg: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
-                if msg["type"]=="ping" {continue;}
-                assert_eq!(msg,json!({"type":"file","requestId":"new","data":{"op":"cancel","id":2}}));
-                break;
-            }
+            ws.send(Message::text(json!({"type":"pong","t":now_ms()}).to_string())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
             ws.close(None).await.unwrap();
         });
         let (state, _conn) = connect_test(addr, "pw").await;
-        wait_until(&state, "current file offer", |s| {
-            s.files.as_ref().is_some_and(|f|f.status().pending == Some(2))
-        }).await;
-        lock(&state).files.as_ref().unwrap().cancel();
+        wait_until(&state, "processed pong", |s|s.rtt_ms.is_some()).await;
+        assert!(lock(&state).files.as_ref().is_some_and(|f|f.status().pending.is_none() && !f.direct()));
         server.await.unwrap();
         wait_until(&state, "release closed file channel", |s|s.files.is_none()).await;
     }
@@ -1515,6 +1597,8 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 state.clone(),
                 ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                     routes: Default::default(),
                     server: format!("http://{relay}"),
                     id: id.to_owned(),
@@ -1875,6 +1959,8 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                 routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
@@ -1920,6 +2006,8 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                 routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "222333444".to_string(),
@@ -2023,6 +2111,8 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                 routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),
@@ -2144,6 +2234,8 @@ mod tests {
             &handle,
             state.clone(),
             ConnectRequest {
+                direct:Default::default(),
+                code:Default::default(),
                 routes: Default::default(),
                 server: format!("http://{addr}"),
                 id: "123456789".to_string(),

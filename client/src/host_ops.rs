@@ -35,6 +35,9 @@ pub struct HostSettings {
     pub max_width: u32,
     pub allow_input: bool,
     pub require_approval: bool,
+    pub direct: crate::p2p::Options,
+    pub unattended: bool,
+    pub lock_on_disconnect: bool,
     /// Empty string = use a random temporary password that rotates.
     pub custom_password: String,
     pub clear_password: bool,
@@ -89,6 +92,16 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     };
 
     let previous = app.config_snapshot();
+    if payload.direct.port != 0 && payload.direct.port < 1024 {
+        return Err(OpError::BadRequest("P2P 端口需为 0 或 1024–65535".into()));
+    }
+    if (payload.unattended != previous.unattended || payload.direct != previous.direct)
+        && app.runtime.lock().unwrap().connected.is_some()
+    {
+        return Err(OpError::Conflict(
+            "请在远程协助结束后更改授权或直连设置".into(),
+        ));
+    }
     let server_changed = previous.server != server;
     let name_changed = previous.name != name;
     let verifier = if let Some(p) = custom_password.as_ref() {
@@ -126,6 +139,9 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         cfg.max_width = payload.max_width;
         cfg.allow_input = payload.allow_input;
         cfg.require_approval = payload.require_approval;
+        cfg.lock_on_disconnect = payload.lock_on_disconnect;
+        cfg.direct = payload.direct;
+        cfg.unattended = payload.unattended && verifier.is_some();
         cfg.verifier = verifier.clone();
         cfg.send_audio = payload.send_audio;
         cfg.sync_clipboard = payload.sync_clipboard;
@@ -196,7 +212,13 @@ pub fn regenerate_password(app: &Arc<HostState>) -> String {
     app.rotate_password("手动更换")
 }
 
-pub fn approve(app: &Arc<HostState>, request_id: &str, allow: bool) -> Result<(), OpError> {
+pub fn approve(
+    app: &Arc<HostState>,
+    request_id: &str,
+    allow: bool,
+    microphone: bool,
+    curtain: bool,
+) -> Result<(), OpError> {
     if request_id.is_empty() || request_id.len() > 128 {
         return Err(OpError::BadRequest("请求标识无效".to_string()));
     }
@@ -213,6 +235,8 @@ pub fn approve(app: &Arc<HostState>, request_id: &str, allow: bool) -> Result<()
         .try_send(HostCommand::Approve {
             request_id: request_id.to_string(),
             allow,
+            microphone,
+            curtain,
         })
         .map_err(|_| OpError::Unavailable("处理队列已满，请稍后重试".to_string()))
 }
@@ -273,6 +297,9 @@ mod tests {
             max_width: cfg.max_width,
             allow_input: cfg.allow_input,
             require_approval: cfg.require_approval,
+            direct: cfg.direct,
+            unattended: cfg.unattended,
+            lock_on_disconnect: cfg.lock_on_disconnect,
             custom_password: String::new(),
             clear_password: false,
             send_audio: cfg.send_audio,

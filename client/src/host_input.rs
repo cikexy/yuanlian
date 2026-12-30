@@ -528,7 +528,17 @@ pub fn spawn_input_worker(state: Arc<HostState>, mut rx: UnboundedReceiver<Input
         .name("yuanlian-input".to_string())
         .spawn(move || {
             let mut worker = InputWorker::new(state);
+            let mut desktop=crate::desktop_guard::Guard::default();
+            let mut suspended=false;
             while let Some(cmd) = rx.blocking_recv() {
+                if !desktop.ready(){
+                    suspended=true;
+                    if let InputCmd::SetGeometry(rect)=cmd {worker.geometry=rect;}
+                    // Drop stale input while the OS owns the desktop. Pending
+                    // releases run on the user's desktop on return.
+                    continue;
+                }
+                if suspended {worker.release_all(); suspended=false;}
                 worker.handle(cmd);
             }
         });

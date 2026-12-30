@@ -68,6 +68,12 @@ impl SessionWindow {
                 ui.allocate_rect(stage, Sense::hover());
                 ui.painter().rect_filled(stage, session_corners(ctx, false), STAGE_BG);
 
+                if connected && self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused {
+                    self.stage_rect=None;
+                    ui.painter().text(stage.center()-egui::vec2(0.,20.),Align2::CENTER_CENTER,"对方的桌面已暂停", FontId::proportional(20.),Color32::WHITE);
+                    ui.painter().text(stage.center()+egui::vec2(0.,15.),Align2::CENTER_CENTER,"请在对方电脑上解锁或完成系统确认，随后会自动恢复。",FontId::proportional(14.),Color32::LIGHT_GRAY);
+                    return;
+                }
                 // Paint the remote frame, letterboxed ("contain") inside the stage.
                 let image = if connected {
                     self.texture.as_ref().and_then(|texture| {

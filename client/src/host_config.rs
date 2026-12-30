@@ -23,6 +23,10 @@ pub struct Config {
     pub allow_input: bool,
     pub allow_assistance: bool,
     pub require_approval: bool,
+    pub direct:crate::p2p::Options,
+    pub unattended:bool,
+    pub totp:bool,
+    pub lock_on_disconnect:bool,
     /// Only deserialized from pre-0.15 files for one-time migration.
     #[serde(skip_serializing)]
     pub custom_password: Option<String>,
@@ -50,6 +54,10 @@ impl Default for Config {
             allow_input: true,
             allow_assistance: true,
             require_approval: false,
+            direct:Default::default(),
+            unattended:false,
+            totp:false,
+            lock_on_disconnect:false,
             custom_password: None,
             verifier: None,
             send_audio: true,

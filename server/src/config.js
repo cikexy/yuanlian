@@ -1,3 +1,4 @@
+import { nodeKeys } from './stun-node.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,6 +34,7 @@ export function loadConfig(overrides = {}) {
   return {
     port,
     p2pPort, clusterKey, replica,
+    stunNodes: nodeKeys(overrides.stunNodes ?? process.env.STUN_NODES),
     host: overrides.host ?? process.env.HOST ?? '0.0.0.0',
     dataDir,
     allowedOrigins: overrides.allowedOrigins ?? listEnv('ALLOWED_ORIGINS'),

@@ -58,7 +58,14 @@ struct ConnEnd {
 }
 
 struct ActiveSession {
+    curtain: Option<crate::privacy::Curtain>,
+    link: crate::mux::Link,
+    overview: Option<crate::overview::Capture>,
+    lock_on_disconnect: bool,
+    microphone: Option<crate::audio::CaptureHandle>,
+    direct_rx: mpsc::Receiver<Message>,
     last_control: Instant,
+    last_refresh: Option<Instant>,
     channel: Arc<crate::secure::Channel>,
     pump: JoinHandle<()>,
     ctrl: mpsc::Sender<Message>,
@@ -83,6 +90,9 @@ struct ActiveSession {
 }
 
 struct PendingAuth {
+    curtain: bool,
+    totp: bool,
+    microphone: bool,
     resumed_peer: Option<String>,
     request_id: String,
     exchange: crate::secure::Exchange,
@@ -447,6 +457,10 @@ async fn run_connection(
             conn.release_slot();
         }
         let approval_deadline = conn.approval_deadline();
+        let (curtain, direct) = match conn.session.as_mut() {
+            Some(s) => (s.curtain.as_mut(), Some(&mut s.direct_rx)),
+            None => (None, None),
+        };
         tokio::select! {
             biased;
             _=heartbeat.tick(), if !cfg.routes.backups.is_empty()=>{
@@ -461,6 +475,12 @@ async fn run_connection(
                 }
                 let _=conn.ctrl_tx.try_send(Message::Ping(Default::default()));
             }
+            _=async {
+                match curtain{
+                    Some(c)=>{ let _=(&mut c.ended).await; }
+                    None=>std::future::pending::<()>().await,
+                }
+            }=>conn.handle_manual_disconnect(),
             Ok(cmd) = cmd_rx.recv() => {
                 if conn.owns_slot {conn.handle_command(cmd);}
             }
@@ -474,6 +494,28 @@ async fn run_connection(
                         .clone()
                         .unwrap_or_else(|| "与中继的连接已关闭".to_string());
                     break;
+                }
+            }
+            Some(msg)=async{
+                match direct{
+                    Some(rx)=>rx.recv().await,
+                    None=>std::future::pending().await,
+                }
+            }=>{
+                if let Some(session)=&mut conn.session {session.last_control=Instant::now();}
+                match msg{
+                    Message::Text(t)=>{
+                        if let Ok(v)=serde_json::from_str::<Value>(&t)
+                            && matches!(v["type"].as_str(),Some("control"|"input"|"file"|"clipboard"|"ping")){
+                            conn.handle_message(v).await;
+                        }
+                    }
+                    Message::Binary(b) if b.starts_with(crate::transfer::MAGIC)=>{
+                        if let Some(files)=conn.session.as_ref().and_then(|s|s.files.as_ref()){files.receive_chunk(&b);}
+                    }
+                    Message::Close(_)=>{let _=conn.input_tx.send(InputCmd::ReleaseAll);}
+                    Message::Binary(b)=>conn.handle_binary(&b).await,
+                    _=>{}
                 }
             }
             incoming = stream.next() => {
@@ -493,7 +535,7 @@ async fn run_connection(
                             Ok(Message::Binary(data))=>conn.handle_binary(&data).await,
                             Ok(Message::Text(t))=>{
                                 if let Ok(v)=serde_json::from_str::<Value>(&t)
-                                    && matches!(v["type"].as_str(),Some("control"|"input"|"file"|"clipboard"|"ping")) {
+                                    && matches!(v["type"].as_str(),Some("control"|"input"|"clipboard"|"ping")) {
                                     conn.handle_message(v).await;
                                 }
                             }
@@ -640,6 +682,9 @@ impl Connection {
                     }
                 };
                 self.pending = Some(PendingAuth {
+                    totp: cfg.totp,
+                    microphone: false,
+                    curtain: false,
                     resumed_peer: None,
                     request_id,
                     exchange,
@@ -706,6 +751,8 @@ impl Connection {
                         value["files"] == true,
                         value["nativeVideo"] == true,
                         value["p2p"] == true,
+                        pending.microphone,
+                        pending.curtain,
                     );
                 }
             }
@@ -822,6 +869,19 @@ impl Connection {
                     return;
                 }
                 match value.get("action").and_then(Value::as_str).unwrap_or("") {
+                    "request_keyframe" => {
+                        if let Some(session) = &mut self.session
+                            && session
+                                .last_refresh
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        {
+                            session.last_refresh = Some(Instant::now());
+                            session.codecs.fetch_or(
+                                crate::native::REFRESH,
+                                std::sync::atomic::Ordering::AcqRel,
+                            );
+                        }
+                    }
                     "codec_fallback" => {
                         if let Some(session) = &self.session {
                             session
@@ -845,7 +905,27 @@ impl Connection {
                                 .store(active, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    "next_monitor" => self.handle_next_monitor().await,
+                    "overview" => {
+                        if let Some(s) = &mut self.session {
+                            if value["preset"] == "on" && s.link.live() {
+                                if s.overview.is_none() {
+                                    s.overview =
+                                        Some(crate::overview::Capture::start(s.link.clone()));
+                                }
+                            } else {
+                                s.overview = None;
+                            }
+                        }
+                    }
+                    "next_monitor" => self.handle_monitor(None).await,
+                    "select_monitor" => {
+                        if let Some(index) = value["preset"]
+                            .as_str()
+                            .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            self.handle_monitor(Some(index)).await;
+                        }
+                    }
                     "quality" => {
                         let preset = value
                             .get("preset")
@@ -916,7 +996,7 @@ impl Connection {
     }
 
     /// Cycles the shared display to the next monitor connected to this host.
-    async fn handle_next_monitor(&mut self) {
+    async fn handle_monitor(&mut self, requested: Option<usize>) {
         let listed = tokio::task::spawn_blocking(crate::host_capture::list_monitors).await;
         let monitors = match listed {
             Ok(Ok(monitors)) => monitors,
@@ -958,7 +1038,10 @@ impl Connection {
         let current_index = current
             .filter(|index| *index < monitors.len())
             .unwrap_or_else(|| monitors.iter().position(|m| m.primary).unwrap_or(0));
-        let next = (current_index + 1) % monitors.len();
+        let next = requested.unwrap_or_else(|| (current_index + 1) % monitors.len());
+        if next >= monitors.len() || next == current_index {
+            return;
+        }
         let sent = session
             .monitor_tx
             .as_ref()
@@ -1011,6 +1094,7 @@ impl Connection {
     fn current(&self, p: &PendingAuth) -> bool {
         let cfg = self.state.config_snapshot();
         cfg.allow_assistance
+            && p.totp == cfg.totp
             && p.credential == cfg.verifier
             && p.temporary == self.state.runtime.lock().unwrap().password
     }
@@ -1064,6 +1148,16 @@ impl Connection {
                     &channel.fingerprint,
                 )?;
             }
+            let last = serde_json::from_str::<Value>(data)?;
+            let code = if let Some(cipher) = last[1].as_str() {
+                let msg = channel.open(&data_encoding::BASE64.decode(cipher.as_bytes())?)?;
+                zeroize::Zeroizing::new(msg.to_text()?.to_string())
+            } else {
+                Default::default()
+            };
+            if p.totp && p.resumed_peer.is_none() {
+                crate::access::verify(&self.state, &code)?;
+            }
             CHALLENGES.lock().unwrap().clear();
         }
         Ok(out)
@@ -1095,14 +1189,26 @@ impl Connection {
         }
         let cfg = self.state.config_snapshot();
         self.send_json(json!({"type":"auth_result","requestId":request_id,"ok":true,"proof":channel.approval(&cfg.name,platform_name()),
-            "files":true,"nativeVideo":crate::native::enabled(),"p2p":self.p2p_host.is_some(),"clipboard":self.state.config_snapshot().sync_clipboard}));
+            "files":true,"nativeVideo":crate::native::enabled(),"mux":true,"p2p":self.p2p_host.is_some(),"clipboard":self.state.config_snapshot().sync_clipboard}));
     }
 
     fn handle_auth(&mut self, request_id: &str) {
         let Some(pending) = self.pending.as_mut() else {
             return;
         };
-        if self.state.config_snapshot().require_approval {
+        let cfg = self.state.config_snapshot();
+        let trusted = cfg.unattended
+            && pending.viewer.as_ref().is_some_and(|peer| {
+                !peer.id.is_empty()
+                    && pending.exchange.channel.as_ref().is_some_and(|channel| {
+                        self.state
+                            .history
+                            .pins()
+                            .get(&format!("{} · {}", cfg.server, peer.id))
+                            == Some(&channel.fingerprint)
+                    })
+            });
+        if cfg.require_approval || (cfg.verifier.is_some() && !trusted) {
             pending.approval_deadline =
                 Some(Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS));
             let viewer = self.pending.as_ref().and_then(|p| p.viewer.clone());
@@ -1134,12 +1240,25 @@ impl Connection {
 
     fn handle_command(&mut self, cmd: HostCommand) {
         match cmd {
-            HostCommand::Approve { request_id, allow } => self.handle_approval(&request_id, allow),
+            HostCommand::Approve {
+                request_id,
+                allow,
+                microphone,
+                curtain,
+            } => self.handle_approval(&request_id, allow, microphone, curtain),
+            HostCommand::StopMicrophone => {
+                if let Some(session) = &mut self.session {
+                    session.microphone.take();
+                }
+                if let Some(c) = &mut self.state.runtime.lock().unwrap().connected {
+                    c.microphone = false;
+                }
+            }
             HostCommand::Disconnect => self.handle_manual_disconnect(),
         }
     }
 
-    fn handle_approval(&mut self, request_id: &str, allow: bool) {
+    fn handle_approval(&mut self, request_id: &str, allow: bool, microphone: bool, curtain: bool) {
         let waiting = self.pending.as_ref().is_some_and(|p| {
             p.request_id == request_id && p.approval_deadline.is_some() && !p.approved_sent
         });
@@ -1149,6 +1268,8 @@ impl Connection {
         if let Some(pending) = self.pending.as_mut() {
             pending.approval_deadline = None;
             pending.approved_sent = allow;
+            pending.microphone = allow && microphone;
+            pending.curtain = allow && curtain;
         }
         self.clear_pending_runtime();
         if allow {
@@ -1206,14 +1327,34 @@ impl Connection {
         allow_files: bool,
         native_video: bool,
         p2p_enabled: bool,
+        microphone: bool,
+        curtain: bool,
     ) {
         if self.session.is_some() {
             return;
         }
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
+        let curtain = if curtain {
+            match crate::privacy::Curtain::start() {
+                Ok(screen) => Some(screen),
+                Err(_) => {
+                    self.state.log(
+                        "warn",
+                        "隐私遮罩无法启动，已取消连接。请检查系统支持和结束快捷键是否被占用",
+                    );
+                    self.send_json(json!({"type":"kick"}));
+                    self.state.rotate_password("隐私模式未就绪");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(FRAME_QUEUE);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(AUDIO_QUEUE);
 
+        let (link, direct_rx) = crate::mux::Link::new();
+        let router = link.clone();
         let encryption = channel.clone();
         let outbound = self.outbound.clone();
         let pump = tokio::spawn(async move {
@@ -1239,6 +1380,9 @@ impl Connection {
                     },
                     else => break,
                 };
+                let Some(msg) = router.route(msg).await else {
+                    continue;
+                };
                 let wire = match protect(&encryption, msg) {
                     Ok(wire) => wire,
                     Err(_) => {
@@ -1252,11 +1396,8 @@ impl Connection {
             }
         });
 
-        let tx = ctrl_tx.downgrade();
         let files = allow_files.then(|| {
-            crate::transfer::Session::start(request_id, move |msg| {
-                tx.upgrade().is_some_and(|tx| tx.try_send(msg).is_ok())
-            })
+            crate::transfer::Session::direct(request_id, link.clone(), &channel.fingerprint)
         });
         let started_at_ms = now_ms();
         let (frames_at_start, bytes_at_start) = {
@@ -1264,6 +1405,7 @@ impl Connection {
             rt.pending_approval = None;
             rt.files = files.as_ref().map(|files| files.0.clone());
             rt.connected = Some(ConnectedInfo {
+                microphone,
                 request_id: request_id.to_string(),
                 connected_at_ms: started_at_ms,
                 viewer: viewer.clone(),
@@ -1301,9 +1443,11 @@ impl Connection {
         let (p2p, attempt) = self
             .p2p_host
             .clone()
-            .filter(|_| native_video && p2p_enabled)
-            .map(|host| crate::p2p::session(host, channel.token()))
+            .filter(|_| p2p_enabled)
+            .map(|host| crate::p2p::session(host, channel.token(), cfg.direct))
             .unzip();
+        let live_link = link.clone();
+        let mic_link = link.clone();
         let offer = crate::lan::Host {
             datagrams,
             local_ip: self.local_ip,
@@ -1320,6 +1464,19 @@ impl Connection {
                     include_bytes!("testdata/sample.jpg"),
                 );
                 let _ = frame_tx.send(Message::binary(frame)).await;
+                if std::env::var_os("YUANLIAN_TEST_LAN").is_some()
+                    || std::env::var_os("YUANLIAN_TEST_WAN").is_some()
+                {
+                    offer
+                        .serve(
+                            watch::Sender::new(None),
+                            capture_state,
+                            watch::Sender::new(None),
+                            attempt,
+                            link,
+                        )
+                        .await;
+                }
                 return;
             }
             crate::host_capture::run_capture(
@@ -1331,6 +1488,7 @@ impl Connection {
                 initial_video,
                 capture_codecs,
                 attempt,
+                link,
             )
             .await;
         });
@@ -1359,11 +1517,20 @@ impl Connection {
 
         if !cfg.routes.backups.is_empty() {
             let _ = ctrl_tx.try_send(Message::text(
-                json!({"type":"route_ready","approval":cfg.require_approval}).to_string(),
+                json!({"type":"route_ready","approval":cfg.require_approval||cfg.totp}).to_string(),
             ));
         }
+        let microphone = microphone
+            .then(|| crate::audio::microphone(self.state.clone(), mic_link, request_id.to_owned()));
         self.session = Some(ActiveSession {
+            curtain,
+            link: live_link,
+            overview: None,
+            lock_on_disconnect: cfg.lock_on_disconnect,
+            microphone,
+            direct_rx,
             last_control: Instant::now(),
+            last_refresh: None,
             channel,
             pump,
             ctrl: ctrl_tx,
@@ -1387,6 +1554,7 @@ impl Connection {
         // Tell the input worker where the selected monitor lives so normalized
         // coordinates can be translated to absolute screen coordinates.
         let selected = cfg.monitor;
+        let displays = self.session.as_ref().unwrap().ctrl.clone();
         let input_tx = self.input_tx.clone();
         tokio::spawn(async move {
             let rect = tokio::task::spawn_blocking(move || {
@@ -1398,6 +1566,16 @@ impl Connection {
                 _ => None,
             };
             let _ = input_tx.send(InputCmd::SetGeometry(rect));
+            if let Ok(Ok(list)) =
+                tokio::task::spawn_blocking(crate::host_capture::list_monitors).await
+            {
+                let index = selected
+                    .or_else(|| list.iter().position(|m| m.primary))
+                    .unwrap_or(0);
+                let _ = displays.try_send(Message::text(
+                    json!({"type":"displays","count":list.len(),"index":index}).to_string(),
+                ));
+            }
         });
     }
 
@@ -1441,13 +1619,16 @@ impl Connection {
             ),
         );
         self.state.rotate_password("会话结束");
+        if session.lock_on_disconnect {
+            request_lock(&self.state);
+        }
     }
 
     fn interrupt(&mut self) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        if self.state.config_snapshot().routes.backups.is_empty() {
+        if session.curtain.is_some() || self.state.config_snapshot().routes.backups.is_empty() {
             return;
         }
         let password = zeroize::Zeroizing::new(session.channel.resume_password());
@@ -1465,6 +1646,25 @@ impl Connection {
     fn release_slot(&mut self) {
         *self.group.busy.lock().unwrap() = false;
         self.owns_slot = false;
+    }
+}
+
+fn request_lock(state: &HostState) {
+    #[cfg(windows)]
+    let ok = {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        // Schedules the OS lock for this interactive desktop only.
+        unsafe { LockWorkStation() != 0 }
+    };
+    #[cfg(target_os="macos")]
+    let ok=std::process::Command::new("/usr/bin/osascript").args(["-e",r#"tell application "System Events" to keystroke "q" using {control down, command down}"#]).status().is_ok_and(|s|s.success());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let ok = false;
+    if !ok {
+        state.log("warn", "系统未接受锁屏请求，请手动锁屏并检查权限");
     }
 }
 

@@ -37,20 +37,48 @@ impl App {
                         field(ui, "SSH 端口", &mut ssh.port, "22", width);
                     });
                     ui.add_space(10.);
-                    if small_primary(ui, "打开系统终端").clicked() {
-                        ssh.error = ssh.terminal().err().map(|e| format!("{e:#}"));
-                    }
+                    ui.horizontal(|ui| {
+                        if small_secondary(ui, "普通终端").clicked() {
+                            ssh.error = ssh.terminal(false).err().map(|e| format!("{e:#}"));
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ssh.session)
+                                .char_limit(32)
+                                .desired_width(125.)
+                                .hint_text("会话名 yuanlian"),
+                        );
+                        if small_primary(ui, "创建或恢复终端").clicked() {
+                            ssh.error = ssh.terminal(true).err().map(|e| format!("{e:#}"));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "持久终端需要远端安装 tmux。断网后用相同的主机、账号和会话名恢复。",
+                        )
+                        .size(13.)
+                        .color(MUTED),
+                    );
                 });
                 ui.add_space(16.);
                 card(ui, |ui| {
                     ui.label(title("本地端口映射", 19.));
                     ui.label(RichText::new("使用上方 SSH 主机。首次请在终端核对主机指纹，映射需要密钥或 SSH 代理认证。").color(MUTED));
                     ui.add_space(6.);
-                    let w = (ui.available_width() - 170.) / 2.;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut ssh.socks, false, "TCP 转发");
+                        ui.selectable_value(&mut ssh.socks, true, "SOCKS5");
+                    });
+                    let w = (ui.available_width() - 180.) / 3.;
                     ui.horizontal(|ui| {
                         field(ui, "本机端口", &mut ssh.local, "例如 18080", w);
                         ui.label("→");
-                        field(ui, "远端本机端口", &mut ssh.remote, "例如 8080", w);
+                        if ssh.socks {
+                            ui.label("本地 SOCKS5 代理");
+                        } else {
+                            field(ui, "目标主机", &mut ssh.target, "127.0.0.1", w);
+                            field(ui, "目标端口", &mut ssh.remote, "例如 8080", w);
+                        }
                         ui.vertical(|ui| {
                             ui.add_space(24.);
                             if small_primary(ui, "开始映射").clicked() {

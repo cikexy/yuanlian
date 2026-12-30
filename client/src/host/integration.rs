@@ -16,7 +16,10 @@ async fn wait(f: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires Node and relay dependencies installed in server"]
 async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("yuanlian-secure-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("yuanlian-secure-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir)?;
     let mut node = tokio::process::Command::new("node")
         .arg(concat!(
@@ -28,11 +31,8 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let port = BufReader::new(node.stdout.take().unwrap())
-        .lines()
-        .next_line()
-        .await?
-        .unwrap();
+    let mut lines = BufReader::new(node.stdout.take().unwrap()).lines();
+    let port = lines.next_line().await?.unwrap();
     let server = format!("ws://127.0.0.1:{port}");
     let cfg = Config {
         server: server.clone(),
@@ -71,6 +71,8 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             &tokio::runtime::Handle::current(),
             shared.clone(),
             control::ConnectRequest {
+                direct: Default::default(),
+                code: Default::default(),
                 routes: Default::default(),
                 server: server.clone(),
                 id: id.clone(),
@@ -105,7 +107,12 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             .clone();
         state
             .host_tx
-            .send(HostCommand::Approve { request_id, allow })
+            .send(HostCommand::Approve {
+                request_id,
+                allow,
+                microphone: false,
+                curtain: false,
+            })
             .await?;
         if !allow {
             wait(|| matches!(viewer.lock().unwrap().status, control::Status::Error { .. })).await;
@@ -173,6 +180,61 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
                 eprintln!("Switched to H.264 without disconnect");
             }
         }
+        let direct = std::env::var_os("YUANLIAN_TEST_LAN").is_some()
+            || std::env::var_os("YUANLIAN_TEST_WAN").is_some();
+        let mut baseline = String::new();
+        if direct {
+            use tokio::io::AsyncWriteExt;
+            wait(|| {
+                viewer
+                    .lock()
+                    .unwrap()
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| l.live())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            node.stdin.as_mut().unwrap().write_all(b"count\n").await?;
+            baseline = lines.next_line().await?.unwrap();
+            let source = dir.join("sample.bin");
+            std::fs::write(&source, vec![87u8; 300000])?;
+            let file = viewer.lock().unwrap().files.clone().unwrap();
+            assert!(file.send_many(vec![source]));
+            wait(|| {
+                state
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .files
+                    .as_ref()
+                    .unwrap()
+                    .status()
+                    .pending
+                    .is_some()
+            })
+            .await;
+            let remote = state
+                .runtime
+                .lock()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .clone();
+            remote.cancel();
+            wait(|| file.status().message.contains("拒绝")).await;
+            let item = dir.join("full.bin");
+            let bytes = vec![112u8; 6_200_002];
+            std::fs::write(&item, &bytes)?;
+            assert!(file.share(vec![item]));
+            wait(|| !remote.status().remote.is_empty()).await;
+            assert!(remote.get(remote.status().key, vec![0]));
+            wait(|| remote.status().pending.is_some()).await;
+            remote.test_accept(remote.status().pending.unwrap(), dir.join("received"));
+            wait(|| file.status().message.contains("已校验")).await;
+            assert_eq!(std::fs::read(dir.join("received/full.bin"))?, bytes);
+        }
         assert_eq!(history.password_for(&id).as_deref(), Some("test-secret"));
         handle
             .tx
@@ -190,6 +252,14 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             panic!("no encrypted input");
         })
         .await?;
+        if direct {
+            use tokio::io::AsyncWriteExt;
+            tokio::time::sleep(Duration::from_millis(2700)).await;
+            node.stdin.as_mut().unwrap().write_all(b"count\n").await?;
+            let after = lines.next_line().await?.unwrap();
+            eprintln!("relay bytes before={baseline} after={after}");
+            assert_eq!(baseline, after);
+        }
         handle.tx.send(control::Command::Disconnect).unwrap();
         wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
     }
@@ -205,7 +275,10 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
 #[ignore = "requires Node and a pair of local relays"]
 async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let dir = std::env::temp_dir().join(format!("yuanlian-routes-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("yuanlian-routes-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir)?;
     let mut node = tokio::process::Command::new("node")
         .arg(concat!(
@@ -257,6 +330,8 @@ async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
             &tokio::runtime::Handle::current(),
             shared.clone(),
             control::ConnectRequest {
+                direct: Default::default(),
+                code: Default::default(),
                 server: server.clone(),
                 routes: crate::routing::Routes {
                     fixed,

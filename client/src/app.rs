@@ -107,13 +107,12 @@ struct WindowUi {
     toast: Option<(String, bool, Instant)>,
     show_about: bool,
     files_open: bool,
-    file_path: String,
-    file_picker: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    browser:ui::files::Browser,
 }
 
 impl WindowUi {
     fn new(host: Arc<HostState>) -> Self {
-        Self { host, toast: None, show_about: false, files_open: false, file_path: String::new(), file_picker: None }
+        Self { host, toast: None, show_about: false, files_open: false, browser:Default::default() }
     }
     pub fn toast(&mut self, message: impl Into<String>, is_error: bool) {
         self.toast = Some((message.into(), is_error, Instant::now()));
@@ -162,6 +161,10 @@ pub struct App {
     max_width: u32,
     allow_input: bool,
     require_approval: bool,
+    direct:crate::p2p::Options,
+    unattended:bool,
+    access:crate::access::Form,
+    lock_on_disconnect:bool,
     custom_password_input: String,
     show_custom_password: bool,
     clear_password: bool,
@@ -265,6 +268,10 @@ impl App {
             max_width: cfg.max_width,
             allow_input: cfg.allow_input,
             require_approval: cfg.require_approval,
+            access:Default::default(),
+            direct:cfg.direct,
+            unattended:cfg.unattended,
+            lock_on_disconnect:cfg.lock_on_disconnect,
             custom_password_input: String::new(),
             show_custom_password: false,
             clear_password: false,
@@ -355,6 +362,9 @@ impl App {
         self.max_width = cfg.max_width;
         self.allow_input = cfg.allow_input;
         self.require_approval = cfg.require_approval;
+        self.direct=cfg.direct;
+        self.unattended=cfg.unattended;
+        self.lock_on_disconnect=cfg.lock_on_disconnect;
         self.custom_password_input.clear();
         self.clear_password = false;
         self.send_audio = cfg.send_audio;
@@ -373,6 +383,9 @@ impl App {
             max_width: self.max_width,
             allow_input: self.allow_input,
             require_approval: self.require_approval,
+            direct:self.direct,
+            unattended:self.unattended,
+            lock_on_disconnect:self.lock_on_disconnect,
             custom_password: self.custom_password_input.clone(),
             clear_password: self.clear_password,
             send_audio: self.send_audio,
@@ -410,12 +423,13 @@ impl App {
                 self.password = saved;
             }
         }
-        self.open_session(ctx, id, self.password.clone(), view_only);
+        let code=std::mem::take(&mut self.access.code);
+        self.open_session(ctx, id, self.password.clone(), view_only,code);
     }
 
-    fn open_session(&mut self, ctx: &Context, id: String, password: String, view_only: bool) {
+    fn open_session(&mut self, ctx: &Context, id: String, password: String, view_only: bool,code:zeroize::Zeroizing<String>) {
         if let Some(window) = self.windows.iter().find(|w| w.device_id == id && !w.session.lock().unwrap_or_else(|e| e.into_inner()).closed) {
-            window.session.lock().unwrap_or_else(|e| e.into_inner()).retry_from_home(&password, view_only);
+            window.session.lock().unwrap_or_else(|e| e.into_inner()).retry_from_home(&password, view_only,code);
             ctx.send_viewport_cmd_to(window.viewport, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(window.viewport, ViewportCommand::Focus);
             return;
@@ -442,6 +456,8 @@ impl App {
         }
         .sanitized();
         let request = control::ConnectRequest {
+            direct:host_cfg.direct,
+            code,
             routes: host_cfg.routes,
             server,
             id: id.clone(),
@@ -470,7 +486,7 @@ impl App {
 
     fn connect_saved_device(&mut self, ctx: &Context, id: &str) {
         if let Some(password) = self.ui.host.history.password_for(id) {
-            self.open_session(ctx, id.to_owned(), password, false);
+            self.open_session(ctx, id.to_owned(), password, false,Default::default());
             return;
         }
         self.device_id = protocol::format_device_id(id);

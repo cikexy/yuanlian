@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub const MAGIC: &[u8] = b"YLV2";
 pub const LIMIT: usize = 12 * 1024 * 1024;
 const HEADER: usize = 24;
+// Internal encoder command bit, outside the negotiated codec mask.
+pub const REFRESH: u32 = 1 << 31;
 // Only these short codes are shared with the paired viewer, never driver
 // messages, addresses or other local details.
 pub fn status_label(reason: &serde_json::Value) -> Option<&'static str> {
@@ -792,6 +794,28 @@ mod tests {
         p
     }
 
+    #[tokio::test]
+    async fn missing_reference_requests_one_keyframe() -> Result<()> {
+        let (tx, mut messages) = mpsc::unbounded_channel();
+        let (input, _frames) = worker(true, Some(tx.downgrade()));
+        for seq in 23..26 {
+            input.direct(packet(seq, &[0, 0, 0, 1, 65, 22]), 0).await?;
+        }
+        drop(input);
+        let msg = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+            .await?
+            .unwrap();
+        let action: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+        assert_eq!(action["action"], "request_keyframe");
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn downgrade_once_without_closing_video() -> Result<()> {
@@ -1287,6 +1311,10 @@ impl Pipeline {
             blocked: false,
         }
     }
+    pub fn suspend(&mut self) {
+        self.current = None;
+        self.blocked = false;
+    }
     // Ok(true) = native path owns this frame. On failure resume JPEG immediately.
     pub fn capture(
         &mut self,
@@ -1313,7 +1341,10 @@ impl Pipeline {
             self.current = None;
             return Ok(false);
         }
+        // A fresh encoder starts at sequence zero with a full keyframe.
+        let refresh = self.codecs.fetch_and(!REFRESH, Ordering::AcqRel) & REFRESH != 0;
         if changed
+            || refresh
             || self.current.as_ref().is_some_and(|(_, _, e)| {
                 e.codec != Codec::best(self.codecs.load(Ordering::Acquire))
             })
@@ -1475,6 +1506,7 @@ pub fn worker(direct: bool, feedback: Feedback) -> (Input, watch::Receiver<Optio
     tokio::task::spawn_blocking(move || {
         let mut d = Decoder::default();
         let mut downgrade: Option<Instant> = None;
+        let mut last_refresh: Option<Instant> = None;
         while let Some((packet, read, _permit, delivery)) = rx.blocking_recv() {
             if frames.is_closed() {
                 break;
@@ -1498,7 +1530,21 @@ pub fn worker(direct: bool, feedback: Feedback) -> (Input, watch::Receiver<Optio
                         break;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // A gap can leave only inter-predicted frames. Ask for a new
+                    // keyframe while keeping the existing recovery deadline.
+                    if d.recovering.is_some()
+                        && !d.is_open()
+                        && last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        && let Some(tx) = feedback.as_ref().and_then(|weak| weak.upgrade())
+                    {
+                        last_refresh = Some(Instant::now());
+                        let msg = serde_json::json!({"type":"control","action":"request_keyframe"});
+                        let _ = tx.send(tokio_tungstenite::tungstenite::Message::text(
+                            msg.to_string(),
+                        ));
+                    }
+                }
                 Err(e) => {
                     if d.codec != Codec::H264 {
                         let msg = serde_json::json!({"type":"control","action":"codec_fallback"});

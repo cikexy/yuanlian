@@ -1,3 +1,4 @@
+import { authorize, register } from './stun-node.js';
 import crypto from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { isValidHostId } from './registry.js';
@@ -23,6 +24,7 @@ function handshake(ctrl, msg, fromHost) {
     ctrl.files = msg.files === true;
     ctrl.nativeVideo = msg.nativeVideo === true;
     ctrl.p2p = msg.p2p === true;
+    ctrl.mux = msg.mux === true;
     ctrl.clipboard = msg.clipboard === true;
   }
   ctrl.step += 1;
@@ -102,6 +104,7 @@ export class Hub {
     this.probes = new Set();
     this.probeLimiter = new SlidingWindowLimiter(180, 60_000);
     this.p2p = new Rendezvous();
+    this.stunWss = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false, clientTracking: false });
     this.controlLimiter = new SlidingWindowLimiter(config.controlConnectionsPerMinute, 60_000);
     this.agentLimiter = new SlidingWindowLimiter(config.agentConnectionsPerMinute, 60_000);
     this.wss = new WebSocketServer({
@@ -140,6 +143,16 @@ export class Hub {
 
     const ip = this.#clientIp(req);
 
+    if (url.pathname === '/ws/stun-node') {
+      const addr = authorize(this.config.stunNodes, req.headers);
+      if (!addr || req.headers.origin || !this.agentLimiter.allow(ip)) {
+        rawHttpError(socket, 403, 'Forbidden');
+        return;
+      }
+      this.stunWss.handleUpgrade(req, socket, head, ws => register(this.p2p, addr, ws));
+      return;
+    }
+
     if (url.pathname === '/ws/probe') {
       if (!this.#originAllowed(req) || !this.probeLimiter.allow(ip) || this.probes.size >= 512) {
         rawHttpError(socket, 429, 'Too Many Requests');
@@ -177,6 +190,7 @@ export class Hub {
   close() {
     for (const ws of this.probes) ws.terminate();
     this.p2p.close();
+    this.stunWss.close();
     clearInterval(this.heartbeatTimer);
     for (const ctrl of this.controls.values()) {
       clearTimeout(ctrl.authTimer);
@@ -377,7 +391,7 @@ export class Hub {
     if (!host.controller) return;
     const ctrl = host.controller;
     if (msg.type === 'p2p_offer') {
-      if (!ctrl.p2p || ctrl.disposeP2P || ctrl.state !== 'paired' || !ctrl.nativeVideo
+      if (!ctrl.p2p || ctrl.disposeP2P || ctrl.state !== 'paired'
           || msg.requestId !== ctrl.id || !Array.isArray(msg.certificate)
           || msg.certificate.length < 128 || msg.certificate.length > 2048
           || !msg.certificate.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
@@ -411,7 +425,8 @@ export class Hub {
       ctrl.state = 'paired';
       ctrl.files = ctrl.files && msg.files === true;
       ctrl.nativeVideo = ctrl.nativeVideo && msg.nativeVideo === true;
-      ctrl.p2p = Boolean(this.p2p.port && ctrl.nativeVideo && ctrl.p2p && msg.p2p === true);
+      ctrl.mux = ctrl.mux && msg.mux === true;
+      ctrl.p2p = Boolean(this.p2p.port && (ctrl.nativeVideo || ctrl.mux) && ctrl.p2p && msg.p2p === true);
       ctrl.clipboard = ctrl.clipboard !== false && msg.clipboard !== false;
       sendJson(ctrl.ws, {
         type: 'connected', proof: msg.proof,

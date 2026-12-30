@@ -41,13 +41,15 @@ function reply(request, address, port, challenge, key) {
 export class Rendezvous {
   constructor() {
     this.pending = new Map();
+    this.nodes = new Map();
     this.sockets = [];
     this.port = 0;
   }
 
-  async listen(port, logger, loopback = false) {
+  async listen(port, logger, loopback = false, family) {
     if (!port && !loopback) return;
     for (const type of ['udp4', 'udp6']) {
+      if (family && family !== (type === 'udp4' ? 'IPv4' : 'IPv6')) continue;
       const socket = dgram.createSocket({ type, ipv6Only: type === 'udp6' });
       socket.on('message', (msg, peer) => this.receive(socket, msg, peer));
       socket.on('error', err => logger.warn?.('[p2p] ' + err.code));
@@ -70,12 +72,15 @@ export class Rendezvous {
     this.sockets = [];
     this.port = 0;
     this.pending.clear();
+    for (const node of this.nodes.values()) node.ws.terminate();
+    this.nodes.clear();
   }
 
   // No open STUN reflector. Allocate short-lived transactions only after
   // mutual capability negotiation and explicit approval by the host.
   pair(start, candidate) {
     const keys = [];
+    const nodes = [...this.nodes].filter(([, n]) => n.ws.readyState === 1);
     const keysForBinding = [crypto.randomBytes(32), crypto.randomBytes(32)];
     const credentials = [0, 1].map(() => ({
       ufrag: crypto.randomBytes(6).toString('hex'),
@@ -96,17 +101,21 @@ export class Rendezvous {
         } };
         this.pending.set(id, state);
         this.pending.set(proof, state);
+        for (const [, node] of nodes) node.issue(id, state);
         tickets[i][family] = id;
       }
     }
     const dispose = () => {
       clearTimeout(timer);
-      for (const key of keys) this.pending.delete(key);
+      for (const key of keys) {
+        this.pending.delete(key);
+        for (const [, node] of nodes) node.forget(key);
+      }
     };
     const timer = setTimeout(dispose, 15000);
     timer.unref();
     for (let i = 0; i < 2; i++) start(i, {
-      port: this.port, tickets: tickets[i], bindingKey: [...keysForBinding[i]],
+      nodes: nodes.map(([addr]) => addr), port: this.port, tickets: tickets[i], bindingKey: [...keysForBinding[i]],
       local: credentials[i], remote: credentials[1 - i],
     });
     return dispose;

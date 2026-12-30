@@ -158,7 +158,14 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
         if(@available(macOS 12.3,*)) {
             dispatch_semaphore_t ready=dispatch_semaphore_create(0);
             __block SCDisplay *target=nil;
+            __block NSArray<SCWindow *> *localPanels=@[];
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
+                NSMutableArray<SCWindow *> *panels=[NSMutableArray array];
+                for(SCWindow *w in content.windows) {
+                    if(w.owningApplication.processID==NSProcessInfo.processInfo.processIdentifier &&
+                       [w.title isEqualToString:@"远联 · 本机隐私屏"]) [panels addObject:w];
+                }
+                localPanels=[panels copy];
                 for(SCDisplay *d in content.displays) if(d.displayID==display){target=d;break;}
                 dispatch_semaphore_signal(ready);
             }];
@@ -191,7 +198,7 @@ void *yl_encoder_open(uint32_t display,uint32_t width,uint32_t fps,uint32_t qual
             if(VTCompressionSessionPrepareToEncodeFrames(e)) return NULL;
             info[2]=2;
             SCStreamConfiguration *cfg=screenConfiguration(w,h,fps,captureCursor);
-            SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:target excludingWindows:localPanels];
             s.stream=[[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
             dispatch_queue_t queue=dispatch_queue_create("io.yuanlian.video",DISPATCH_QUEUE_SERIAL);
             if(![s.stream addStreamOutput:s type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:nil]) return NULL;

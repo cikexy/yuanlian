@@ -353,6 +353,15 @@ impl Exchange {
         verifier: Option<&Verifier>,
         password: &str,
     ) -> Result<Option<String>> {
+        self.step_with_code(data, verifier, password, "")
+    }
+    pub fn step_with_code(
+        &mut self,
+        data: &str,
+        verifier: Option<&Verifier>,
+        password: &str,
+        code: &str,
+    ) -> Result<Option<String>> {
         ensure!(data.len() <= 16384);
         let m: Value = serde_json::from_str(data)?;
         let bytes = |i: usize| decode(m[i].as_str().context(INVALID)?);
@@ -418,7 +427,17 @@ impl Exchange {
                 if finish.is_empty() {
                     return Ok(None);
                 }
-                json!([B64.encode(&finish)])
+                if code.is_empty() {
+                    json!([B64.encode(&finish)])
+                } else {
+                    ensure!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()));
+                    let wrapped = self
+                        .channel
+                        .as_ref()
+                        .context(INVALID)?
+                        .seal(Message::text(code.to_owned()))?;
+                    json!([B64.encode(&finish), B64.encode(&wrapped.into_data())])
+                }
             }
             Stage::Done => bail!(INVALID),
         };
@@ -441,6 +460,24 @@ mod tests {
         let m = a.step(&m, None, "").unwrap().unwrap();
         assert!(b.step(&m, None, "").unwrap().is_none());
         (a.channel.unwrap(), b.channel.unwrap())
+    }
+    #[test]
+    fn final_record_carries_second_factor_inside_tls() {
+        let v = Verifier::new("first").unwrap();
+        let (mut a, msg) =
+            Exchange::viewer("123456789", "session", json!({"id":"viewer"}), "first").unwrap();
+        let mut b = Exchange::host("123456789", "session").unwrap();
+        let m = b.step(&msg, Some(&v), "").unwrap().unwrap();
+        let m = a.step(&m, None, "first").unwrap().unwrap();
+        let m = b.step(&m, None, "").unwrap().unwrap();
+        let m = a.step_with_code(&m, None, "", "987654").unwrap().unwrap();
+        assert!(b.step(&m, None, "").unwrap().is_none());
+        let last: Value = serde_json::from_str(&m).unwrap();
+        let packet = decode(last[1].as_str().unwrap()).unwrap();
+        let c = b.channel.unwrap();
+        assert_eq!(c.open(&packet).unwrap(), Message::text("987654"));
+        let data = a.channel.unwrap().seal(Message::text("next")).unwrap();
+        assert_eq!(c.open(&data.into_data()).unwrap(), Message::text("next"));
     }
     #[test]
     fn mutual_tls_and_replay() {

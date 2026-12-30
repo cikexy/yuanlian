@@ -16,6 +16,9 @@ pub struct Tools {
     pub port: String,
     pub local: String,
     pub remote: String,
+    pub target: String,
+    pub socks: bool,
+    pub session: String,
     pub mappings: Vec<Mapping>,
     pub error: Option<String>,
 }
@@ -55,6 +58,17 @@ fn executable() -> PathBuf {
     }
 }
 
+fn valid_host(host: &str) -> bool {
+    host.parse::<Ipv6Addr>().is_ok()
+        || (host.len() <= 253
+            && host.split('.').all(|part| {
+                !part.is_empty()
+                    && part.len() <= 63
+                    && !part.starts_with('-')
+                    && !part.ends_with('-')
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }))
+}
 impl Tools {
     fn destination(&self) -> Result<(String, u16)> {
         let host = self.host.trim();
@@ -68,16 +82,7 @@ impl Tools {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
             "请填写有效的 SSH 用户名"
         );
-        ensure!(
-            host.parse::<Ipv6Addr>().is_ok()
-                || (host.len() <= 253
-                    && host.split('.').all(|part| !part.is_empty()
-                        && part.len() <= 63
-                        && !part.starts_with('-')
-                        && !part.ends_with('-')
-                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))),
-            "请填写主机名或 IP 地址，不含协议或端口"
-        );
+        ensure!(valid_host(host), "请填写主机名或 IP 地址，不含协议或端口");
         let p = if self.port.trim().is_empty() {
             22
         } else {
@@ -86,23 +91,70 @@ impl Tools {
         Ok((format!("{user}@{host}"), p))
     }
 
-    pub fn terminal(&self) -> Result<()> {
+    fn terminal_args(&self, persistent: bool) -> Result<Vec<String>> {
         let (dest, p) = self.destination()?;
+        let mut args = vec![
+            "-p".to_string(),
+            p.to_string(),
+            "-oServerAliveInterval=15".into(),
+            "-oServerAliveCountMax=3".into(),
+        ];
+        if persistent {
+            args.push("-t".into());
+        }
+        args.push(dest);
+        if persistent {
+            let name = self.session.trim();
+            let name = if name.is_empty() { "yuanlian" } else { name };
+            ensure!(
+                name.len() <= 32
+                    && name.as_bytes()[0].is_ascii_alphanumeric()
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+                "会话名请使用字母、数字、下划线或连字符，并以字母或数字开头"
+            );
+            args.push(format!("tmux new-session -A -s {name}"));
+        }
+        Ok(args)
+    }
+
+    pub fn terminal(&self, persistent: bool) -> Result<()> {
+        let args = self.terminal_args(persistent)?;
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;
             let mut cmd = Command::new(executable());
-            cmd.creation_flags(0x00000010); // New, interactive console.
-            cmd.args(["-p", &p.to_string(), &dest]);
+            cmd.creation_flags(0x00000010);
+            cmd.args(args);
             cmd
         };
         #[cfg(target_os = "macos")]
-        let mut cmd = {
+        let mut cmd = if persistent {
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.arg("-e")
+                .arg(
+                    r#"on run argv
+                set invocation to "/usr/bin/ssh"
+                repeat with a in argv
+                    set invocation to invocation & " " & quoted form of (contents of a)
+                end repeat
+                tell application "Terminal"
+                    activate
+                    do script invocation
+                end tell
+            end run"#,
+                )
+                .arg("--")
+                .args(args);
+            cmd
+        } else {
+            let (dest, p) = self.destination()?;
             let (user, host) = dest.split_once('@').unwrap();
             let address = if host.contains(':') {
                 format!("[{host}]")
             } else {
-                host.to_owned()
+                host.to_string()
             };
             let mut cmd = Command::new("/usr/bin/open");
             cmd.args(["-a", "Terminal", &format!("ssh://{user}@{address}:{p}")]);
@@ -111,9 +163,7 @@ impl Tools {
         #[cfg(not(any(windows, target_os = "macos")))]
         let mut cmd = {
             let mut cmd = Command::new("x-terminal-emulator");
-            cmd.arg("-e")
-                .arg(executable())
-                .args(["-p", &p.to_string(), &dest]);
+            cmd.arg("-e").arg(executable()).args(args);
             cmd
         };
         let mut child = cmd
@@ -128,9 +178,28 @@ impl Tools {
     fn forward(&self) -> Result<(u16, String, Vec<String>)> {
         let (dest, p) = self.destination()?;
         let local = port(&self.local)?;
-        let remote = port(&self.remote)?;
-        let spec = format!("127.0.0.1:{local}:127.0.0.1:{remote}");
-        let label = format!("127.0.0.1:{local}  →  {dest}  ·  127.0.0.1:{remote}");
+        let (switch, spec, label) = if self.socks {
+            (
+                "-D",
+                format!("127.0.0.1:{local}"),
+                format!("SOCKS5 · 127.0.0.1:{local}  →  {dest}"),
+            )
+        } else {
+            let remote = port(&self.remote)?;
+            let target = match self.target.trim() {
+                "" => "127.0.0.1".to_string(),
+                h if h.parse::<Ipv6Addr>().is_ok() => format!("[{h}]"),
+                h => {
+                    ensure!(valid_host(h), "请填写有效目标主机名或 IP");
+                    h.to_string()
+                }
+            };
+            (
+                "-L",
+                format!("127.0.0.1:{local}:{target}:{remote}"),
+                format!("127.0.0.1:{local}  →  {dest}  ·  {target}:{remote}"),
+            )
+        };
         let args = [
             "-NT",
             "-oBatchMode=yes",
@@ -145,7 +214,7 @@ impl Tools {
             "-oServerAliveCountMax=2",
             "-p",
             &p.to_string(),
-            "-L",
+            switch,
             &spec,
             &dest,
         ]
@@ -235,6 +304,41 @@ impl Drop for Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_and_forward_arguments() {
+        let mut t = Tools {
+            user: "test".into(),
+            host: "lab.local".into(),
+            local: "11800".into(),
+            remote: "443".into(),
+            target: "docs.local".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.terminal_args(true).unwrap().last().unwrap(),
+            "tmux new-session -A -s yuanlian"
+        );
+        for name in ["-bad", "hello world", "a;b", "a$HOME", "x:y"] {
+            t.session = name.into();
+            assert!(t.terminal_args(true).is_err());
+        }
+        assert!(
+            t.forward()
+                .unwrap()
+                .2
+                .contains(&"127.0.0.1:11800:docs.local:443".into())
+        );
+        t.target = "foo:bar".into();
+        assert!(t.forward().is_err());
+        t.socks = true;
+        assert!(
+            t.forward()
+                .unwrap()
+                .2
+                .windows(2)
+                .any(|w| w == ["-D", "127.0.0.1:11800"])
+        );
+    }
     #[test]
     fn local_forward_only_and_no_shell_arguments() {
         let mut t = Tools {

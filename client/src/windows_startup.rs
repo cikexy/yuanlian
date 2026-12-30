@@ -68,6 +68,10 @@ pub fn log(event: &str) {
         let _ = writeln!(f, "{} {event}", chrono::Local::now().format("%F %T"));
     }
 }
+pub fn supports_curtain()->bool{
+    let mut v=Version{size:size_of::<Version>() as u32,..Default::default()};
+    unsafe {RtlGetVersion(&mut v)==0 && v.build>=19041 && GetSystemMetrics(SM_REMOTESESSION)==0}
+}
 pub fn init() {
     let mut v = Version {
         size: size_of::<Version>() as u32,

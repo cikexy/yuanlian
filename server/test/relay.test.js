@@ -122,7 +122,7 @@ async function registerHost(env, overrides = {}) {
   return { client, id: registered.id, secret: registered.secret };
 }
 
-async function startSession(env, host, { clipboard = true, files = false, nativeHost = false, nativeViewer = false, p2p = false } = {}) {
+async function startSession(env, host, { clipboard = true, files = false, nativeHost = false, nativeViewer = false, p2p = false, hostMux = false, viewerMux = false } = {}) {
   const ctrl = await Client.connect(env.controlUrl(host.id));
   const requesting = await ctrl.nextJson('requesting');
   const incoming = await host.client.nextJson('incoming');
@@ -132,11 +132,11 @@ async function startSession(env, host, { clipboard = true, files = false, native
   for (let step = 1; step <= 5; ++step) {
     const [from, to] = step % 2 ? [ctrl, host.client] : [host.client, ctrl];
     const data = JSON.stringify(['opaque-or-tls', step]);
-    from.sendJson({ type: 'auth', requestId, data, files, nativeVideo: nativeViewer, p2p, clipboard });
+    from.sendJson({ type: 'auth', requestId, data, files, nativeVideo: nativeViewer, p2p, mux: viewerMux, clipboard });
     assert.deepEqual(await to.nextJson('auth'), { type: 'auth', step, requestId, data });
   }
   const proof = 'A'.repeat(44);
-  host.client.sendJson({ type: 'auth_result', requestId, proof, ok: true, files, nativeVideo: nativeHost, p2p, clipboard });
+  host.client.sendJson({ type: 'auth_result', requestId, proof, ok: true, files, nativeVideo: nativeHost, p2p, mux: hostMux, clipboard });
   const connected = await ctrl.nextJson('connected');
   assert.equal(connected.proof, proof);
   const peerConnected = await host.client.nextJson('peer_connected');
@@ -464,6 +464,24 @@ test('P2P requires approval, a live session and relay-verified addresses', async
   }
 });
 
+test('JPEG-only sessions need mutual multiplexing support before P2P', async () => {
+  for (const [hostMux, viewerMux] of [[true, false], [false, true], [true, true]]) {
+    const env = await makeServer();
+    try {
+      await env.app.hub.p2p.listen(0, silentLogger, true);
+      const host = await registerHost(env);
+      const { ctrl, connected, peerConnected } = await startSession(env, host,
+        { hostMux, viewerMux, p2p: true });
+      assert.equal(connected.nativeVideo, false);
+      assert.equal(connected.p2p, hostMux && viewerMux);
+      assert.equal(peerConnected.p2p, connected.p2p);
+      ctrl.close();
+    } finally {
+      await env.cleanup();
+    }
+  }
+});
+
 test('native video requires mutual support', async () => {
   for (const [nativeHost, nativeViewer] of [[false,true], [true,false], [true,true]]) {
     const env = await makeServer();
@@ -523,5 +541,35 @@ test('only primary-issued cluster tickets register the same ID on a replica', as
   } finally {
     await primary.cleanup();
     await replica.cleanup();
+  }
+});
+
+test('independent STUN listeners require an allowlisted endpoint and matching secret', async () => {
+  const addr = '127.0.0.1:3478';
+  const secret = 'bc'.repeat(32);
+  assert.throws(() => loadConfig({ stunNodes: addr + '=invalid' }));
+  assert.throws(() => loadConfig({ stunNodes: addr + '=' + secret + ',127.0.0.1:3479=' + secret }));
+  const env = await makeServer({ stunNodes: addr + '=' + secret });
+  try {
+    const join = (endpoint, key) => Client.connect('ws://' + env.base + '/ws/stun-node', {
+      headers: { 'X-Yuanlian-Stun': endpoint, Authorization: 'Bearer ' + key }
+    });
+    await assert.rejects(join(addr, 'a'.repeat(64)), { statusCode: 403 });
+    await assert.rejects(join('127.0.0.1:9999', secret), { statusCode: 403 });
+    const client = await join(addr, secret);
+    const configs = [], results = [];
+    const dispose = env.app.hub.p2p.pair((i,c) => { configs[i] = c; }, (i,p) => results.push(p));
+    assert.deepEqual(configs[0].nodes, [addr]);
+    assert.ok(!JSON.stringify(configs).includes(secret));
+    const first = await client.next(() => true);
+    assert.deepEqual(Object.keys(first.json).sort(), ['family','id','key']);
+    dispose();
+    client.sendJson({ id:first.json.id, address:'127.0.0.1', port:3333 });
+    client.close();
+    await client.closed;
+    assert.deepEqual(results, []);
+    assert.equal(env.app.hub.p2p.pending.size, 0);
+  } finally {
+    await env.cleanup();
   }
 });

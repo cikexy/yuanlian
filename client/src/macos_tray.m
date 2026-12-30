@@ -2,8 +2,8 @@
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 
-// Do not replace winit's application or window delegate. The only operation
-// callable off the main thread is yl_tray_show_async.
+// Do not replace winit's application or window delegate. Background calls
+// for the tray and the privacy panels dispatch all UI work to the main queue.
 @interface YLTray : NSObject
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, strong) NSStatusItem *item;
@@ -122,4 +122,86 @@ void yl_tray_remove(void) {
     [NSNotificationCenter.defaultCenter removeObserver:tray];
     [NSStatusBar.systemStatusBar removeStatusItem:tray.item];
     tray = nil;
+}
+
+// A visible local stop button is kept above each click-through backdrop.
+// Only the local approval dialog can request this. Never change input policy.
+@interface YLPrivacy : NSObject
+@property(nonatomic,strong) NSMutableArray<NSPanel *> *panels;
+@property(atomic) BOOL stopped;
+- (void)stop:(id)sender;
+@end
+@implementation YLPrivacy
+- (void)stop:(id)sender { self.stopped = YES; }
+@end
+
+static YLPrivacy *privacy;
+static NSPanel *privacyPanel(NSRect rect) {
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:rect
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    panel.title = @"远联 · 本机隐私屏";
+    panel.releasedWhenClosed = NO;
+    panel.hidesOnDeactivate = NO;
+    panel.hasShadow = NO;
+    panel.level = NSStatusWindowLevel + 1;
+    panel.backgroundColor = NSColor.blackColor;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+    return panel;
+}
+
+bool yl_curtain_open(void) {
+    __block BOOL ok = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (privacy || !NSScreen.screens.count) return;
+        YLPrivacy *session = [YLPrivacy new];
+        session.panels = [NSMutableArray array];
+        for (NSScreen *screen in NSScreen.screens) {
+            NSRect frame = screen.frame;
+            NSPanel *cover = privacyPanel(frame);
+            cover.ignoresMouseEvents = YES;
+            NSTextField *label = [NSTextField labelWithString:@"远联  ·  远程协助中"];
+            label.textColor = NSColor.whiteColor;
+            label.font = [NSFont systemFontOfSize:20 weight:NSFontWeightMedium];
+            [label sizeToFit];
+            [label setFrameOrigin:NSMakePoint((frame.size.width-label.frame.size.width)/2, frame.size.height/2)];
+            [cover.contentView addSubview:label];
+            [session.panels addObject:cover];
+            [cover orderFrontRegardless];
+
+            NSPanel *bar = privacyPanel(NSMakeRect(NSMinX(frame)+20, NSMinY(frame)+48, 182, 40));
+            bar.level = cover.level + 1;
+            NSButton *end = [NSButton buttonWithTitle:@"结束协助并恢复显示" target:session action:@selector(stop:)];
+            end.frame = bar.contentView.bounds;
+            [bar.contentView addSubview:end];
+            [session.panels addObject:bar];
+            [bar orderFrontRegardless];
+        }
+        for (NSPanel *panel in session.panels) {
+            if (!panel.visible) {
+                for (NSPanel *p in session.panels) [p orderOut:nil];
+                return;
+            }
+        }
+        [NSNotificationCenter.defaultCenter addObserver:session selector:@selector(stop:)
+            name:NSApplicationDidChangeScreenParametersNotification object:nil];
+        privacy = session;
+        ok = YES;
+    });
+    return ok;
+}
+
+bool yl_curtain_stopped(void) {
+    // Only this worker publishes and clears privacy. The button changes an atomic property.
+    return privacy.stopped;
+}
+
+void yl_curtain_close(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!privacy) return;
+        [NSNotificationCenter.defaultCenter removeObserver:privacy];
+        for (NSPanel *panel in privacy.panels) [panel orderOut:nil];
+        privacy = nil;
+    });
 }

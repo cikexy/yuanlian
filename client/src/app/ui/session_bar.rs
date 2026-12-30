@@ -47,9 +47,9 @@ impl SessionWindow {
             .session_started
             .map(|start| start.elapsed().as_secs())
             .unwrap_or(0);
-        let display_label = {
+        let (display_label,monitor_count,monitor_index) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            format!("显示器 {}", guard.monitor_index + 1)
+            (format!("显示器 {}", guard.monitor_index + 1),guard.monitor_count,guard.monitor_index)
         };
 
         let mut cc_clicked = false;
@@ -97,11 +97,24 @@ impl SessionWindow {
                                 tab.on_hover_text(format!("{peer_name} · {platform_label}"));
                             }
                             ui.add_space(6.0);
+                            if monitor_count>1 && icon_button(ui,Icon::Grid,28.,"多屏拼接与独立窗口（仅直连）").clicked(){
+                                if self.shared.lock().unwrap().link.as_ref().is_some_and(|l|l.live()){
+                                    self.overview.active=!self.overview.active;
+                                }else{self.ui.toast("多屏预览需要 P2P 直连",true);}
+                            }
+                            if monitor_count>1 && monitor_count<=6 && width>760.+monitor_count as f32*30.{
+                                for i in 0..monitor_count{
+                                    if ui.selectable_label(i==monitor_index,format!("屏 {}",i+1)).clicked(){
+                                        self.send_host_control("select_monitor",Some(&i.to_string()));
+                                    }
+                                }
+                            }else{
                             let chip = display_chip(ui, &display_label, resolution);
                             if !platform_label.is_empty() {
                                 chip.on_hover_text(format!(
                                     "{peer_name} · {platform_label} · 当前共享的{display_label}（{resolution}）"
                                 ));
+                            }
                             }
                             ui.add_space(4.0);
                             if icon_button(ui, Icon::SwitchScreen, 32.0, "切换下一个屏幕（Ctrl+Alt+→）")
@@ -888,10 +901,10 @@ impl SessionWindow {
         fps_text: &str,
         host_cfg: &Config,
     ) {
-        let (decode_ms, path, native, lan_note, codec_note, host_version, video_target, cipher) = {
+        let (decode_ms, path, native, lan_note, codec_note, host_version, video_target, cipher, mux) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.frame_latency_ms, s.video_path, s.frame.as_ref().and_then(|f| f.native.as_ref()).map(|p|p.stats),
-                s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target, s.cipher)
+                s.lan_note, s.codec_note.clone(), s.host_version.clone(), s.video_target, s.cipher,s.link.as_ref().is_some_and(|l|l.live()))
         };
         let direct = path.direct();
         let hardware = direct && decode_ms.is_none();
@@ -952,7 +965,7 @@ impl SessionWindow {
                         stats_row(ui, "画面分辨率", resolution);
                         stats_divider(ui);
                         if let Some(cipher)=cipher {
-                            stats_row(ui, "控制通道", "中继转发（端到端加密）");
+                            stats_row(ui, "控制通道", if mux {"P2P 直连（QUIC）"}else{"中继转发（端到端加密）"});
                             stats_row(ui, "设备认证", "双向证书 · OPAQUE");
                             stats_row(ui, "会话加密", cipher);
                             stats_row(ui, "中继信令", if secure {"WSS"} else {"WS（未加密）"});
@@ -963,7 +976,8 @@ impl SessionWindow {
                             stats_row(ui,"探测超时 / 切换",&format!("{} / 3 · {} 次",sample.missed,switches));
                         }else if switches>0 {stats_row(ui,"中继切换",&format!("{switches} 次"));}
                         let delivery=native.and_then(|n|n.delivery);
-                        stats_row(ui, "画面通道", path.label_for(delivery));
+                        stats_row(ui, "画面通道", if mux && matches!(path,crate::control::VideoPath::Relay) {"P2P 直连（QUIC）"}else if mux && matches!(path,crate::control::VideoPath::Lan) {"局域网直连（QUIC）"}else{path.label_for(delivery)});
+                        stats_row(ui,"文件通道",if mux {"仅 P2P · 已就绪"}else{"等待直连"});
                         if let Some(d)=delivery {
                             stats_row(ui,"数据报 / 修复",&format!("{} 帧 / {} 帧",d.frames,d.repaired));
                             if d.fallback {stats_row(ui,"传输回退","已切回可靠传输");}

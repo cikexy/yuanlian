@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::host_state::HostState;
 
+pub const MIC_MAGIC: &[u8; 4] = b"YLM1";
 pub const AUDIO_MAGIC: &[u8; 4] = b"YLA1";
 pub const AUDIO_HEADER_LEN: usize = 16;
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -210,25 +211,48 @@ where
     Ok((stream, failed))
 }
 
-fn run_capture_thread(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Arc<AtomicBool>) -> Result<()> {
+fn run_capture_thread(
+    state: Arc<HostState>,
+    tx: mpsc::Sender<Message>,
+    stop: Arc<AtomicBool>,
+    direct: Option<crate::mux::Link>,
+) -> Result<()> {
+    let mic = direct.is_some();
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| anyhow!("未找到默认声音输出设备"))?;
-    let supported = device
-        .default_output_config()
-        .map_err(|error| anyhow!("无法读取默认输出设备配置：{error}"))?;
+    let device = if mic {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    }
+    .ok_or_else(|| anyhow!("未找到声音设备"))?;
+    let supported = if mic {
+        device.default_input_config()
+    } else {
+        device.default_output_config()
+    }?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.config();
     let (stream, failed) = match format {
-        SampleFormat::F32 => build_capture_stream::<f32>(&device, config, tx.clone(), stop.clone())?,
-        SampleFormat::I16 => build_capture_stream::<i16>(&device, config, tx.clone(), stop.clone())?,
-        SampleFormat::U16 => build_capture_stream::<u16>(&device, config, tx.clone(), stop.clone())?,
-        SampleFormat::I32 => build_capture_stream::<i32>(&device, config, tx.clone(), stop.clone())?,
-        SampleFormat::U32 => build_capture_stream::<u32>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::F32 => {
+            build_capture_stream::<f32>(&device, config, tx.clone(), stop.clone())?
+        }
+        SampleFormat::I16 => {
+            build_capture_stream::<i16>(&device, config, tx.clone(), stop.clone())?
+        }
+        SampleFormat::U16 => {
+            build_capture_stream::<u16>(&device, config, tx.clone(), stop.clone())?
+        }
+        SampleFormat::I32 => {
+            build_capture_stream::<i32>(&device, config, tx.clone(), stop.clone())?
+        }
+        SampleFormat::U32 => {
+            build_capture_stream::<u32>(&device, config, tx.clone(), stop.clone())?
+        }
         SampleFormat::I8 => build_capture_stream::<i8>(&device, config, tx.clone(), stop.clone())?,
         SampleFormat::U8 => build_capture_stream::<u8>(&device, config, tx.clone(), stop.clone())?,
-        SampleFormat::F64 => build_capture_stream::<f64>(&device, config, tx.clone(), stop.clone())?,
+        SampleFormat::F64 => {
+            build_capture_stream::<f64>(&device, config, tx.clone(), stop.clone())?
+        }
         other => bail!("暂不支持该音频采样格式：{other:?}"),
     };
     stream
@@ -237,8 +261,19 @@ fn run_capture_thread(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Ar
     // Clears any previous "unavailable" notice on the controller (and marks
     // audio as available once the loopback stream is actually running).
     notify_audio_status(&tx, true, None);
-    state.log("info", "已开始向控制端共享本机系统声音");
-    while !stop.load(Ordering::Relaxed) && !tx.is_closed() && !failed.load(Ordering::Relaxed) {
+    state.log(
+        "info",
+        if mic {
+            "已开始向控制端共享麦克风"
+        } else {
+            "已开始向控制端共享本机系统声音"
+        },
+    );
+    while !stop.load(Ordering::Relaxed)
+        && !tx.is_closed()
+        && !failed.load(Ordering::Relaxed)
+        && direct.as_ref().is_none_or(|link| link.live())
+    {
         std::thread::sleep(Duration::from_millis(60));
     }
     drop(stream);
@@ -254,7 +289,10 @@ fn run_capture_thread(state: Arc<HostState>, tx: mpsc::Sender<Message>, stop: Ar
 /// audio playback; only host-side capture is skipped there.
 #[cfg(target_os = "macos")]
 fn loopback_supported_by_os() -> bool {
-    let Ok(output) = std::process::Command::new("sw_vers").arg("-productVersion").output() else {
+    let Ok(output) = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+    else {
         return false;
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -289,6 +327,47 @@ fn notify_audio_status(tx: &mpsc::Sender<Message>, available: bool, reason: Opti
     let _ = tx.try_send(Message::Text(payload.to_string().into()));
 }
 
+// The local approval UI grants this for one session only. No relay path.
+pub fn microphone(state: Arc<HostState>, link: crate::mux::Link, request: String) -> CaptureHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || {
+        while !flag.load(Ordering::Acquire) && !link.live() {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if flag.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        let stopped = flag.clone();
+        let capture = state.clone();
+        let direct = link.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run_capture_thread(capture.clone(), tx, stopped, Some(direct)) {
+                capture.log("warn", format!("麦克风不可用：{e}"));
+            }
+        });
+        while link.live() && !flag.load(Ordering::Acquire) {
+            match rx.blocking_recv() {
+                Some(Message::Binary(p)) if p.starts_with(AUDIO_MAGIC) => {
+                    let mut data = p.to_vec();
+                    data[..4].copy_from_slice(MIC_MAGIC);
+                    link.voice(data);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        flag.store(true, Ordering::Release);
+        if let Some(c) = &mut state.runtime.lock().unwrap().connected
+            && c.request_id == request
+        {
+            c.microphone = false;
+        }
+    });
+    CaptureHandle { stop }
+}
+
 /// Starts system-audio loopback capture on a dedicated thread. Failures are
 /// reported to the host log and to the controller, and never interrupt screen
 /// sharing; transient failures (default device changes etc.) are retried.
@@ -315,7 +394,12 @@ pub fn spawn_capture(state: Arc<HostState>, tx: mpsc::Sender<Message>) -> Captur
             // permanently unavailable device does not flood the log.
             let mut failures = 0u32;
             while !stop_thread.load(Ordering::Relaxed) && !tx.is_closed() {
-                match run_capture_thread(state_thread.clone(), tx.clone(), stop_thread.clone()) {
+                match run_capture_thread(
+                    state_thread.clone(),
+                    tx.clone(),
+                    stop_thread.clone(),
+                    None,
+                ) {
                     Ok(()) => break,
                     Err(error) => {
                         notify_audio_status(&tx, false, Some(&error.to_string()));
@@ -508,10 +592,11 @@ impl AudioPlayer {
                 // Windows playback path used by v0.6.0 (which worked on real
                 // Windows machines): WinMM waveOut first, cpal/WASAPI fallback
                 // when waveOut cannot be opened.
-                let winmm_error = match winmm::run(queue_thread.clone(), stop_thread.clone(), ready_tx.clone()) {
-                    Ok(()) => return,
-                    Err(error) => error,
-                };
+                let winmm_error =
+                    match winmm::run(queue_thread.clone(), stop_thread.clone(), ready_tx.clone()) {
+                        Ok(()) => return,
+                        Err(error) => error,
+                    };
                 if stop_thread.load(Ordering::Relaxed) {
                     return;
                 }
@@ -532,18 +617,20 @@ impl AudioPlayer {
         #[cfg(not(target_os = "windows"))]
         let spawned = std::thread::Builder::new()
             .name("yuanlian-audio-playback".to_string())
-            .spawn(move || match run_playback_thread(queue_thread, stop_thread.clone()) {
-                Ok(stream) => {
-                    let _ = ready_tx.send(Ok(()));
-                    while !stop_thread.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(60));
+            .spawn(
+                move || match run_playback_thread(queue_thread, stop_thread.clone()) {
+                    Ok(stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        while !stop_thread.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        drop(stream);
                     }
-                    drop(stream);
-                }
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                }
-            });
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                },
+            );
         if let Err(error) = spawned {
             return Err(format!("无法启动声音播放线程：{error}"));
         }
@@ -675,7 +762,11 @@ mod winmm {
                 lp_next: ptr::null_mut(),
                 reserved: 0,
             });
-            Self { samples, hdr, in_flight: false }
+            Self {
+                samples,
+                hdr,
+                in_flight: false,
+            }
         }
     }
 
@@ -713,27 +804,25 @@ mod winmm {
             cb_size: 0,
         };
         let mut handle: Handle = ptr::null_mut();
-        let opened = unsafe {
-            waveOutOpen(
-                &mut handle,
-                WAVE_MAPPER,
-                &format,
-                CALLBACK_NULL,
-                0,
-                0,
-            )
-        };
+        let opened = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &format, CALLBACK_NULL, 0, 0) };
         if opened != 0 {
-            return Err(format!("无法打开 Windows 声音输出：{}（{opened}）", error_text(opened)));
+            return Err(format!(
+                "无法打开 Windows 声音输出：{}（{opened}）",
+                error_text(opened)
+            ));
         }
 
         let mut buffers: Vec<Buffer> = (0..BUFFER_COUNT).map(|_| Buffer::new()).collect();
         let header_size = std::mem::size_of::<WaveHdr>() as u32;
         for buffer in buffers.iter_mut() {
-            let prepared = unsafe { waveOutPrepareHeader(handle, buffer.hdr.as_mut(), header_size) };
+            let prepared =
+                unsafe { waveOutPrepareHeader(handle, buffer.hdr.as_mut(), header_size) };
             if prepared != 0 {
                 cleanup(handle, &mut buffers[..]);
-                return Err(format!("准备 Windows 声音缓冲区失败：{}（{prepared}）", error_text(prepared)));
+                return Err(format!(
+                    "准备 Windows 声音缓冲区失败：{}（{prepared}）",
+                    error_text(prepared)
+                ));
             }
         }
         *ready_sent = true;
@@ -757,7 +846,10 @@ mod winmm {
                 }
                 let written = unsafe { waveOutWrite(handle, buffer.hdr.as_mut(), header_size) };
                 if written != 0 {
-                    result = Err(format!("向 Windows 声音设备写入失败：{}（{written}）", error_text(written)));
+                    result = Err(format!(
+                        "向 Windows 声音设备写入失败：{}（{written}）",
+                        error_text(written)
+                    ));
                     break;
                 }
                 buffer.in_flight = true;
@@ -794,7 +886,9 @@ mod tests {
 
     #[test]
     fn audio_frame_roundtrip_and_validation() {
-        let pcm: Vec<i16> = (0..AUDIO_CHUNK_I16).map(|i| (i as i16).wrapping_mul(31)).collect();
+        let pcm: Vec<i16> = (0..AUDIO_CHUNK_I16)
+            .map(|i| (i as i16).wrapping_mul(31))
+            .collect();
         let bytes = build_audio_frame(7, &pcm);
         assert_eq!(&bytes[..4], b"YLA1");
         assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 7);
@@ -883,9 +977,9 @@ mod tests {
             host_tx,
             input_tx,
             reconnect_tx,
-            history: Arc::new(crate::history::HistoryStore::load(std::path::PathBuf::from(
-                "/tmp/yuanlian-audio-test/history.json",
-            ))),
+            history: Arc::new(crate::history::HistoryStore::load(
+                std::path::PathBuf::from("/tmp/yuanlian-audio-test/history.json"),
+            )),
             save_lock: Mutex::new(()),
         });
 
@@ -932,7 +1026,9 @@ mod tests {
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
                 Err(_) => break,
             }
         }

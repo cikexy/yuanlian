@@ -7,6 +7,8 @@ mod autostart;
 mod clipboard;
 mod control;
 mod discovery;
+mod desktop_guard;
+mod privacy;
 mod fonts;
 mod history;
 mod host;
@@ -22,6 +24,9 @@ mod lan;
 #[cfg(target_os = "macos")]
 mod macos_desktop;
 mod native;
+mod access;
+mod mux;
+mod overview;
 mod p2p;
 mod datagram;
 mod protocol;

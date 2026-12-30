@@ -38,6 +38,7 @@ pub struct LogEntry {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedInfo {
+    pub microphone:bool,
     pub request_id: String,
     pub connected_at_ms: u64,
     /// Who is controlling this computer, when the relay supplied it.
@@ -96,7 +97,8 @@ impl Runtime {
 
 #[derive(Debug, Clone)]
 pub enum HostCommand {
-    Approve { request_id: String, allow: bool },
+    Approve { request_id: String, allow: bool, microphone:bool, curtain:bool },
+    StopMicrophone,
     Disconnect,
 }
 

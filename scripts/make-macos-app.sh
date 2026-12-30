@@ -46,6 +46,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>仅在你为本次远程协助勾选共享麦克风并同意连接后，向直连的对方发送语音。</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>远联需要录制系统音频，以便把本机正在播放的声音共享给远程控制端。</string>
   <key>NSScreenCaptureUsageDescription</key>

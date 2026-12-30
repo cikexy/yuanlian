@@ -82,7 +82,7 @@ pub fn resolve_geometry(selected: Option<usize>) -> std::result::Result<MonitorR
 
 // Keep the first intermediate preview cheap on high-DPI displays. Later
 // frames use the negotiated resolution and full-quality filter.
-fn preview(image: &image::RgbaImage, max_width: u32, quality: u8) -> Result<CapturedFrame> {
+pub(crate) fn preview(image: &image::RgbaImage, max_width: u32, quality: u8) -> Result<CapturedFrame> {
     let (w,h)=image.dimensions();
     let width=max_width.clamp(640,1280);
     if w<=width || h==0 {return encode_capture(image,width,quality.min(60));}
@@ -172,6 +172,7 @@ pub async fn run_capture(
     relay_native: Arc<AtomicBool>,
     codecs: Arc<std::sync::atomic::AtomicU32>,
     p2p: Option<crate::p2p::Attempt>,
+    link: crate::mux::Link,
 ) {
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
@@ -194,7 +195,21 @@ pub async fn run_capture(
             "version": env!("CARGO_PKG_VERSION"), "reason": reason,
             "targetFps": target.map(|v| v.0), "targetBps": target.map(|v| v.1),
         });
-        let _ = control.try_send(Message::Text(status.to_string().into()));
+        let message=Message::Text(status.to_string().into());
+        if reason=="desktop_resumed" {
+            // Only the capture thread sends this transition. Retry if the control
+            // queue is temporarily full so JPEG sessions don't retain the pause.
+            let mut msg=message;
+            for _ in 0..50 {
+                match control.try_send(msg){
+                    Err(TrySendError::Full(m))=>msg=m,
+                    _=>return,
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }else{
+            let _=control.try_send(message);
+        }
     };
     report("starting", None);
     #[cfg(test)]
@@ -204,7 +219,11 @@ pub async fn run_capture(
             crate::native::Pipeline::new(native_rx,relay_native,codecs),report)).await;
         return;
     }
-    let connection = offer.serve(direct.clone(), state.clone(), route, p2p);
+    // A peer without native video still gets JPEG, files and controls over QUIC.
+    // Never switch its capture pipeline to a codec it did not negotiate.
+    let route = if relay_native.load(Ordering::Acquire) { route }
+        else { tokio::sync::watch::Sender::new(None) };
+    let connection = offer.serve(direct.clone(), state.clone(), route, p2p, link);
     let mut capture = tokio::task::spawn_blocking(move || capture_loop(state, tx, stop, monitor_rx, visible, direct, crate::native::Pipeline::new(native_rx, relay_native, codecs), report));
     tokio::select! {
         _ = &mut capture => {}
@@ -238,6 +257,18 @@ fn capture_loop(
     mut pipeline: crate::native::Pipeline,
     report: impl Fn(&str, Option<(u32, u32)>),
 ) {
+    let mut guard=crate::desktop_guard::Guard::default();
+    let mut paused=false;
+    let mut last_notice=Instant::now();
+    while !guard.ready(){
+        if stop.load(Ordering::Relaxed)||tx.is_closed(){return;}
+        if !paused || last_notice.elapsed()>=Duration::from_secs(1){
+            report("desktop_paused",None);
+            last_notice=Instant::now();
+            paused=true;
+        }
+        sleep_interruptible(Duration::from_millis(160),&stop);
+    }
     let selected = state.config_snapshot().monitor;
     let mut monitor = match resolve_monitor(selected) {
         Ok((monitor, _)) => monitor,
@@ -253,6 +284,36 @@ fn capture_loop(
     let mut last_target = None;
 
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+        if !guard.ready() {
+            if !paused {
+                pipeline.suspend();
+                let _=direct.send(None);
+                let _=state.input_tx.send(InputCmd::ReleaseAll);
+                state.log("info","交互桌面不可用，已暂停画面和键鼠");
+            }
+            if !paused || last_notice.elapsed()>=Duration::from_secs(1){
+                report("desktop_paused",None);
+                last_notice=Instant::now();
+            }
+            paused=true;
+            sleep_interruptible(Duration::from_millis(160),&stop);
+            continue;
+        }
+        if paused {
+            let selection=*monitor_rx.borrow_and_update();
+            let Ok((next,rect))=resolve_monitor(selection) else {
+                sleep_interruptible(Duration::from_millis(250),&stop);
+                continue;
+            };
+            monitor=next;
+            let _=state.input_tx.send(InputCmd::SetGeometry(Some(rect)));
+            paused=false;
+            seq=0;
+            consecutive_failures=0;
+            last_target=None;
+            report("desktop_resumed",None);
+            state.log("info","交互桌面已恢复，重新开始采集");
+        }
         if !visible.load(Ordering::Relaxed) {
             sleep_interruptible(Duration::from_millis(80), &stop);
             continue;
