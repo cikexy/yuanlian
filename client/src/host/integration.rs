@@ -16,6 +16,13 @@ async fn wait(f: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires Node and relay dependencies installed in server"]
 async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
+    run_session(false).await
+}
+
+mod files;
+mod extensions;
+
+async fn run_session(check_files:bool) -> anyhow::Result<()> {
     let dir = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -27,6 +34,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             "/../scripts/test-secure-relay.mjs"
         ))
         .arg(&dir)
+        .arg(if check_files {"--extensions"} else {""})
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -182,6 +190,12 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
                 eprintln!("Switched to H.264 without disconnect");
             }
         }
+        if check_files {
+            files::exercise(&dir,&state,&viewer,direct).await?;
+            handle.tx.send(control::Command::Disconnect).unwrap();
+            wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+            break
+        }
         let mut baseline = String::new();
         if direct {
             use tokio::io::AsyncWriteExt;
@@ -263,7 +277,18 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
         handle.tx.send(control::Command::Disconnect).unwrap();
         wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
     }
-    if direct {
+    if check_files{
+        use tokio::io::AsyncWriteExt;
+        node.stdin.as_mut().unwrap().write_all(b"evidence\n").await?;
+        let counts=lines.next_line().await?.unwrap();
+        eprintln!("WS {counts}");
+        let report:Value=serde_json::from_str(&counts)?;
+        assert_eq!(report["leaks"],0);
+        let bytes=report["bytes"].as_u64().unwrap();
+        assert!(bytes>0);
+        if direct{assert!(bytes<128*1024)}else{assert!(bytes>1024*1024)}
+    }
+    if direct && !check_files {
         use tokio::io::AsyncWriteExt;
         let key = format!("{} · 987654321", state.config_snapshot().server);
         let fp = state.history.pins()[&key].clone();
@@ -332,7 +357,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
         assert!(state.history.folders(&key, &fp).is_empty());
     }
     // A new controller must authenticate even when local confirmation is off.
-    if !direct {
+    if !direct && !check_files {
         let key = format!("{} · 987654321", state.config_snapshot().server);
         state.history.unpin(&key);
         {

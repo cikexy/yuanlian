@@ -30,6 +30,10 @@ fn restrict_discovery_to_secure_signaling_and_public_peers() {
     }
 }
 
+pub(crate) async fn extension_pair(mode:&str)->Result<(Path,Path,tokio::process::Child)> {
+    timeout(SETUP,pair("127.0.0.1",mode)).await?
+}
+
 async fn pair(host: &str, mode: &str) -> Result<(Path, Path, tokio::process::Child)> {
     let mut child = tokio::process::Command::new("node")
         .arg(concat!(

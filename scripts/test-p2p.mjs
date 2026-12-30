@@ -17,7 +17,7 @@ async function bind() {
   return socket;
 }
 const nat = [];
-if (mode === 'nat' || mode === 'blocked') {
+if (mode === 'nat' || mode === 'blocked' || mode === 'impaired') {
   for (let i = 0; i < 2; i++) {
     const inside = await bind(), outside = await bind();
     const mapping = { inside, outside };
@@ -34,7 +34,12 @@ if (mode === 'nat' || mode === 'blocked') {
       const other = nat[1 - i];
       if (!mapping.port || src.port !== other.port || mode === 'blocked') return;
       other.open = true;
-      if (mapping.open) other.outside.send(bytes, mapping.port, ip);
+      if (!mapping.open) return;
+      if (mode === 'impaired') {
+        mapping.packets = (mapping.packets ?? 0) + 1;
+        if (mapping.packets % 173 === 0) return;
+        setTimeout(() => other.outside.send(bytes, mapping.port, ip), 3);
+      } else other.outside.send(bytes, mapping.port, ip);
     });
   }
 }

@@ -1,0 +1,168 @@
+use super::*;
+use data_encoding::HEXLOWER;
+use ring::hkdf::{HKDF_SHA256, Prk};
+use sha2::{Digest, Sha256};
+
+#[tokio::test]
+async fn read_split_coalesced_truncated_and_oversize() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, mut reader) = tokio::io::duplex(256);
+    let b = [23u8; 32];
+    let send = async {
+        writer.write_all(&[0]).await?;
+        tokio::task::yield_now().await;
+        writer.write_all(&[0, 0, 32]).await?;
+        writer.write_all(&b).await?;
+        writer
+            .write_all(&[&32u32.to_be_bytes()[..], &b, &32u32.to_be_bytes(), &b[..8]].concat())
+            .await?;
+        writer.shutdown().await
+    };
+    let receive = async {
+        assert_eq!(wire::read(&mut reader).await?, b);
+        assert_eq!(wire::read(&mut reader).await?, b);
+        assert!(wire::read(&mut reader).await.is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    let (sent, received) = tokio::join!(send, receive);
+    sent?;
+    received?;
+    for bad in [0u32, 8, 32769, u32::MAX] {
+        assert!(wire::read(&mut &bad.to_be_bytes()[..]).await.is_err());
+    }
+    Ok(())
+}
+#[test]
+fn block_needs_job_and_bind_never_uses_relay() -> Result<()> {
+    let c = context(false);
+    let p = Packet::new("", u32::MAX, json!({"kind":"ExtBind"}));
+    let mut bad = block(12);
+    bad.job.clear();
+    for item in [p, bad] {
+        let (frame, _) = wire::Frames::new(&c, item)?.next()?;
+        assert!(wire::Assembly::default().push(&c, &frame).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn exporter_vector_and_binding_validation() {
+    fn expand(secret: &[u8], label: &[u8], ctx: &[u8]) -> [u8; 32] {
+        let mut info = vec![0, 32, (6 + label.len()) as u8];
+        info.extend(b"tls13 ");
+        info.extend(label);
+        info.push(32);
+        info.extend(ctx);
+        let mut out = [0; 32];
+        Prk::new_less_safe(HKDF_SHA256, secret)
+            .expand(&[&info], HKDF_SHA256)
+            .unwrap()
+            .fill(&mut out)
+            .unwrap();
+        out
+    }
+    let empty = Sha256::digest([]);
+    let d = expand(&(0..32).collect::<Vec<u8>>(), binding::LABEL, &empty);
+    assert_eq!(
+        HEXLOWER.encode(&d),
+        "e92150da88296b5933df00bc57645981dc592858d933788e91ac09b175cf36b5"
+    );
+    let expected = expand(&d, b"exporter", &empty);
+    let hex = HEXLOWER.encode(&expected);
+    assert_eq!(
+        hex,
+        "34a93b1dd3c2b63ebc1bced0d7d37ade4e53c057e4d368578a5bef73771e2a1b"
+    );
+    assert!(binding::matches_binding(&json!(hex), &expected));
+    for bad in [
+        hex.to_uppercase(),
+        hex[2..].into(),
+        hex.replacen('3', "2", 1),
+        "zz".repeat(32),
+    ] {
+        assert!(!binding::matches_binding(&json!(bad), &expected));
+    }
+}
+fn context(direct: bool) -> wire::Context {
+    wire::Context {
+        request: "req".into(),
+        epoch: id(),
+        generation: 2,
+        direct,
+    }
+}
+fn block(n: usize) -> Packet {
+    let mut p = Packet::new(&id(), 0, json!({"kind":"TransferBlock"}));
+    p.bytes = vec![7; n];
+    p
+}
+#[test]
+fn fragment_limits_offsets_and_epochs() -> Result<()> {
+    for direct in [true, false] {
+        let c = context(direct);
+        let mut frames = wire::Frames::new(&c, block(BLOCK))?;
+        let mut assembly = wire::Assembly::default();
+        let (first, n) = frames.next()?;
+        assert_eq!(n, c.slice());
+        assert!(assembly.push(&context(direct), &first).is_err());
+        assert!(assembly.push(&c, &first[..9]).is_err());
+        assert!(assembly.push(&c, &first)?.is_none());
+        assert!(assembly.push(&c, &first).is_err());
+        let (second, _) = frames.next()?;
+        assert!(wire::Assembly::default().push(&c, &second).is_err());
+        assert!(assembly.push(&c, &second)?.is_none());
+        while !frames.done() {
+            let (b, n) = frames.next()?;
+            assert!(n <= c.slice());
+            let p = assembly.push(&c, &b)?;
+            assert_eq!(p.is_some(), frames.done());
+            if let Some(p) = p {
+                assert_eq!(p.bytes, vec![7; BLOCK]);
+            }
+        }
+        assert!(wire::Frames::new(&c, block(BLOCK + 1)).is_err());
+        assert!(wire::Frames::new(&c, block(0)).is_err());
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn p0_preempts_relay_fragments() -> Result<()> {
+    let c = context(false);
+    let (out, queues) = scheduler::queues();
+    let (tx, mut rx) = mpsc::channel(1);
+    let stop = Stop::default();
+    out.send(block(BLOCK), &stop)?;
+    let pump = tokio::spawn(async move {
+        scheduler::pump(&c, queues, &tx, None, &mut Default::default()).await
+    });
+    let first = rx.recv().await.unwrap();
+    assert!(first.len() < 8192);
+    out.send(
+        Packet::new(&id(), u32::MAX, json!({"kind":"TransferCancel"})),
+        &stop,
+    )?;
+    let mut found = false;
+    for _ in 0..4 {
+        let data = rx.recv().await.unwrap().into_data();
+        if data.windows(14).any(|s| s == b"TransferCancel") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found);
+    pump.abort();
+    Ok(())
+}
+#[tokio::test]
+async fn old_host_gets_only_two_identical_probes() {
+    let (link, _) = crate::mux::Link::new();
+    let (tx, mut rx) = mpsc::channel(3);
+    let session = Session::start("legacy", &link, tx, None);
+    let first = rx.recv().await.unwrap();
+    let now = tokio::time::Instant::now();
+    let second = rx.recv().await.unwrap();
+    assert_eq!(first, second);
+    assert!(now.elapsed() >= Duration::from_secs(5));
+    assert!(rx.recv().await.is_none());
+    assert_eq!(session.client.direct(), None);
+    assert!(now.elapsed() >= Duration::from_secs(10));
+}

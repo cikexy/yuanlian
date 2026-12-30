@@ -67,6 +67,7 @@ impl VideoPath {
 
 pub struct Shared {
     pub pin_change: Option<crate::history::PinChange>,
+    pub file_backend: Option<crate::fs_transfer::Client>,
     pub link:Option<crate::mux::Link>,
     pub relay:String,
     pub route_sample:Option<crate::routing::Sample>,
@@ -117,6 +118,7 @@ pub fn new_state() -> State {
         pin_change: None,
         relay:String::new(),route_sample:None,switches:0,
         repaint: None,
+        file_backend: None,
         link:None,
         files: None,
         video_path: VideoPath::Relay,
@@ -562,6 +564,8 @@ async fn run_attempt(
     let mut exchange:Option<crate::secure::Exchange>=None;
     let channel=Arc::new(std::sync::OnceLock::<Arc<crate::secure::Channel>>::new());
     let (link,mut direct_rx)=crate::mux::Link::new();
+    let (ext_tx,mut ext_rx)=mpsc::channel::<Message>(2);
+    let mut extension:Option<crate::session_ext::Session>=None;
     let router=link.clone();
     let encryption=channel.clone();
     let writer = tokio::spawn(async move {
@@ -578,6 +582,11 @@ async fn run_attempt(
                         wire
                     }
                     None=>break,
+                },
+                Some(msg)=ext_rx.recv()=>{
+                    let Some(c)=encryption.get() else {break};
+                    let Ok(wire)=c.seal(msg) else {break};
+                    wire
                 }
             };
             let closing=message.is_close();
@@ -751,6 +760,10 @@ async fn run_attempt(
                         if !connected {
                             continue;
                         }
+                        if bytes.starts_with(crate::session_ext::MAGIC) {
+                            if !via_quic && let Some(ext)=&extension { ext.receive(&bytes); }
+                            continue;
+                        }
                         if via_quic && bytes.starts_with(crate::transfer::MAGIC){
                             if let Some(session)=&files{session.receive_chunk(&bytes);}
                             continue;
@@ -858,6 +871,9 @@ async fn run_attempt(
                         let signal=matches!(kind,"requesting"|"auth"|"connected"|"auth_result"|"p2p_start"|"p2p_peer"|"error");
                         if encrypted==signal || (!encrypted && connected && !matches!(kind,"p2p_start"|"p2p_peer"|"error")) {continue;}
                         match kind {
+                            "yl_ext" if connected => {
+                                if let Some(ext)=&extension { ext.signal(value, via_quic); }
+                            }
                             "requesting" if exchange.is_none() && !connected => {
                                 auth_deadline=tokio::time::Instant::now()+Duration::from_secs(95);
                                 if value["e2ee"]!=1 {fail(&shared,attempt,"需要升级",crate::secure::UPGRADE.into());return;}
@@ -913,6 +929,11 @@ async fn run_attempt(
                                 if value["p2p"] != true { p2p_host = None; }
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
+                                    if history_store.is_some() {
+                                        let ext=crate::session_ext::Session::start(id,&link,ext_tx.clone(),None);
+                                        update(&shared,attempt,|s|s.file_backend=Some(ext.client.clone()));
+                                        extension=Some(ext);
+                                    }
                                     files = Some(crate::transfer::Session::direct(id,link.clone(),&channel.get().unwrap().fingerprint));
                                 }
                                 let clipboard_enabled = sync_clipboard && value["clipboard"] != false;

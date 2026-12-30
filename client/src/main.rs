@@ -26,6 +26,8 @@ mod macos_desktop;
 mod native;
 mod access;
 mod mux;
+mod session_ext;
+mod fs_transfer;
 mod overview;
 mod p2p;
 mod datagram;

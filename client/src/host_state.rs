@@ -133,6 +133,21 @@ impl HostState {
         (fps, max_width, quality, !cfg.allow_input)
     }
 
+    pub fn file_policy(self: &std::sync::Arc<Self>, key: String, fingerprint: String) -> crate::fs_transfer::Policy {
+        let grants = self.clone();
+        let audit = self.clone();
+        crate::fs_transfer::Policy {
+            audit: std::sync::Arc::new(move |event| audit.log("info", event)),
+            roots: std::sync::Arc::new(move || {
+                let cfg = grants.config_snapshot();
+                if !cfg.allow_input || !cfg.allow_assistance {
+                    return Vec::new();
+                }
+                grants.history.folders(&key, &fingerprint)
+            }),
+        }
+    }
+
     pub fn log(&self, level: &str, message: impl Into<String>) {
         let message = message.into();
         {

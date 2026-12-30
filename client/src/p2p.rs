@@ -30,6 +30,8 @@ const NAME: &str = "video.yuanlian.invalid";
 const SETUP: Duration = Duration::from_secs(9);
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::extension_pair;
 
 pub fn domain(url: &str) -> Option<String> {
     if std::env::var_os("YUANLIAN_DISABLE_P2P").is_some() {
@@ -292,7 +294,7 @@ async fn nominate(
 
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(5u8.into())
+    t.max_concurrent_bidi_streams(6u8.into())
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
         .max_concurrent_uni_streams(0u8.into())
         .keep_alive_interval(Some(Duration::from_secs(1)))
@@ -366,6 +368,13 @@ pub(crate) struct Path {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     stream: Option<(quinn::SendStream, quinn::RecvStream)>,
+}
+
+#[cfg(test)]
+impl Path {
+    pub(crate) fn test_video(&mut self) -> (quinn::Connection, (quinn::SendStream,quinn::RecvStream)) {
+        (self.connection.clone(),self.stream.take().unwrap())
+    }
 }
 
 async fn handshake(

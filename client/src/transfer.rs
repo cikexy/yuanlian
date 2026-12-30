@@ -411,7 +411,7 @@ pub fn receive_dir() -> PathBuf {
         .join("远联接收")
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let base = name
         .split('.')
         .next()

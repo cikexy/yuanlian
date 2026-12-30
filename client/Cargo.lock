@@ -6469,6 +6469,7 @@ dependencies = [
  "raw-window-handle",
  "rcgen",
  "ring",
+ "rustix 1.1.7",
  "secret-service",
  "serde",
  "serde_json",

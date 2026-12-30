@@ -22,6 +22,9 @@ const PRIORITY: [i32; 4] = [4, 3, -2, 0];
 type Queues = [mpsc::Sender<Message>; 4];
 #[derive(Clone, Debug)]
 pub struct Link {
+    // The session owns this Link. Only the selected, authenticated connection
+    // can publish readiness, after stream zero and all four tag exchanges.
+    ready: watch::Sender<Option<quinn::Connection>>,
     lanes: watch::Sender<Option<Queues>>,
     inbox: mpsc::Sender<Message>,
 }
@@ -31,11 +34,20 @@ impl Link {
         let (inbox, rx) = mpsc::channel(16);
         (
             Self {
+                ready: watch::Sender::new(None),
                 lanes: watch::Sender::new(None),
                 inbox,
             },
             rx,
         )
+    }
+    pub fn ready(&self) -> watch::Receiver<Option<quinn::Connection>> {
+        self.ready.subscribe()
+    }
+    pub fn desktop_busy(&self) -> bool {
+        self.lanes.borrow().as_ref().is_some_and(|queues| {
+            [INPUT, AUDIO, FRAME].iter().any(|&i| queues[i].capacity() <= DEPTH[i] / 2)
+        })
     }
     pub fn live(&self) -> bool {
         self.lanes.borrow().is_some() && !self.inbox.is_closed()
@@ -123,6 +135,7 @@ impl Link {
         );
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
+                self.0.ready.send_replace(None);
                 self.0.lanes.send_replace(None);
                 if let Some(permit) = self.2.take() {
                     permit.send(Message::Close(None));
@@ -130,9 +143,14 @@ impl Link {
                 self.1.close(0u8.into(), b"session ended");
             }
         }
-        ensure!(!self.live());
+        // The winner is published atomically even if two upgrade paths race.
+        ensure!(self.lanes.send_if_modified(|active| {
+            if active.is_some() { return false; }
+            *active = Some(queues.try_into().unwrap());
+            true
+        }));
         let _reset = Reset(self, connection.clone(), release);
-        self.lanes.send_replace(Some(queues.try_into().unwrap()));
+        self.ready.send_replace(Some(connection.clone()));
         tokio::select! {
             Some(result)=pipes.next()=>result,
             _=connection.closed()=>bail!("QUIC closed"),

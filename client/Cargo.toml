@@ -44,6 +44,9 @@ generic-array = "0.14"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 raw-window-handle = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 secret-service = { version = "6", features = ["crypto-rust"] }
@@ -55,7 +58,7 @@ egui-winit = { version = "0.31.1", default-features = false }
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
 openh264 = "=0.9.10"
 windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 

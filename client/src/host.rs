@@ -63,6 +63,7 @@ struct ActiveSession {
     overview: Option<crate::overview::Capture>,
     lock_on_disconnect: bool,
     microphone: Option<crate::audio::CaptureHandle>,
+    extension: Option<crate::session_ext::Session>,
     direct_rx: mpsc::Receiver<Message>,
     last_control: Instant,
     last_refresh: Option<Instant>,
@@ -506,7 +507,11 @@ async fn run_connection(
                 match msg{
                     Message::Text(t)=>{
                         if let Ok(v)=serde_json::from_str::<Value>(&t)
-                            && matches!(v["type"].as_str(),Some("control"|"input"|"file"|"clipboard"|"ping")){
+                            && matches!(v["type"].as_str(),Some("control"|"input"|"file"|"clipboard"|"ping"|"yl_ext")){
+                            if v["type"]=="yl_ext" {
+                                if let Some(ext)=conn.session.as_ref().and_then(|s|s.extension.as_ref()){ext.signal(v,true);}
+                                continue;
+                            }
                             conn.handle_message(v).await;
                         }
                     }
@@ -532,10 +537,17 @@ async fn run_connection(
                         let Some(session)=conn.session.as_mut() else {continue};
                         session.last_control=Instant::now();
                         match session.channel.open(&bytes){
+                            Ok(Message::Binary(data)) if data.starts_with(crate::session_ext::MAGIC)=>{
+                                if let Some(ext)=&session.extension {ext.receive(&data);}
+                            }
                             Ok(Message::Binary(data))=>conn.handle_binary(&data).await,
                             Ok(Message::Text(t))=>{
                                 if let Ok(v)=serde_json::from_str::<Value>(&t)
-                                    && matches!(v["type"].as_str(),Some("control"|"input"|"clipboard"|"ping")) {
+                                    && matches!(v["type"].as_str(),Some("control"|"input"|"clipboard"|"ping"|"yl_ext")) {
+                                    if v["type"]=="yl_ext" {
+                                        if let Some(ext)=&session.extension {ext.signal(v,false);}
+                                        continue;
+                                    }
                                     conn.handle_message(v).await;
                                 }
                             }
@@ -1354,6 +1366,7 @@ impl Connection {
         let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(AUDIO_QUEUE);
 
         let (link, direct_rx) = crate::mux::Link::new();
+        let (ext_tx,mut ext_rx)=mpsc::channel::<Message>(2);
         let router = link.clone();
         let encryption = channel.clone();
         let outbound = self.outbound.clone();
@@ -1364,6 +1377,7 @@ impl Connection {
             loop {
                 // Priority: control JSON > audio > video frames. Video is dropped
                 // eagerly when the socket is slow so sound stays continuous.
+                let mut extension = false;
                 let msg = tokio::select! {
                     biased;
                     msg = ctrl_rx.recv(), if ctrl_open => match msg {
@@ -1378,9 +1392,10 @@ impl Connection {
                         Some(msg) => newest_queued_frame(msg, &mut frame_rx),
                         None => { frame_open = false; continue; }
                     },
+                    Some(msg)=ext_rx.recv()=>{extension=true;msg},
                     else => break,
                 };
-                let Some(msg) = router.route(msg).await else {
+                let Some(msg) = (if extension {Some(msg)} else {router.route(msg).await}) else {
                     continue;
                 };
                 let wire = match protect(&encryption, msg) {
@@ -1397,6 +1412,13 @@ impl Connection {
         });
 
         let cfg = self.state.config_snapshot();
+        let extension = viewer.as_ref()
+            .filter(|v| allow_files && cfg.allow_input && !v.id.is_empty())
+            .map(|v| {
+                let key = format!("{} · {}", cfg.server, v.id);
+                let policy = self.state.file_policy(key, channel.fingerprint.clone());
+                crate::session_ext::Session::start(request_id, &link, ext_tx, Some(policy))
+            });
         let files = allow_files.then(|| {
             let roots = viewer.as_ref().filter(|v|cfg.allow_input && !v.id.is_empty())
                 .map(|v|self.state.history.folders(&format!("{} · {}",cfg.server,v.id), &channel.fingerprint))
@@ -1527,6 +1549,7 @@ impl Connection {
             .then(|| crate::audio::microphone(self.state.clone(), mic_link, request_id.to_owned()));
         self.session = Some(ActiveSession {
             curtain,
+            extension,
             link: live_link,
             overview: None,
             lock_on_disconnect: cfg.lock_on_disconnect,

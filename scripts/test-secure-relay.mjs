@@ -12,15 +12,26 @@ const cluster = process.argv[3] === '--cluster';
 const config = loadConfig({stunNodes: backup ? endpoint + '=' + testKey : '', clusterKey: cluster ? 'ab'.repeat(32) : '', replica: false, host: '127.0.0.1', port: 0, p2pPort: 0, dataDir: process.argv[2]});
 const relay = createYuanLianServer(config, { logger: { info() {}, warn() {}, error() {} } });
 // Count encrypted application records in the disposable test process only.
-if (!cluster && (process.env.YUANLIAN_TEST_LAN || process.env.YUANLIAN_TEST_WAN)) {
+const extensions = process.argv[3] === '--extensions';
+if (!cluster && (extensions || process.env.YUANLIAN_TEST_LAN || process.env.YUANLIAN_TEST_WAN)) {
   let bytes = 0;
+  let leaks = 0;
+  const patterns = ['yl-marker.bin', 'yl-synthetic-file-body', 'TransferOffer', 'yl_ext', 'YLX1'].flatMap(s =>
+    [s, Buffer.from(s).toString('base64'), Buffer.from(s).toString('hex')]);
   const wss = relay.hub.wss;
   const upgrade = wss.handleUpgrade.bind(wss);
   wss.handleUpgrade = (req, socket, head, cb) => upgrade(req, socket, head, ws => {
-    ws.on('message', (data, binary) => { if (binary) bytes += data.length; });
+    let tail = Buffer.alloc(0);
+    ws.on('message', (data, binary) => {
+      if (binary) bytes += data.length;
+      if (!extensions) return;
+      const chunk = Buffer.concat([tail, data]);
+      if (patterns.some(p => chunk.includes(p))) leaks++;
+      tail = chunk.subarray(-64);
+    });
     cb(ws);
   });
-  process.stdin.on('data', () => console.log(bytes));
+  process.stdin.on('data', () => console.log(extensions ? JSON.stringify({bytes, leaks}) : bytes));
 }
 const address = await relay.start();
 if (!cluster && process.env.YUANLIAN_TEST_WAN) {
