@@ -71,6 +71,15 @@ pub struct HistoryStore {
     write_lock: Mutex<()>,
 }
 
+/// Captured only after verifying the peer proof. Never derive these from
+/// error strings received from a relay or from a retry on a different route.
+#[derive(Clone)]
+pub struct PinChange {
+    pub key: String,
+    pub previous: String,
+    pub presented: String,
+}
+
 impl HistoryStore {
     /// Loads saved devices from `path`. Missing or corrupt files start empty; a
     /// corrupt file is kept as `history.json.bak` so it is not silently lost.
@@ -304,6 +313,26 @@ impl HistoryStore {
         self.save();
     }
 
+    pub fn replace_verified_pin(&self, change: &PinChange) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            change.presented != change.previous && change.presented.len() == 64
+                && change.presented.bytes().all(|b| b.is_ascii_hexdigit()),
+            "新指纹无效"
+        );
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(
+            data.pins.get(&change.key) == Some(&change.previous),
+            "设备记录已变化，请重新连接并核对"
+        );
+        let mut updated = data.clone();
+        updated.pins.insert(change.key.clone(), change.presented.clone());
+        updated.folders.remove(&change.key);
+        self.write_history(&updated)?;
+        *data = updated;
+        Ok(())
+    }
+
     pub fn folders(&self, key: &str, fingerprint: &str) -> Vec<PathBuf> {
         let data = self.inner.lock().unwrap_or_else(|e|e.into_inner());
         data.folders.get(key)
@@ -346,8 +375,10 @@ impl HistoryStore {
     }
     fn try_save(&self) -> anyhow::Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let json =
-            serde_json::to_string_pretty(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
+        self.write_history(&self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    fn write_history(&self, data: &HistoryData) -> anyhow::Result<()> {
+        let json = serde_json::to_string_pretty(data)?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -466,6 +497,34 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         dir.join("history.json")
+    }
+
+    #[test]
+    fn certificate_change_is_explicit_atomic_and_revokes_old_folder_access() -> anyhow::Result<()> {
+        let path = temp_path("pin-change");
+        let store = HistoryStore::load(path.clone());
+        let server = "ws://localhost";
+        let id = "123456789";
+        let change = PinChange {
+            key: format!("{server} · {id}"),
+            previous: "A".repeat(64),
+            presented: "B".repeat(64),
+        };
+        store.pin(server, id, &change.previous)?;
+        store.set_folders(&change.key, &change.previous, vec![path.clone()])?;
+        assert!(store.pin(server, id, &change.presented).is_err());
+        fs::create_dir(path.with_extension("json.tmp"))?;
+        assert!(store.replace_verified_pin(&change).is_err());
+        assert_eq!(store.pins()[&change.key], change.previous);
+        fs::remove_dir(path.with_extension("json.tmp"))?;
+        store.replace_verified_pin(&change)?;
+        assert!(store.replace_verified_pin(&change).is_err());
+        let saved = HistoryStore::load(path.clone());
+        assert!(saved.check_pin(server, id, &change.previous).is_err());
+        assert_eq!(saved.pins()[&change.key], change.presented);
+        assert!(saved.inner.lock().unwrap().folders.is_empty());
+        fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
     }
 
     #[test]

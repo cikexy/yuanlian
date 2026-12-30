@@ -72,9 +72,11 @@ impl Default for Config {
 
 impl Config {
     pub fn needs_approval(&self, known_certificate: bool) -> bool {
+        // A previous grant pins the controller certificate. Check it even for
+        // legacy profiles where the extra unattended flag was never set.
         self.require_approval
-            || (self.verifier.is_some()
-                && !(self.unattended && (known_certificate || self.allow_new_devices)))
+            || (self.verifier.is_some() && !known_certificate
+                && !(self.unattended && self.allow_new_devices))
     }
 
     /// Clamp settings coming from an old or hand-edited config file.

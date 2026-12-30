@@ -17,6 +17,22 @@ pub(super) fn session_corners(ctx: &Context, top: bool) -> egui::CornerRadius {
     egui::CornerRadius { nw: upper, ne: upper, sw: lower, se: lower }
 }
 
+fn picture_rect(stage: Rect, image: Vec2, fullscreen: bool) -> Rect {
+    if fullscreen { stage } else { fit_contain(stage, image) }
+}
+
+#[test]
+fn fullscreen_maps_the_entire_desktop_even_on_ultrawide_monitors() {
+    let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(3440.,1440.));
+    let size = Vec2::new(1920.,1080.);
+    assert!(picture_rect(stage, size, false).left() > 0.);
+    let full = picture_rect(stage, size, true);
+    assert_eq!(full, stage);
+    assert_eq!(normalize_in(full, stage.min), (0.,0.));
+    assert_eq!(normalize_in(full, stage.center()), (0.5,0.5));
+    assert_eq!(normalize_in(full, stage.max), (1.,1.));
+}
+
 impl SessionWindow {
     pub(super) fn ui_session(
         &mut self,
@@ -74,21 +90,21 @@ impl SessionWindow {
                     ui.painter().text(stage.center()+egui::vec2(0.,15.),Align2::CENTER_CENTER,"请在对方电脑上解锁或完成系统确认，随后会自动恢复。",FontId::proportional(14.),Color32::LIGHT_GRAY);
                     return;
                 }
-                // Paint the remote frame, letterboxed ("contain") inside the stage.
+                // Render and map input against the same rect for both decoders.
                 let image = if connected {
                     self.texture.as_ref().and_then(|texture| {
                         let size = texture.size_vec2();
                         if size.x <= 0.0 || size.y <= 0.0 {
                             return None;
                         }
-                        Some((texture.id(), fit_contain(stage, size)))
+                        Some((texture.id(), picture_rect(stage, size, self.fullscreen)))
                     })
                 } else {
                     None
                 };
 
                 if let Some(p) = self.renderer.picture.as_ref().filter(|_| connected) {
-                    let rect = fit_contain(stage, Vec2::new(p.w as f32,p.h as f32));
+                    let rect = picture_rect(stage, Vec2::new(p.w as f32,p.h as f32), self.fullscreen);
                     self.renderer.paint(ui,rect,closing || self.closed);
                     self.stage_rect=Some(rect);
                 } else if let Some((texture_id, rect)) = image {
@@ -110,11 +126,20 @@ impl SessionWindow {
                 match status {
                     Status::Connecting { title, detail } => {
                         dim_stage(ui, stage);
-                        overlay_action = overlay(ctx, OverlayKind::Connecting, title, detail, false);
+                        overlay_action = overlay(ctx, OverlayKind::Connecting, title, detail, None);
                     }
                     Status::Error { title, detail } => {
                         dim_stage(ui, stage);
-                        overlay_action = overlay(ctx, OverlayKind::Error, title, detail, true);
+                        let change = self.shared.lock().unwrap_or_else(|e|e.into_inner()).pin_change.clone();
+                        overlay_action = overlay(ctx, OverlayKind::Error, title, detail,
+                            change.as_ref().map(|_| &mut self.fingerprint_checked));
+                        if matches!(overlay_action,OverlayAction::Retry)
+                            && let Some(change) = change
+                            && let Err(e) = self.ui.host.history.replace_verified_pin(&change) {
+                            self.fingerprint_checked = false;
+                            self.ui.toast(format!("未更新证书：{e}"),true);
+                            overlay_action = OverlayAction::None;
+                        }
                     }
                     Status::Connected { .. } if self.texture.is_none() && self.renderer.picture.is_none() => {
                         dim_stage(ui, stage);
@@ -137,7 +162,7 @@ impl SessionWindow {
                             OverlayKind::Connecting,
                             title,
                             &detail,
-                            false,
+                            None,
                         );
                     }
                     _ => {}
@@ -150,7 +175,7 @@ impl SessionWindow {
             let over_screen = self.show_control_center
                 || self.show_net_stats
                 || hover_pos.is_some_and(|pos| rect.contains(pos));
-            if !over_screen {
+            if !over_screen && !self.fullscreen {
                 let hint = if self.text_focus {
                     "正在输入要发送的文字 · 点击画面返回远程键鼠控制"
                 } else {
@@ -270,7 +295,7 @@ pub(super) fn overlay(
     kind: OverlayKind,
     title: &str,
     detail: &str,
-    can_retry: bool,
+    verify_pin: Option<&mut bool>,
 ) -> OverlayAction {
     let mut action = OverlayAction::None;
     egui::Area::new(Id::new("session_overlay"))
@@ -324,7 +349,15 @@ pub(super) fn overlay(
                                 }
                             }
                             OverlayKind::Error => {
-                                if can_retry && primary_button(ui, "重新连接", 40.0).clicked() {
+                                if let Some(checked) = verify_pin {
+                                    ui.checkbox(checked,"我已在对方设备上核对完整指纹，确认一致");
+                                    ui.add_space(4.);
+                                    ui.add_enabled_ui(*checked,|ui|{
+                                        if primary_button(ui,"更新证书并重新连接",40.).clicked() {
+                                            action=OverlayAction::Retry;
+                                        }
+                                    });
+                                } else if primary_button(ui, "重新连接", 40.0).clicked() {
                                     action = OverlayAction::Retry;
                                 }
                                 ui.add_space(4.0);

@@ -1197,17 +1197,17 @@ impl Connection {
             return;
         };
         let cfg = self.state.config_snapshot();
-        let trusted = cfg.unattended
-            && pending.viewer.as_ref().is_some_and(|peer| {
-                !peer.id.is_empty()
-                    && pending.exchange.channel.as_ref().is_some_and(|channel| {
-                        self.state
-                            .history
-                            .pins()
-                            .get(&format!("{} · {}", cfg.server, peer.id))
-                            == Some(&channel.fingerprint)
-                    })
-            });
+        // Only grant() pins new controllers, after local authorization.
+        let trusted = pending.viewer.as_ref().is_some_and(|peer| {
+            !peer.id.is_empty()
+                && pending.exchange.channel.as_ref().is_some_and(|channel| {
+                    self.state
+                        .history
+                        .pins()
+                        .get(&format!("{} · {}", cfg.server, peer.id))
+                        == Some(&channel.fingerprint)
+                })
+        });
         if cfg.needs_approval(trusted) {
             pending.approval_deadline =
                 Some(Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS));

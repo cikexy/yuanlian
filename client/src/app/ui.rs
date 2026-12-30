@@ -12,6 +12,7 @@ mod navigation;
 mod devices;
 mod session;
 mod session_bar;
+pub(super) mod floating;
 mod settings;
 mod ssh_tools;
 pub(super) mod files;
@@ -575,6 +576,7 @@ pub(super) fn traffic_lights(
     height: f32,
     maximize_enabled: bool,
     maximized: bool,
+    session: bool,
 ) -> Option<TrafficAction> {
     let mut clicked = None;
     ui.horizontal(|ui| {
@@ -609,7 +611,9 @@ pub(super) fn traffic_lights(
                     TrafficAction::Close => (Icon::WindowClose, 8.5),
                     TrafficAction::Minimize => (Icon::WindowMinimize, 8.5),
                     TrafficAction::Maximize => {
-                        if maximized {
+                        if session {
+                            (Icon::Fullscreen, 8.5)
+                        } else if maximized {
                             (Icon::WindowRestore, 8.5)
                         } else {
                             (Icon::WindowMaximize, 8.5)
@@ -623,7 +627,9 @@ pub(super) fn traffic_lights(
                     TrafficAction::Close => "关闭",
                     TrafficAction::Minimize => "最小化",
                     TrafficAction::Maximize => {
-                        if !maximize_enabled {
+                        if session {
+                            "进入全屏幕"
+                        } else if !maximize_enabled {
                             "最大化（连接后可调整窗口）"
                         } else if maximized {
                             "还原"
@@ -1159,15 +1165,28 @@ impl SessionWindow {
             self.update_fps();
             self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
+                let using_tab = if self.fullscreen {
+                    let popup_hovered = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p|
+                        [self.control_menu_rect, self.control_submenu_rect, self.stats_popup_rect]
+                            .into_iter().flatten().any(|r|r.expand(6.).contains(p))));
+                    let using = self.floating.show(ctx, popup_hovered || self.text_focus);
+                    if self.floating.docked && (self.show_control_center || self.show_net_stats) {
+                        self.close_session_popups(ctx);
+                    }
+                    using
+                } else {
+                    self.floating = Default::default();
+                    false
+                };
                 let input_blocked = closing || !focused || host_pending || self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused
                     || files.as_ref().is_some_and(|f| f.status().pending.is_some())
                     || self.view_only
                     || self.show_control_center
                     || self.show_net_stats;
-                if !input_blocked {
+                if !closing && focused && !host_pending && !self.show_control_center && !self.show_net_stats {
                     self.handle_local_shortcuts(ctx);
                 }
-                self.handle_session_input(ctx, input_blocked, platform, host_cfg.mac_keys);
+                self.handle_session_input(ctx, input_blocked || using_tab, platform, host_cfg.mac_keys);
                 let (clipboard_error, audio_error, audio_remote_error, session_notice) = {
                     let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     (

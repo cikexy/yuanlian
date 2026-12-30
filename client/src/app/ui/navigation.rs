@@ -100,7 +100,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if mac {
                     ui.spacing_mut().interact_size.y = 24.0;
-                    if let Some(action) = traffic_lights(ui, 24.0, true, maximized) {
+                    if let Some(action) = traffic_lights(ui, 24.0, true, maximized, false) {
                         window_action(ctx, action, maximized);
                     }
                 }

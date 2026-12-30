@@ -1,6 +1,5 @@
-//! Gate both inbound and outbound work on a local, per-process unlock.
-//! The window is created first, but no host, discovery or history runs yet.
-use crate::{Cli, HostStart, app, host_config, start_host, vault};
+//! Normal startup is automatic. Only V1 needs a one-time migration.
+use crate::{Cli, HostStart, app, start_host, vault};
 use egui::{Button, Context, Key, RichText, TextEdit, Vec2};
 use zeroize::Zeroizing;
 
@@ -14,27 +13,16 @@ pub struct Startup {
 
 #[derive(Default)]
 struct Form {
-    create: bool,
+    ready: bool,
+    offer_unattended: bool,
+    unattended: bool,
     password: Zeroizing<String>,
-    repeat: Zeroizing<String>,
     error: String,
     focus: bool,
     blocked: bool,
 }
 
 impl Form {
-    fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.password.trim().is_empty(), "请输入远联主密码");
-        if self.create {
-            anyhow::ensure!(
-                self.password.trim().chars().count() >= 12,
-                "请使用至少 12 个字符，建议使用长口令"
-            );
-            anyhow::ensure!(self.password == self.repeat, "两次输入的主密码不一致");
-        }
-        Ok(())
-    }
-
     fn field(ui: &mut egui::Ui, value: &mut String, hint: &str, focus: bool) -> bool {
         let response = ui.add(
             TextEdit::singleline(value)
@@ -64,25 +52,20 @@ impl Form {
                     ui.set_width(406.);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
                         ui.label(RichText::new("远联").color(app::ACCENT).strong().size(16.));
-                        ui.heading(if self.create {"设置远联主密码"}else{"解锁远联"});
-                        ui.label(RichText::new(if self.create {
-                            "主密码只在本机使用，保护设备证书和保存的验证码。请妥善保管，忘记后无法找回。"
-                        }else{
-                            "本次启动只需解锁一次。关闭窗口后远联仍在菜单栏运行，退出应用后将重新锁定。"
-                        }).color(app::MUTED));
-                        ui.add_space(6.);
+                        ui.heading(if self.blocked {"无法打开本机凭据"}else{"迁移旧版凭据"});
                         if !self.blocked {
-                            let next=Self::field(ui,&mut self.password,if self.create {"主密码（至少 12 个字符）"}else{"远联主密码"},std::mem::take(&mut self.focus));
-                            submit=if self.create {
-                                let done=Self::field(ui,&mut self.repeat,"再次输入主密码",next);
-                                ui.label(RichText::new("升级会保留设备 ID，生成新证书。请在其他设备上核对新指纹后重新信任。旧钥匙串不会被读取，已保存的验证码需重新输入。").color(app::MUTED).size(13.));
-                                done
-                            }else{next};
+                            ui.label(RichText::new("仅这一次需要旧版远联主密码，用于保留原设备证书和已保存的验证码。之后将用本机账户下的密钥自动打开，不再使用主密码或钥匙串。请保护好 Mac 登录账户。").color(app::MUTED));
+                            ui.add_space(6.);
+                            submit=Self::field(ui,&mut self.password,"旧版远联主密码",std::mem::take(&mut self.focus));
+                            if self.offer_unattended {
+                                ui.checkbox(&mut self.unattended, "启用无人值守，连接时无需本机点允许");
+                                ui.label(RichText::new("启用后，新设备通过固定密码及已开启的动态码验证也能直接连接。").size(13.).color(app::MUTED));
+                            }
                         }
                         if !self.error.is_empty(){ui.colored_label(app::DANGER,&self.error);}
                         ui.add_space(6.);
                         if !self.blocked {
-                            let label=if self.create {"创建并解锁"}else{"解锁"};
+                            let label="保留原证书并启用自动解锁";
                             submit |= ui.add_sized(Vec2::new(ui.available_width(),42.),
                                 Button::new(RichText::new(label).color(app::ON_ACCENT)).fill(app::ACCENT).corner_radius(8)).clicked();
                         }
@@ -106,10 +89,16 @@ impl Startup {
             focus: true,
             ..Default::default()
         };
-        match host_config::config_dir().join("vault.bin").try_exists() {
-            Ok(found) => form.create = !found,
-            Err(_) => {
-                form.error = "无法检查本机凭据文件，请检查配置目录权限后重新启动。".into();
+        match vault::unlock(None) {
+            Ok(ready) => {
+                form.ready = ready;
+                if !ready {
+                    let cfg = crate::host_config::load_config(&crate::host_config::config_path());
+                    form.offer_unattended = cfg.verifier.is_some() && cfg.needs_approval(false);
+                }
+            }
+            Err(e) => {
+                form.error = e.to_string();
                 form.blocked = true;
             }
         }
@@ -129,21 +118,35 @@ impl eframe::App for Startup {
             app.update(ctx, frame);
             return;
         }
-        if !self.form.draw(ctx) {
-            return;
+        if !self.form.ready {
+            if !self.form.draw(ctx) {
+                return;
+            }
+            let result = vault::unlock(Some(&self.form.password));
+            self.form.password = Default::default();
+            ctx.request_repaint();
+            match result {
+                Ok(true) => {
+                    if self.form.offer_unattended
+                        && self.form.unattended
+                        && let Err(e) = enable_unattended(&crate::host_config::config_path())
+                    {
+                        self.form.blocked = true;
+                        self.form.error =
+                            format!("凭据已迁移。无人值守未启用，请重启后在设置中开启。{e}");
+                        return;
+                    }
+                    self.form.ready = true;
+                }
+                Ok(false) => return,
+                Err(error) => {
+                    self.form.error = error.to_string();
+                    self.form.focus = true;
+                    return;
+                }
+            }
         }
-        let result = self
-            .form
-            .validate()
-            .and_then(|_| vault::unlock(&self.form.password, self.form.create));
-        self.form.password = Default::default();
-        self.form.repeat = Default::default();
         ctx.request_repaint();
-        if let Err(error) = result {
-            self.form.error = error.to_string();
-            self.form.focus = true;
-            return;
-        }
         let Some(cli) = self.cli.take() else {
             return;
         };
@@ -165,6 +168,7 @@ impl eframe::App for Startup {
                 self.host = Some(host);
             }
             Err(error) => {
+                self.form.ready = false;
                 self.form.blocked = true;
                 self.form.error = error.to_string();
             }
@@ -173,6 +177,15 @@ impl eframe::App for Startup {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.; 4]
     }
+}
+
+fn enable_unattended(path: &std::path::Path) -> anyhow::Result<()> {
+    let mut cfg = crate::host_config::load_config(path);
+    anyhow::ensure!(cfg.verifier.is_some(), "请先设置固定密码");
+    cfg.require_approval = false;
+    cfg.unattended = true;
+    cfg.allow_new_devices = true;
+    crate::host_config::save_config(path, &cfg)
 }
 
 impl Drop for Startup {
@@ -187,22 +200,25 @@ impl Drop for Startup {
 mod tests {
     use super::*;
     #[test]
-    fn require_matching_master_password_only_on_create() {
-        let mut f = Form {
-            create: true,
-            ..Default::default()
-        };
-        assert!(f.validate().is_err());
-        f.password.push_str("too-short");
-        f.repeat = f.password.clone();
-        assert!(f.validate().is_err());
-        f.password.push_str("-until-now");
-        assert!(f.validate().is_err());
-        f.repeat = f.password.clone();
-        assert!(f.validate().is_ok());
-        f.create = false;
-        f.repeat.clear();
-        assert!(f.validate().is_ok());
+    fn migration_consent_preserves_totp_and_requires_a_fixed_password() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("yl-consent-{}", rand::random::<u128>()));
+        let path = dir.join("config.json");
+        assert!(enable_unattended(&path).is_err());
+        let mut cfg = crate::host_config::Config::default();
+        cfg.verifier = Some(crate::secure::Verifier::new("example-password")?);
+        cfg.totp = true;
+        cfg.require_approval = true;
+        crate::host_config::save_config(&path, &cfg)?;
+        enable_unattended(&path)?;
+        let loaded = crate::host_config::load_config(&path);
+        assert!(loaded.totp && loaded.verifier == cfg.verifier);
+        assert!(!loaded.needs_approval(false));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn migration_never_submits_on_its_own() {
+        let mut f = Form::default();
         let ctx = Context::default();
         let _ = ctx.run(Default::default(), |ctx| assert!(!f.draw(ctx)));
     }

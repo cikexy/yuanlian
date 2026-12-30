@@ -66,6 +66,7 @@ impl VideoPath {
 }
 
 pub struct Shared {
+    pub pin_change: Option<crate::history::PinChange>,
     pub link:Option<crate::mux::Link>,
     pub relay:String,
     pub route_sample:Option<crate::routing::Sample>,
@@ -113,6 +114,7 @@ pub struct Shared {
 
 pub fn new_state() -> State {
     Arc::new(Mutex::new(Shared {
+        pin_change: None,
         relay:String::new(),route_sample:None,switches:0,
         repaint: None,
         link:None,
@@ -212,6 +214,7 @@ pub fn connect(
     let attempt = {
         let mut guard = lock(&shared);
         guard.attempt += 1;
+        guard.pin_change = None;
         guard.switches=0;
         guard.status = Status::Connecting {
             title: "正在连接…".to_string(),
@@ -891,7 +894,16 @@ async fn run_attempt(
                                     fail(&shared,attempt,"未通过安全验证","设备身份或授权信息不匹配".into());return;
                                 }
                                 if let Some(store)=&history_store && let Err(e)=store.pin(&server,&id,&c.fingerprint){
-                                    fail(&shared,attempt,"证书变化",e.to_string());return;
+                                    let key=format!("{server} · {id}");
+                                    if let Some(previous)=store.pins().remove(&key).filter(|p|p!=&c.fingerprint) {
+                                        let presented=c.fingerprint.clone();
+                                        let detail=format!("设备 {id} 的证书已更换，连接已暂停。\n请与对方「设置 → 设备身份」中的 SHA-256 逐位核对。更新后该设备原有的文件夹授权会撤销。\n{}\n{}",&presented[..32],&presented[32..]);
+                                        update(&shared,attempt,|s| s.pin_change=Some(crate::history::PinChange{key,previous,presented}));
+                                        fail(&shared,attempt,"请核对新证书",detail);
+                                    } else {
+                                        fail(&shared,attempt,"无法保存设备身份",e.to_string());
+                                    }
+                                    return;
                                 }
                                 update(&shared,attempt,|s|{s.cipher=Some(c.cipher);s.link=Some(link.clone());});
                                 let _=channel.set(c);

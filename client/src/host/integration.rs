@@ -283,7 +283,8 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             let mut cfg = state.config.lock().unwrap();
             cfg.verifier = Some(crate::secure::Verifier::new("fixed-test-password")?);
             cfg.require_approval = false;
-            cfg.unattended = true;
+            // Legacy profile with a previously approved controller.
+            cfg.unattended = false;
         }
         let (viewer, handle) = open("fixed-test-password");
         wait(|| {
@@ -295,6 +296,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
                 .is_some_and(|f| f.direct())
         })
         .await;
+        assert!(state.runtime.lock().unwrap().pending_approval.is_none());
         let file = viewer.lock().unwrap().files.clone().unwrap();
         let remote = state.runtime.lock().unwrap().files.clone().unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -343,6 +345,20 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
         let (bad, _bad) = open("incorrect");
         wait(|| matches!(bad.lock().unwrap().status, control::Status::Error { .. })).await;
         assert!(!state.history.pins().contains_key(&key));
+        // A rotated host identity must stop before video. Only a locally
+        // checked, authenticated fingerprint can be used for the next retry.
+        let host_key = format!("{server} · {id}");
+        let verified = history.pins()[&host_key].clone();
+        history.unpin(&host_key);
+        history.pin(&server, &id, &"0".repeat(64))?;
+        let (changed, _changed) = open("fixed-test-password");
+        wait(|| matches!(changed.lock().unwrap().status, control::Status::Error { .. })).await;
+        let change = changed.lock().unwrap().pin_change.clone().unwrap();
+        assert_eq!(change.presented, verified);
+        assert!(changed.lock().unwrap().frame.is_none());
+        assert_eq!(history.pins()[&host_key], change.previous);
+        history.replace_verified_pin(&change)?;
+        wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
         let (viewer, handle) = open("fixed-test-password");
         wait(|| viewer.lock().unwrap().frame_gen > 0).await;
         assert!(state.history.pins().contains_key(&key));

@@ -29,6 +29,8 @@ pub(super) struct SessionWindow {
     pub(super) stage_rect: Option<Rect>,
     pub(super) was_connected: bool,
     pub(super) fullscreen: bool,
+    pub(super) floating: ui::floating::Floating,
+    pub(super) fingerprint_checked: bool,
     pub(super) fps: f32,
     pub(super) decoded_fps: f32,
     fps_generation: u64,
@@ -89,6 +91,8 @@ impl SessionWindow {
             stage_rect: None,
             was_connected: false,
             fullscreen,
+            floating: Default::default(),
+            fingerprint_checked: false,
             fps: 0.0,
             fps_frames: 0,
             decoded_fps: 0.0,
@@ -129,6 +133,7 @@ impl SessionWindow {
     }
 
     pub(super) fn reconnect(&mut self) {
+        self.fingerprint_checked = false;
         self.disconnect();
         self.closed = false;
         self.shared = control::new_state();

@@ -62,6 +62,10 @@ impl SessionWindow {
         let mut toggle_mute = false;
         let mut stats_rect = Rect::NOTHING;
 
+        let bar_bottom = if self.fullscreen && connected {
+            cc_clicked = self.floating.clicked;
+            self.floating.rect.map_or(0., |r| r.bottom())
+        } else {
         let bar = TopBottomPanel::top("session_top_bar")
             .frame(
                 Frame::NONE
@@ -81,11 +85,15 @@ impl SessionWindow {
                     Vec2::new(width, BAR_CONTROL_H),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if let Some(action) = traffic_lights(ui, BAR_CONTROL_H, connected, maximized) {
+                        if let Some(action) = traffic_lights(ui, BAR_CONTROL_H, connected, maximized, true) {
                             match action {
                                 TrafficAction::Close => close_clicked = true,
                                 TrafficAction::Minimize => minimize_clicked = true,
-                                TrafficAction::Maximize => maximize_clicked = true,
+                                TrafficAction::Maximize => {
+                                    self.fullscreen = true;
+                                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                                    bar_clicked = true;
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -198,7 +206,8 @@ impl SessionWindow {
                     },
                 );
             });
-        let bar_bottom = bar.response.rect.bottom();
+        bar.response.rect.bottom()
+        };
 
         if close_clicked {
             return true;
@@ -245,7 +254,9 @@ impl SessionWindow {
                 }
             });
             if let Some(pos) = click {
-                let in_topbar = pos.y < bar_bottom;
+                let in_topbar = if self.fullscreen {
+                    self.floating.rect.is_some_and(|r|r.contains(pos))
+                } else { pos.y < bar_bottom };
                 let in_popup = self.control_menu_rect.is_some_and(|r| r.contains(pos))
                     || self.control_submenu_rect.is_some_and(|r| r.contains(pos))
                     || self.stats_popup_rect.is_some_and(|r| r.contains(pos));
@@ -370,10 +381,20 @@ impl SessionWindow {
         let mut hovered_plain_row = false;
         let mut sub_rects: Vec<(ControlSubmenu, Rect)> = Vec::new();
 
-        let area = egui::Area::new(Id::new("session_control_center"))
-            .order(Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, bar_bottom + 8.0))
-            .movable(false)
+        let menu = egui::Area::new(Id::new("session_control_center"))
+            .order(Order::Foreground).movable(false);
+        let menu = if let Some(tab) = self.floating.rect.filter(|_| self.fullscreen) {
+            let screen = ctx.screen_rect();
+            let x = (tab.right()-262.).clamp(screen.left()+6.,(screen.right()-268.).max(screen.left()+6.));
+            if tab.bottom()+400. > screen.bottom() && tab.top() > 400. {
+                menu.pivot(Align2::LEFT_BOTTOM).fixed_pos(Pos2::new(x,tab.top()-6.))
+            } else {
+                menu.fixed_pos(Pos2::new(x,tab.bottom()+6.))
+            }
+        } else {
+            menu.anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, bar_bottom + 8.0))
+        };
+        let area = menu
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(252, 252, 253, 250))
@@ -591,7 +612,7 @@ impl SessionWindow {
                 };
                 let screen = ctx.screen_rect();
                 let y = (row_rect.top() - 8.0)
-                    .min((screen.bottom() - 240.0).max(bar_bottom + 6.0));
+                    .min((screen.bottom() - 240.0).max(screen.top() + 6.0));
                 let sub = egui::Area::new(Id::new("session_control_submenu"))
                     .order(Order::Foreground)
                     .fixed_pos(Pos2::new(x, y))
@@ -675,7 +696,7 @@ impl SessionWindow {
                                             "最大化窗口",
                                             "",
                                             maximized,
-                                            true,
+                                            !self.fullscreen,
                                         )
                                         .clicked()
                                         {
@@ -693,7 +714,7 @@ impl SessionWindow {
                                         submenu_divider(ui);
                                         submenu_hint(
                                             ui,
-                                            "连接后可拖拽窗口四边/四角自由缩放，远程画面会按比例自动适应窗口。",
+                                            "窗口模式保持原比例。全屏时铺满屏幕，拖动浮动按钮可调整位置。按 Ctrl+Alt+F 退出全屏。",
                                         );
                                     }
                                     ControlSubmenu::Sound => {
@@ -1313,7 +1334,7 @@ fn submenu_option_row(
 ) -> Response {
     let width = ui.available_width();
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, SUB_ROW_H), Sense::click());
+        ui.allocate_exact_size(Vec2::new(width, SUB_ROW_H), if enabled {Sense::click()} else {Sense::hover()});
     let active = enabled && response.hovered();
     let painter = ui.painter();
     if active {

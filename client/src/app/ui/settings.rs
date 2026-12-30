@@ -373,7 +373,7 @@ impl App {
             }
             hint(ui,"固定密码为 4–64 个字符，仅保存验证信息，不能找回原文。");
             #[cfg(target_os="macos")]
-            hint(ui,"本机证书、已记住的验证码和动态码密钥由远联主密码加密。退出远联后重新启动需要解锁一次。");
+            hint(ui,"使用当前 Mac 账户的本地密钥自动打开凭据，不使用钥匙串。请保护好本机登录账户。");
         });
 
         settings_card(ui,"连接确认与二次验证",|ui|{
@@ -387,12 +387,12 @@ impl App {
             }
             let fixed=(cfg.verifier.is_some() && !self.clear_password) || !self.custom_password_input.is_empty();
             if fixed {
-                let mut choice=if self.require_approval || !self.unattended {0}
-                    else if self.allow_new_devices {2} else {1};
+                let mut choice=if self.require_approval {0}
+                    else if self.unattended && self.allow_new_devices {2} else {1};
                 let previous=choice;
+                ui.radio_value(&mut choice,1,"已信任设备直接连接，新设备首次确认");
+                ui.radio_value(&mut choice,2,"无人值守 · 验证通过直接连接（含新设备）");
                 ui.radio_value(&mut choice,0,"每次都在本机确认");
-                ui.radio_value(&mut choice,1,"仅已验证设备免确认");
-                ui.radio_value(&mut choice,2,"验证通过直接连接（含新设备）");
                 if choice!=previous {
                     self.require_approval=choice==0;
                     self.unattended=choice!=0;
