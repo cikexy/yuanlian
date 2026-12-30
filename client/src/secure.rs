@@ -83,6 +83,9 @@ struct Identity {
     cert: String,
     key: String,
 }
+#[cfg(any(test, target_os = "linux"))]
+#[path = "secure/linux_identity.rs"]
+mod linux_identity;
 #[cfg(any(target_os = "macos", all(windows,test)))]
 pub fn fresh_identity() -> Result<String> {
     Ok(serde_json::to_string(&Identity::new()?)?)
@@ -96,6 +99,16 @@ impl Identity {
             key: B64.encode(&pair.key_pair.serialize_der()),
         })
     }
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn load() -> Result<Arc<Self>> {
+        // Recheck the collection and profile on every new authentication.
+        linux_identity::load(
+            &crate::host_config::config_dir(),
+            crate::vault::get,
+            crate::vault::linux::create_identity,
+        ).map(Arc::new)
+    }
+    #[cfg(any(test, not(target_os = "linux")))]
     fn load() -> Result<Arc<Self>> {
         static CACHE: Mutex<Option<Arc<Identity>>> = Mutex::new(None);
         let mut cache = CACHE.lock().unwrap();

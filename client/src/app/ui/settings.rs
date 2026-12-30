@@ -434,12 +434,21 @@ impl App {
 
         settings_card(ui,"设备身份",|ui|{
             ui.collapsing("本机证书与已验证设备",|ui|{
-                match crate::secure::local_fingerprint(){
-                    Ok(fp)=>{
+                #[cfg(target_os = "linux")]
+                let identity = self.identity_display.clone();
+                #[cfg(not(target_os = "linux"))]
+                let identity = Some(crate::secure::local_fingerprint());
+                match identity {
+                    Some(Ok(fp))=>{
                         ui.label(format!("本机证书 SHA-256\n{fp}"));
                         if ui.small_button("复制本机指纹").clicked(){ui.ctx().copy_text(fp);}
                     },
-                    Err(e)=>{ui.label(e.to_string());}
+                    Some(Err(e))=>{ui.label(e.to_string());}
+                    None => {ui.label("正在读取设备身份…");}
+                }
+                #[cfg(target_os = "linux")]
+                if self.identity_rx.is_none() && ui.small_button("重新检查凭据库").clicked() {
+                    self.refresh_identity(ui.ctx());
                 }
                 hint(ui,"首次通过密码验证后记录设备证书。重装后若证书变化，请先与对方核对，再移除旧记录。");
                 for (key,fp) in self.ui.host.history.pins() {

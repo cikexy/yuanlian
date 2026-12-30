@@ -1,15 +1,24 @@
 //! Per-profile secrets. Never fall back to writing a password to a file.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use anyhow::Result;
 use std::path::Path;
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(all(windows, test), target_os = "macos"))]
 mod local;
+#[cfg(target_os = "linux")]
+#[path = "vault/linux.rs"]
+pub(crate) mod linux;
+#[cfg(all(target_os = "linux", not(test)))]
+pub use linux::{get, put};
 #[cfg(any(target_os = "macos", all(windows, test)))]
 pub use local::unlock;
 #[cfg(all(target_os = "macos", not(test)))]
 pub use local::{get,put};
 
 pub fn account(path: &Path, name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    let hash = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
+    #[cfg(not(target_os = "linux"))]
     let hash = ring::digest::digest(&ring::digest::SHA256, path.to_string_lossy().as_bytes());
     format!(
         "{}-{name}",
@@ -38,11 +47,11 @@ pub fn native_put(id: &str, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(all(not(test), not(any(windows, target_os = "macos", target_os = "linux"))))]
 pub fn get(_: &str) -> Result<Option<String>> {
     Ok(None)
 }
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(all(not(test), not(any(windows, target_os = "macos", target_os = "linux"))))]
 pub fn put(_: &str, _: Option<&str>) -> Result<()> {
     anyhow::bail!("系统凭据库不可用")
 }

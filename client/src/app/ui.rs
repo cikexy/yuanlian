@@ -1011,6 +1011,8 @@ impl App {
             }
         }
         self.poll_monitors();
+        #[cfg(target_os = "linux")]
+        self.poll_identity();
         self.ui_top_bar(ctx, &rt, &cfg);
         if self.tab != HomeTab::Lan { self.discovery = None; }
         self.ssh.poll();

@@ -150,6 +150,10 @@ pub struct App {
 
     // Local host service: makes this computer controllable.
     ui: WindowUi,
+    #[cfg(target_os = "linux")]
+    identity_rx: Option<Receiver<Result<String, String>>>,
+    #[cfg(target_os = "linux")]
+    identity_display: Option<Result<String, String>>,
     name_input: String,
     server_input: String,
     routes: crate::routing::Routes,
@@ -257,6 +261,10 @@ impl App {
         let mut app = Self {
             rt,
             ui: WindowUi::new(host),
+            #[cfg(target_os = "linux")]
+            identity_rx: None,
+            #[cfg(target_os = "linux")]
+            identity_display: None,
             name_input: cfg.name.clone(),
             server_input: cfg.server.clone(),
             routes: cfg.routes.clone(),
@@ -305,6 +313,8 @@ impl App {
             screenshot: ui::screenshot_job_from_env(),
         };
         app.refresh_monitors();
+        #[cfg(target_os = "linux")]
+        app.refresh_identity(ctx);
 
         // `--id` without `--password`: reuse the password remembered from an
         // earlier successful connection to that device.
@@ -321,6 +331,35 @@ impl App {
         }
         app
     }
+    // Secret Service may be unavailable or locked. Keep the GUI usable even
+    // then. Only the public digest is kept here, never an authentication key.
+    #[cfg(target_os = "linux")]
+    fn refresh_identity(&mut self, ctx: &Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.identity_rx = Some(rx);
+        self.identity_display = None;
+        let ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let _ = tx.send(crate::secure::local_fingerprint().map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_identity(&mut self) {
+        let Some(rx) = &self.identity_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(value) => value,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("无法读取设备身份，请重试".into()),
+        };
+        if let Err(message) = &result {
+            self.ui.toast(message, true);
+        }
+        self.identity_display = Some(result);
+        self.identity_rx = None;
+    }
+
     pub fn refresh_monitors(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.monitors_rx = Some(rx);

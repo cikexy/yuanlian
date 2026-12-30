@@ -343,6 +343,8 @@ fn dock_icon_matches_bundle_and_keeps_transparent_margins() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    vault::linux::check_desktop()?;
     #[cfg(windows)]
     windows_startup::init();
     #[cfg(windows)]
