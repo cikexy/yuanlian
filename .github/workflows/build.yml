@@ -5,6 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: macOS build host for the universal binary
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -40,7 +48,7 @@ jobs:
         run: docker build -t yuanlian-server:ci ./server
 
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.mac_runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,6 +73,7 @@ jobs:
             client/target/aarch64-apple-darwin/release/yuanlian \
             client/target/x86_64-apple-darwin/release/yuanlian \
             -output dist/yuanlian-universal
+          lipo dist/yuanlian-universal -verify_arch arm64 x86_64
       - name: Test relay selection and encrypted video recovery on macOS
         run: |
           host=$(rustc -vV | awk '/^host:/ {print $2}')
