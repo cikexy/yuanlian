@@ -132,15 +132,6 @@ impl SessionWindow {
                                 if control_center_button(ui, self.show_control_center).clicked() {
                                     cc_clicked = true;
                                 }
-                                if !self.view_only && super::dashboard::link_button(ui, "文件传输").clicked() {
-                                    if self.shared.lock().unwrap_or_else(|e| e.into_inner()).files.is_some() {
-                                        self.ui.files_open = true;
-                                    } else {
-                                        self.ui.toast("文件传输需要双方客户端和中继升级至 0.11.0 或以上", true);
-                                    }
-                                    self.show_control_center = false;
-                                    self.show_net_stats = false;
-                                }
                                 if audio_active {
                                     ui.add_space(2.0);
                                     let mute_icon = if audio_muted {
@@ -777,6 +768,13 @@ impl SessionWindow {
                                         );
                                     }
                                     ControlSubmenu::Tools => {
+                                        let available = !self.view_only && self.shared.lock().unwrap_or_else(|e| e.into_inner()).files.is_some();
+                                        if submenu_option_row(ui, "文件传输", if self.view_only {"仅观看"} else {"P2P"}, false, available).clicked() && available {
+                                            self.ui.files_open = true;
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                            close_menu = true;
+                                        }
+                                        submenu_divider(ui);
                                         ui.label(
                                             RichText::new("发送文字到远程").size(12.5).color(DIM),
                                         );

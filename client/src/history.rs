@@ -53,8 +53,16 @@ impl SavedDevice {
 struct HistoryData {
     devices: Vec<SavedDevice>,
     pins: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    folders: std::collections::BTreeMap<String, FolderGrant>,
     // Unknown legacy fields (e.g. `records` written by older versions) are
     // ignored by serde and disappear the next time the file is saved.
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct FolderGrant {
+    fingerprint: String,
+    paths: Vec<PathBuf>,
 }
 
 pub struct HistoryStore {
@@ -88,8 +96,6 @@ impl HistoryStore {
                 if !d.remembered {
                     eprintln!("[warn] 无法迁移已保存密码，请解锁凭据库后重新连接");
                 }
-            } else if d.remembered {
-                d.password = crate::vault::get(&key).ok().flatten().unwrap_or_default();
             }
         }
         let store = Self {
@@ -194,7 +200,7 @@ impl HistoryStore {
         }
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if crate::vault::put(&crate::vault::account(&self.path, id), Some(&password)).is_err() {
-            eprintln!("[warn] 无法记住密码，系统凭据库不可用");
+            eprintln!("[warn] 无法记住密码，本机凭据库不可用");
             return;
         }
         if let Some(device) = data.devices.iter_mut().find(|device| device.id == id) {
@@ -218,14 +224,18 @@ impl HistoryStore {
 
     /// Returns the remembered connection password for `id`, when present.
     pub fn password_for(&self, id: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .iter()
-            .find(|device| device.id == id)
-            .map(|device| device.password.trim().to_string())
-            .filter(|password| !password.is_empty())
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let device = data.devices.iter_mut().find(|device| device.id == id)?;
+        if device.remembered && device.password.is_empty() {
+            let key = crate::vault::account(&self.path, id);
+            match crate::vault::get(&key) {
+                Ok(Some(value)) => device.password = value,
+                Ok(None) => device.remembered = false,
+                Err(_) => return None,
+            }
+        }
+        let password = device.password.trim();
+        (!password.is_empty()).then(|| password.to_owned())
     }
 
     pub fn remove_device(&self, id: &str) -> bool {
@@ -250,7 +260,7 @@ impl HistoryStore {
         if let Some(old) = data.pins.get(&format!("{server} · {id}")) {
             anyhow::ensure!(
                 old == fingerprint,
-                "设备 {id} 的证书已变化，已阻止连接。核实对方身份后可在设置中移除旧记录。"
+                "设备 {id} 的证书已变化，已阻止连接。新指纹 SHA-256 为 {fingerprint}。请与对方本机核对，再到设置 → 设备身份移除旧记录。"
             );
         }
         Ok(())
@@ -262,7 +272,7 @@ impl HistoryStore {
         if let Some(old) = data.pins.get(&key) {
             anyhow::ensure!(
                 old == fingerprint,
-                "设备 {id} 的证书已变化，已阻止连接。核实对方身份后可在设置中移除旧记录。"
+                "设备 {id} 的证书已变化，已阻止连接。新指纹 SHA-256 为 {fingerprint}。请与对方本机核对，再到设置 → 设备身份移除旧记录。"
             );
             return Ok(());
         }
@@ -289,8 +299,34 @@ impl HistoryStore {
     pub fn unpin(&self, key: &str) {
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         data.pins.remove(key);
+        data.folders.remove(key);
         drop(data);
         self.save();
+    }
+
+    pub fn folders(&self, key: &str, fingerprint: &str) -> Vec<PathBuf> {
+        let data = self.inner.lock().unwrap_or_else(|e|e.into_inner());
+        data.folders.get(key)
+            .filter(|g| g.fingerprint == fingerprint && data.pins.get(key) == Some(&g.fingerprint))
+            .map(|g|g.paths.clone()).unwrap_or_default()
+    }
+
+    pub fn set_folders(&self,key: &str,fingerprint:&str,paths:Vec<PathBuf>) -> anyhow::Result<()> {
+        anyhow::ensure!(paths.len() <= 16, "每台设备最多授权 16 个目录");
+        let mut data = self.inner.lock().unwrap_or_else(|e|e.into_inner());
+        anyhow::ensure!(data.pins.get(key).map(String::as_str)==Some(fingerprint),"设备证书已变化");
+        let old=data.folders.remove(key);
+        if !paths.is_empty() {
+            data.folders.insert(key.into(),FolderGrant{fingerprint:fingerprint.into(),paths});
+        }
+        drop(data);
+        if let Err(e)=self.try_save(){
+            let mut data=self.inner.lock().unwrap_or_else(|e|e.into_inner());
+            data.folders.remove(key);
+            if let Some(old)=old {data.folders.insert(key.into(),old);}
+            return Err(e)
+        }
+        Ok(())
     }
 
     pub fn toggle_favorite(&self, id: &str) -> Option<bool> {

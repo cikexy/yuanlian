@@ -869,7 +869,7 @@ async fn run_attempt(
                                         exchange=Some(x);
                                         let auth=json!({"type":"auth","requestId":handshake_id,"data":data,"files":true,"nativeVideo":crate::native::enabled(),"mux":true,"p2p":p2p_host.is_some(),"clipboard":sync_clipboard});
                                         let _=signal_tx.send(Message::text(auth.to_string()));
-                                        update(&shared,attempt,|s|s.status=Status::Connecting{title:"正在验证设备…".into(),detail:"正在建立端到端加密连接，如需确认请在对方设备上点允许".into()});
+                                        update(&shared,attempt,|s|s.status=Status::Connecting{title:"正在验证设备…".into(),detail:"正在核对设备身份并建立端到端加密连接".into()});
                                     }
                                     Err(e)=>{fail(&shared,attempt,"设备验证失败",e.to_string());return;}
                                 }

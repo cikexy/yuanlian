@@ -1208,7 +1208,7 @@ impl Connection {
                             == Some(&channel.fingerprint)
                     })
             });
-        if cfg.require_approval || (cfg.verifier.is_some() && !trusted) {
+        if cfg.needs_approval(trusted) {
             pending.approval_deadline =
                 Some(Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS));
             let viewer = self.pending.as_ref().and_then(|p| p.viewer.clone());
@@ -1396,8 +1396,12 @@ impl Connection {
             }
         });
 
+        let cfg = self.state.config_snapshot();
         let files = allow_files.then(|| {
-            crate::transfer::Session::direct(request_id, link.clone(), &channel.fingerprint)
+            let roots = viewer.as_ref().filter(|v|cfg.allow_input && !v.id.is_empty())
+                .map(|v|self.state.history.folders(&format!("{} · {}",cfg.server,v.id), &channel.fingerprint))
+                .unwrap_or_default();
+            crate::transfer::Session::host(request_id, link.clone(), &channel.fingerprint, roots)
         });
         let started_at_ms = now_ms();
         let (frames_at_start, bytes_at_start) = {
@@ -1424,7 +1428,6 @@ impl Connection {
             self.state.log("info", "对方已连接，开始传输屏幕画面");
         }
 
-        let cfg = self.state.config_snapshot();
         let capture_state = self.state.clone();
 
         let (monitor_tx, monitor_rx) = tokio::sync::watch::channel(cfg.monitor);

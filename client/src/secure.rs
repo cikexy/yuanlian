@@ -83,6 +83,11 @@ struct Identity {
     cert: String,
     key: String,
 }
+#[cfg(any(target_os = "macos", all(windows,test)))]
+pub fn fresh_identity() -> Result<String> {
+    Ok(serde_json::to_string(&Identity::new()?)?)
+}
+
 impl Identity {
     fn new() -> Result<Self> {
         let pair = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
@@ -98,13 +103,13 @@ impl Identity {
             return Ok(d.clone());
         }
         let id = crate::vault::account(&crate::host_config::config_dir(), "identity-v1");
-        let data = match crate::vault::get(&id).context("无法读取系统凭据库中的设备证书")?
+        let data = match crate::vault::get(&id).context("无法读取本机凭据库中的设备证书")?
         {
-            Some(data) => serde_json::from_str(&data)?,
+            Some(data) => serde_json::from_str(&Zeroizing::new(data))?,
             None => {
                 let identity = Self::new()?;
-                crate::vault::put(&id, Some(&serde_json::to_string(&identity)?))
-                    .context("无法保存设备证书，请解锁系统凭据库")?;
+                crate::vault::put(&id, Some(&Zeroizing::new(serde_json::to_string(&identity)?)))
+                    .context("无法保存设备证书，请检查本机凭据库")?;
                 identity
             }
         };

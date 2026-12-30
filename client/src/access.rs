@@ -13,6 +13,7 @@ pub struct Form {
     pub verify: Zeroizing<String>,
     pub code: Zeroizing<String>,
     pub mac: String,
+    pub folder_inputs: std::collections::HashMap<String, String>,
 }
 
 fn code(secret: &[u8], step: u64) -> String {

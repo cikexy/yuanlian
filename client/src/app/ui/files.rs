@@ -5,6 +5,13 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Default)]
 pub(crate) struct Browser {
+    visible: bool,
+    live: bool,
+    browsing: bool,
+    completed: u64,
+    request: Option<String>,
+    drop_target: Option<String>,
+    pending: Option<u32>,
     folder: PathBuf,
     remote: String,
     local_items: Vec<Entry>,
@@ -17,7 +24,7 @@ pub(crate) struct Browser {
     key: u32,
     dropped: Vec<PathBuf>,
 }
-struct Drag(bool);
+struct Drag(bool, egui::ViewportId);
 impl Browser {
     fn open(&mut self, path: PathBuf) {
         self.folder = path.clone();
@@ -41,7 +48,11 @@ impl Browser {
         });
     }
     fn select_remote(&mut self, path: String) {
-        self.remote = path;
+        if self.browsing {
+            self.request = Some(path);
+        } else {
+            self.remote = path;
+        }
         self.filter[1].clear();
         self.picks[1].clear();
     }
@@ -97,7 +108,7 @@ impl Browser {
                     });
                     ui.horizontal(|ui| {
                         if remote {
-                            if small_secondary(ui, "共享根目录").clicked() {
+                            if small_secondary(ui, "授权目录").clicked() {
                                 self.select_remote(String::new());
                             }
                             ui.label(
@@ -123,11 +134,17 @@ impl Browser {
                         }
                     });
                     ui.horizontal(|ui| {
+                        if remote
+                            && self.browsing
+                            && icon_button(ui, Icon::Refresh, 22., "刷新远端目录").clicked()
+                        {
+                            self.request = Some(self.remote.clone());
+                        }
                         if ui.small_button("上级").clicked() {
                             up = true;
                         }
                         let path = if remote {
-                            format!("共享 / {}", self.remote.replace('/', " / "))
+                            format!("授权目录 / {}", self.remote.replace('/', " / "))
                         } else {
                             self.folder.display().to_string()
                         };
@@ -176,7 +193,8 @@ impl Browser {
                         .iter()
                         .filter(|e| {
                             let (dir, file) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
-                            (!remote || self.remote == dir) && file.to_lowercase().contains(&filter)
+                            (!remote || self.browsing || self.remote == dir)
+                                && file.to_lowercase().contains(&filter)
                         })
                         .collect();
                     rows.sort_by(|a, b| {
@@ -202,17 +220,17 @@ impl Browser {
                             ui.vertical_centered(|ui| {
                                 let message = if !filter.is_empty() {
                                     "没有匹配的项目"
-                                } else if remote {
-                                    "对方还没有共享文件"
+                                } else if remote && !self.browsing {
+                                    "等待远端目录"
                                 } else if self.read.is_some() {
                                     "正在读取…"
                                 } else {
                                     "文件夹为空"
                                 };
                                 ui.label(RichText::new(message).color(MUTED));
-                                if remote && filter.is_empty() {
+                                if remote && !self.browsing && filter.is_empty() {
                                     ui.label(
-                                        RichText::new("仅显示对方主动共享的项目")
+                                        RichText::new("请检查对方的文件夹授权和版本")
                                             .size(12.)
                                             .color(MUTED),
                                     );
@@ -229,7 +247,17 @@ impl Browser {
                                 );
                                 let on = selected.contains(&e.path);
                                 let painter = ui.painter();
-                                if on || res.hovered() {
+                                let drop_here = e.dir
+                                    && self.browsing
+                                    && res.dnd_hover_payload::<Drag>().is_some_and(|d| {
+                                        d.0 != remote && d.1 == ui.ctx().viewport_id()
+                                    });
+                                if drop_here {
+                                    painter.rect_filled(r, 6., ACCENT_SOFT);
+                                    if ui.input(|i| i.pointer.any_released()) {
+                                        self.drop_target = Some(e.path.clone());
+                                    }
+                                } else if on || res.hovered() {
                                     painter.rect_filled(r, 6., if on { ACCENT_SOFT } else { BG });
                                 }
                                 let x = r.left();
@@ -309,7 +337,7 @@ impl Browser {
                                         selected.insert(e.path.clone());
                                     }
                                 }
-                                res.dnd_set_drag_payload(Drag(remote));
+                                res.dnd_set_drag_payload(Drag(remote, ui.ctx().viewport_id()));
                                 res.on_hover_text(&e.path);
                             }
                         });
@@ -330,7 +358,12 @@ impl Browser {
             }
         } else if let Some((path, name)) = nav {
             if remote {
-                self.select_remote(name);
+                let path = if self.browsing && !self.remote.is_empty() {
+                    format!("{}/{name}", self.remote)
+                } else {
+                    name
+                };
+                self.select_remote(path);
             } else {
                 self.open(path);
             }
@@ -338,7 +371,7 @@ impl Browser {
         panel
             .response
             .dnd_release_payload::<Drag>()
-            .is_some_and(|d| d.0 != remote)
+            .is_some_and(|d| d.0 != remote && d.1 == ui.ctx().viewport_id())
     }
 }
 impl WindowUi {
@@ -346,21 +379,92 @@ impl WindowUi {
         &mut self,
         ctx: &Context,
         endpoint: Option<&Endpoint>,
-        can_send: bool,
+        controller: bool,
         peer: &str,
+        parent: egui::ViewportId,
     ) {
         let Some(files) = endpoint else {
             self.files_open = false;
-            self.browser = Default::default();
+            if let Ok(mut b) = self.browser.try_lock() {
+                if b.visible || !b.folder.as_os_str().is_empty() {
+                    *b = Browser::default();
+                }
+            }
             return;
         };
-        let state = files.status();
-        self.files_open |= state.pending.is_some();
-        files.focus(self.files_open);
-        if !self.files_open {
-            return;
+        let pending = files.status().pending;
+        let viewport = egui::ViewportId::from_hash_of(("file-transfer", parent));
+        let show = std::mem::take(&mut self.files_open);
+        {
+            let mut b = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+            if show || (pending.is_some() && pending != b.pending) {
+                if b.visible {
+                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+                }
+                b.visible = true;
+                b.live = false;
+            }
+            b.pending = pending;
+            if !b.visible {
+                files.focus(false);
+                return;
+            }
         }
-        let b = &mut self.browser;
+        let browser = self.browser.clone();
+        let files = files.clone();
+        let peer = peer.to_owned();
+        ctx.show_viewport_deferred(
+            viewport,
+            egui::ViewportBuilder::default()
+                .with_title(format!("文件传输 · {peer}"))
+                .with_inner_size([1040., 650.])
+                .with_min_inner_size([780., 500.])
+                .with_decorations(true)
+                .with_resizable(true)
+                .with_minimize_button(true)
+                .with_maximize_button(true)
+                .with_close_button(true),
+            move |ctx, _| {
+                let mut b = browser.lock().unwrap_or_else(|e| e.into_inner());
+                if ctx.input(|i| i.viewport().close_requested()) || !b.visible {
+                    b.visible = false;
+                    if files.status().pending.is_some() {
+                        files.cancel();
+                    }
+                    files.focus(false);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
+                files.focus(!controller && ctx.input(|i| i.focused));
+                b.draw(ctx, &files, controller, &peer);
+            },
+        );
+    }
+}
+impl Browser {
+    fn draw(&mut self, ctx: &Context, files: &Endpoint, controller: bool, peer: &str) {
+        let b = self;
+        let state = files.status();
+        let ready = files.direct();
+        b.drop_target = None;
+        if controller && ready && !b.live && !state.active {
+            b.live = files.browse(state.directory.clone().unwrap_or_default());
+        }
+        if !ready {
+            b.live = false;
+            b.browsing = false;
+            b.picks[1].clear();
+        }
+        if b.completed != state.completed {
+            b.completed = state.completed;
+            if !b.folder.as_os_str().is_empty() {
+                b.open(b.folder.clone());
+            }
+            if controller && state.directory.is_some() {
+                b.request = state.directory.clone();
+            }
+        }
         if b.folder.as_os_str().is_empty() {
             let user = directories::UserDirs::new();
             b.open(
@@ -380,11 +484,16 @@ impl WindowUi {
         }
         if state.key != b.key {
             b.key = state.key;
-            b.select_remote(String::new());
+            b.browsing = state.directory.is_some();
+            b.remote = state.directory.clone().unwrap_or_default();
+            b.picks[1].clear();
+            b.filter[1].clear();
         }
-        let ready = files.direct();
-        let enabled = ready && !state.active && can_send;
-        if can_send && !state.active {
+
+        let enabled =
+            ready && !state.active && (!controller || (b.browsing && !b.remote.is_empty()));
+        let mut external = false;
+        if !state.active {
             let drops = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -395,19 +504,20 @@ impl WindowUi {
             if !drops.is_empty() {
                 b.picks[0].clear();
                 b.dropped = drops;
+                external = enabled
+                    && controller
+                    && ctx.input(|i| {
+                        i.pointer
+                            .latest_pos()
+                            .is_some_and(|pos| pos.x > i.screen_rect().center().x)
+                    });
             }
         }
         let screen = ctx.screen_rect();
-        let width = (screen.width() - 64.).clamp(650., 1030.);
-        let height = (screen.height() - 430.).clamp(60., 370.);
-        let mut open = true;
-        egui::Window::new("文件传输")
-            .id(Id::new(("files", ctx.viewport_id())))
-            .title_bar(false)
-            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .resizable(false)
-            .collapsible(false)
-            .frame(Frame::window(&ctx.style()).fill(BG).inner_margin(16))
+        let width = screen.width() - 32.;
+        let height = (screen.height() - 338.).max(70.);
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(16))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().interact_size.y = 23.;
@@ -422,11 +532,6 @@ impl WindowUi {
                         .color(MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, Icon::WindowClose, 25., "关闭文件窗口，传输继续")
-                            .clicked()
-                        {
-                            open = false;
-                        }
                         Frame::new()
                             .fill(TEXT)
                             .corner_radius(14)
@@ -486,12 +591,34 @@ impl WindowUi {
                     });
                     send |= b.pane(ui, 1, peer, &state.remote, w, height);
                 });
-                if enabled && send && !b.local().is_empty() {
-                    if files.send_many(b.local()) {
+                let folder_drop =
+                    controller && ready && b.browsing && !state.active && b.drop_target.is_some();
+                if (enabled || folder_drop) && (send || external) && !b.local().is_empty() {
+                    let sent = if controller {
+                        let mut target = b.remote.clone();
+                        if let Some(name) = b.drop_target.take() {
+                            if !target.is_empty() {
+                                target.push('/');
+                            }
+                            target.push_str(&name);
+                        }
+                        files.upload(target, b.local())
+                    } else {
+                        files.send_many(b.local())
+                    };
+                    if sent {
                         b.dropped.clear();
                     }
                 }
-                if enabled && get && !b.picks[1].is_empty() {
+                if enabled && get && !b.picks[1].is_empty() && controller {
+                    files.pull(
+                        b.remote.clone(),
+                        b.picks[1].iter().cloned().collect(),
+                        b.drop_target
+                            .take()
+                            .map_or_else(|| b.folder.clone(), |name| b.folder.join(name)),
+                    );
+                } else if enabled && get && !b.picks[1].is_empty() {
                     let indices = state
                         .remote
                         .iter()
@@ -562,7 +689,11 @@ impl WindowUi {
                         {
                             files.resume();
                         }
-                        if state.sharing > 0 {
+                        if controller {
+                            if icon_button(ui, Icon::Refresh, 23., "刷新授权目录").clicked() {
+                                b.request = Some(String::new());
+                            }
+                        } else if state.sharing > 0 {
                             if small_secondary(ui, "停止共享").clicked() {
                                 files.share(vec![]);
                             }
@@ -583,6 +714,12 @@ impl WindowUi {
                         }
                         let tip = if !ready {
                             "文件仅通过 P2P 传输，直连尚未建立".into()
+                        } else if controller && !state.browse_error.is_empty() {
+                            state.browse_error.clone()
+                        } else if controller && !b.browsing {
+                            "请确认对方使用新版客户端并已授权文件夹".into()
+                        } else if controller && b.remote.is_empty() {
+                            "双击打开右侧授权目录，即可双向拖放".into()
                         } else if !b.dropped.is_empty() {
                             format!("已拖入 {} 项 · 点击发送", b.dropped.len())
                         } else if !b.error.is_empty() {
@@ -603,17 +740,23 @@ impl WindowUi {
                         fmt_bytes(state.total)
                     )
                 } else {
-                    format!("接收位置    {}", receive_dir().display())
+                    if controller {
+                        format!(
+                            "保存到当前目录    {}   ·   关闭窗口后传输继续",
+                            b.folder.display()
+                        )
+                    } else {
+                        format!("接收位置    {}", receive_dir().display())
+                    }
                 };
                 ui.add(Label::new(RichText::new(&footer).size(12.).color(MUTED)).truncate())
                     .on_hover_text(footer);
             });
-        if !open {
-            if state.pending.is_some() {
-                files.cancel();
-            }
-            self.files_open = false;
-            files.focus(false);
+        if ready
+            && !state.active
+            && let Some(path) = b.request.take()
+        {
+            files.browse(path);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }

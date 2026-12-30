@@ -38,6 +38,9 @@ mod transfer;
 mod tray;
 mod updater;
 mod vault;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+#[cfg_attr(test, allow(dead_code))]
+mod unlock;
 mod video;
 mod video_render;
 #[cfg(windows)]
@@ -358,10 +361,13 @@ fn run(cli: Cli) -> Result<()> {
     let rt = runtime.handle().clone();
     #[cfg(windows)]
     windows_startup::log("loading configuration");
+    #[cfg(not(target_os = "macos"))]
     let started = start_host(&cli, &rt)?;
     #[cfg(windows)]
     rt.spawn(windows_desktop::watch_helper(started.state.clone()));
+    #[cfg(not(target_os = "macos"))]
     let host_state = started.state.clone();
+    #[cfg(not(target_os = "macos"))]
     let shutdown_tx = started.shutdown_tx.clone();
 
     // Session windows have their own viewport and sizing constraints.
@@ -396,6 +402,7 @@ fn run(cli: Cli) -> Result<()> {
         windows_startup::log("creating UI");
         opts
     };
+    #[cfg(not(target_os = "macos"))]
     let app_options = app::Options {
         id: cli.id,
         password: cli.password,
@@ -410,6 +417,13 @@ fn run(cli: Cli) -> Result<()> {
         runtime.shutdown_timeout(Duration::from_secs(2));
         return result;
     }
+    #[cfg(target_os = "macos")]
+    let result = eframe::run_native(
+        "远联",
+        options,
+        Box::new(move |cc| Ok(Box::new(unlock::Startup::new(&cc.egui_ctx, cli, rt)))),
+    );
+    #[cfg(not(target_os = "macos"))]
     let result = eframe::run_native(
         "远联",
         options,
@@ -421,6 +435,7 @@ fn run(cli: Cli) -> Result<()> {
         }),
     );
 
+    #[cfg(not(target_os = "macos"))]
     let _ = shutdown_tx.send(true);
     runtime.shutdown_timeout(Duration::from_secs(2));
     result.map_err(|error| {

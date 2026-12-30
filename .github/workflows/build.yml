@@ -68,7 +68,7 @@ jobs:
       - name: Test relay selection and encrypted video recovery on macOS
         run: |
           host=$(rustc -vV | awk '/^host:/ {print $2}')
-          cargo test --locked --release --manifest-path client/Cargo.toml --target "$host" -- routing::tests datagram::tests encrypted_udp_tls_roundtrip
+          cargo test --locked --release --manifest-path client/Cargo.toml --target "$host" -- routing::tests datagram::tests encrypted_udp_tls_roundtrip vault::local::tests unlock::tests transfer::tests direct_after_auth_is_an_explicit_local_policy
       - name: Package 远联.app, DMG, PKG and zip
         run: |
           bash scripts/make-macos-app.sh dist/yuanlian-universal dist/远联.app
@@ -95,7 +95,7 @@ jobs:
         run: cargo build --locked --release --manifest-path client/Cargo.toml
       - name: Test Windows startup, GDI, relay selection and encrypted video recovery
         run: |
-          cargo test --locked --release --manifest-path client/Cargo.toml -- windows_startup:: windows_gdi:: routing::tests datagram::tests encrypted_udp_tls_roundtrip
+          cargo test --locked --release --manifest-path client/Cargo.toml -- windows_startup:: windows_gdi:: routing::tests datagram::tests encrypted_udp_tls_roundtrip vault::local::tests unlock::tests transfer::tests direct_after_auth_is_an_explicit_local_policy
       - name: Package portable zip and NSIS installer
         shell: pwsh
         run: |

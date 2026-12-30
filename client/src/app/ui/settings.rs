@@ -371,10 +371,12 @@ impl App {
             if fixed && self.custom_password_input.is_empty() {
                 ui.checkbox(&mut self.clear_password, "保存时清除固定密码，恢复随机临时密码");
             }
-            hint(ui,"固定密码为 4–64 个字符，仅保存验证信息，不能找回原文。已连接设备的密码由系统凭据库保管。");
+            hint(ui,"固定密码为 4–64 个字符，仅保存验证信息，不能找回原文。");
+            #[cfg(target_os="macos")]
+            hint(ui,"本机证书、已记住的验证码和动态码密钥由远联主密码加密。退出远联后重新启动需要解锁一次。");
         });
 
-        settings_card(ui,"无人值守与二次验证",|ui|{
+        settings_card(ui,"连接确认与二次验证",|ui|{
             let cfg=self.ui.host.config_snapshot();
             let busy={let rt=self.ui.host.runtime.lock().unwrap();rt.connected.is_some()||rt.pending_approval.is_some()};
             if busy{
@@ -383,13 +385,30 @@ impl App {
                 hint(ui,"请在本机结束协助后调整授权。");
                 return;
             }
-            ui.add_enabled_ui(cfg.verifier.is_some() || !self.custom_password_input.is_empty(),|ui|{
-                ui.checkbox(&mut self.unattended,"允许已验证设备凭固定密码无人值守连接");
-            });
-            hint(ui,"新设备首次连接仍需本机确认。开启「新连接需要人工确认」会对所有设备要求确认。");
+            let fixed=(cfg.verifier.is_some() && !self.clear_password) || !self.custom_password_input.is_empty();
+            if fixed {
+                let mut choice=if self.require_approval || !self.unattended {0}
+                    else if self.allow_new_devices {2} else {1};
+                let previous=choice;
+                ui.radio_value(&mut choice,0,"每次都在本机确认");
+                ui.radio_value(&mut choice,1,"仅已验证设备免确认");
+                ui.radio_value(&mut choice,2,"验证通过直接连接（含新设备）");
+                if choice!=previous {
+                    self.require_approval=choice==0;
+                    self.unattended=choice!=0;
+                    self.allow_new_devices=choice==2;
+                }
+                if choice==2 {
+                    hint(ui,"知道固定密码的新设备也能连接，请使用强密码。已开启的动态码仍需验证，证书变化会阻止连接。");
+                }
+            } else {
+                ui.checkbox(&mut self.require_approval,"使用临时验证码后仍需本机确认");
+                hint(ui,"如需无人值守，请先在上方设置固定密码，再选择免确认方式。");
+            }
+            hint(ui,"无人值守时无需在本机点击允许，麦克风和隐私遮罩保持关闭。保存设置后生效。");
             ui.add_space(8.);
             ui.collapsing(if cfg.totp{"动态码已开启 · 管理"}else{"设置动态码（TOTP）"},|ui|{
-                hint(ui,"开启后，每次新连接都要输入验证器的 6 位动态码。密钥保存在本机系统凭据库。请妥善备份，关闭时也需要动态码。");
+                hint(ui,"开启后，每次新连接都要输入验证器的 6 位动态码。请妥善备份绑定密钥，关闭时也需要动态码。");
                 if !cfg.totp && self.access.seed.is_empty() && ui.button("生成绑定密钥").clicked(){
                     self.access.seed=zeroize::Zeroizing::new(data_encoding::BASE32_NOPAD.encode(&rand::random::<[u8;20]>()));
                 }
@@ -416,7 +435,10 @@ impl App {
         settings_card(ui,"设备身份",|ui|{
             ui.collapsing("本机证书与已验证设备",|ui|{
                 match crate::secure::local_fingerprint(){
-                    Ok(fp)=>{ui.label(format!("本机证书 SHA-256\n{fp}"));},
+                    Ok(fp)=>{
+                        ui.label(format!("本机证书 SHA-256\n{fp}"));
+                        if ui.small_button("复制本机指纹").clicked(){ui.ctx().copy_text(fp);}
+                    },
                     Err(e)=>{ui.label(e.to_string());}
                 }
                 hint(ui,"首次通过密码验证后记录设备证书。重装后若证书变化，请先与对方核对，再移除旧记录。");
@@ -428,6 +450,59 @@ impl App {
                     ui.label(fp);
                 }
             });
+        });
+
+        settings_card(ui,"文件直通",|ui|{
+            let host=self.ui.host.clone();
+            let busy={let rt=host.runtime.lock().unwrap();rt.connected.is_some()||rt.pending_approval.is_some()};
+            hint(ui,"为已验证设备授权文件夹。下次连接后，该设备可浏览、下载和写入这些目录，不再逐次询问。仅限 P2P，不覆盖同名文件。");
+            if busy {
+                hint(ui,"请结束协助后在本机调整授权。");
+                return;
+            }
+            let pins=host.history.pins();
+            if pins.is_empty(){hint(ui,"首次连接完成后，请在这里选择设备和目录。");}
+            for (key,fp) in pins {
+                let mut paths=host.history.folders(&key,&fp);
+                egui::CollapsingHeader::new(format!("{key}  ·  已授权 {} 个目录",paths.len())).id_salt(("file-grants",&key)).show(ui,|ui|{
+                    ui.label(format!("证书指纹  {fp}"));
+                    let mut remove=None;
+                    for (index,path) in paths.iter().enumerate(){
+                        ui.horizontal(|ui|{
+                            if ui.small_button("撤销").clicked(){remove=Some(index);}
+                            ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
+                        });
+                    }
+                    let input=self.access.folder_inputs.entry(key.clone()).or_default();
+                    if let Some(user)=directories::UserDirs::new(){
+                        ui.horizontal(|ui|{
+                            for (label,path) in [("桌面",user.desktop_dir()),("下载",user.download_dir()),("文档",user.document_dir())] {
+                                if let Some(p)=path && ui.small_button(label).clicked(){*input=p.display().to_string();}
+                            }
+                        });
+                    }
+                    let mut add=false;
+                    ui.horizontal(|ui|{
+                        ui.add(TextEdit::singleline(input).desired_width((ui.available_width()-130.).max(120.)).hint_text("输入本机文件夹的完整路径"));
+                        add=ui.button("授权读写").clicked();
+                    });
+                    if add || remove.is_some(){
+                        let save=(||->anyhow::Result<()>{
+                            if let Some(i)=remove {paths.remove(i);}
+                            else {
+                                let new=crate::transfer::approved_root(std::path::Path::new(input.trim()))?;
+                                anyhow::ensure!(!paths.iter().any(|p|p.file_name()==new.file_name()),"此设备已授权同名目录");
+                                paths.push(new);
+                            }
+                            host.history.set_folders(&key,&fp,paths)
+                        })();
+                        match save {
+                            Ok(())=>{input.clear();self.ui.toast("文件夹权限已保存",false);}
+                            Err(e)=>self.ui.toast(e.to_string(),true),
+                        }
+                    }
+                });
+            }
         });
 
         // ------------------------------------------------------ 画面与显示
@@ -534,13 +609,6 @@ impl App {
 
         // --------------------------------------------------------- 权限与确认
         settings_card(ui, "权限与确认", |ui| {
-            switch_row(
-                ui,
-                &mut self.require_approval,
-                "新连接需要人工确认",
-                "开启后，对方通过密码验证后，还需在本客户端点击「允许」；60 秒内未确认自动拒绝。",
-            );
-            ui.add_space(14.0);
             switch_row(
                 ui,
                 &mut self.lock_on_disconnect,
@@ -691,6 +759,7 @@ impl App {
         self.lock_on_disconnect=defaults.lock_on_disconnect;
         self.direct=defaults.direct;
         self.unattended=defaults.unattended;
+        self.allow_new_devices=defaults.allow_new_devices;
         self.send_audio = defaults.send_audio;
         self.sync_clipboard = defaults.sync_clipboard;
         self.mac_keys = defaults.mac_keys;

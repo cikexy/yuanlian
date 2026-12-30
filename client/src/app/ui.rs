@@ -1015,7 +1015,7 @@ impl App {
             HomeTab::Devices => self.ui_devices_tab(ctx, &rt, &cfg),
             HomeTab::Settings => self.ui_settings_tab(ctx, &rt, &cfg),
         }
-        self.ui.ui_files(ctx, rt.files.as_ref(), true, rt.connected.as_ref().and_then(|c|c.viewer.as_ref()).map(|v|v.name.as_str()).unwrap_or("远端设备"));
+        self.ui.ui_files(ctx, rt.files.as_ref(), false, rt.connected.as_ref().and_then(|c|c.viewer.as_ref()).map(|v|v.name.as_str()).unwrap_or("远端设备"),egui::ViewportId::ROOT);
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
         // winit positions the native IME popup in unscaled window coordinates.
@@ -1029,6 +1029,18 @@ impl App {
         self.windows.retain(|window| !window.session.lock().unwrap_or_else(|e| e.into_inner()).closed);
         for window in &self.windows {
             let session = window.session.clone();
+            // Keep both native windows attached to the root, so either can be minimized.
+            {
+                let mut s=session.lock().unwrap_or_else(|e|e.into_inner());
+                let (endpoint,peer)={
+                    let guard=s.shared.lock().unwrap_or_else(|e|e.into_inner());
+                    match &guard.status{
+                        ControlStatus::Connected{peer_name,..} if !s.view_only => (guard.files.clone(),peer_name.clone()),
+                        _=>(None,String::new())
+                    }
+                };
+                s.ui.ui_files(ctx,endpoint.as_ref(),true,&peer,window.viewport);
+            }
             ctx.show_viewport_deferred(window.viewport, window.builder.clone(), move |ctx, _| {
                 session.lock().unwrap_or_else(|e| e.into_inner()).update_window(ctx);
             });
@@ -1148,7 +1160,7 @@ impl SessionWindow {
             self.update_bandwidth();
             if let ControlStatus::Connected { platform, .. } = &status {
                 let input_blocked = closing || !focused || host_pending || self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused
-                    || self.ui.files_open || files.as_ref().is_some_and(|f| f.status().pending.is_some())
+                    || files.as_ref().is_some_and(|f| f.status().pending.is_some())
                     || self.view_only
                     || self.show_control_center
                     || self.show_net_stats;
@@ -1210,7 +1222,6 @@ impl SessionWindow {
         if let Some(active)=self.overview.draw(ctx,count,screens){
             self.send_host_control("overview",Some(if active{"on"}else{"off"}));
         }
-        self.ui.ui_files(ctx, files.as_ref().filter(|_| connected && !closing), !self.view_only,match &status{ControlStatus::Connected{peer_name,..}=>peer_name,_=>"远端设备"});
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
 

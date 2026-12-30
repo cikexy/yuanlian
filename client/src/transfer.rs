@@ -1,7 +1,9 @@
-//! One approved batch at a time, four bounded binary chunks in flight. The receiver always
-//! chooses whether to accept; peer data never specifies a local directory.
+//! One batch at a time, four binary chunks in flight. Direct browsing uses
+//! virtual paths under folders previously granted to the peer certificate.
+mod folders;
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE64;
+pub use folders::approved_root;
 use ring::digest::{Context as Hash, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +28,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
+    pub directory: Option<String>,
+    pub completed: u64,
+    pub browse_error: String,
     pub remote: Arc<Vec<Entry>>,
     pub key: u32,
     pub sharing: usize,
@@ -42,6 +47,25 @@ pub struct Progress {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Packet {
+    Browse {
+        path: String,
+    },
+    Listing {
+        path: String,
+        items: Vec<Entry>,
+    },
+    Unavailable,
+    Pull {
+        path: String,
+        names: Vec<String>,
+    },
+    Upload {
+        path: String,
+        items: Vec<Entry>,
+    },
+    Delivery {
+        items: Vec<Entry>,
+    },
     Offer {
         items: Vec<Entry>,
     },
@@ -83,6 +107,9 @@ struct Wire {
 
 #[derive(Debug)]
 enum Event {
+    Browse(String),
+    Upload(String, Vec<PathBuf>),
+    Pull(String, Vec<String>, PathBuf),
     Send(Vec<PathBuf>),
     Share(Vec<PathBuf>),
     Get(u32, Vec<usize>),
@@ -134,6 +161,15 @@ impl Endpoint {
     pub fn send_many(&self, paths: Vec<PathBuf>) -> bool {
         self.direct() && self.post(Event::Send(paths))
     }
+    pub fn browse(&self, path: String) -> bool {
+        self.direct() && self.post(Event::Browse(path))
+    }
+    pub fn upload(&self, path: String, items: Vec<PathBuf>) -> bool {
+        self.direct() && self.post(Event::Upload(path, items))
+    }
+    pub fn pull(&self, path: String, names: Vec<String>, dest: PathBuf) -> bool {
+        self.direct() && self.post(Event::Pull(path, names, dest))
+    }
     pub fn share(&self, paths: Vec<PathBuf>) -> bool {
         self.direct() && self.post(Event::Share(paths))
     }
@@ -162,10 +198,25 @@ impl Endpoint {
 
 impl Session {
     pub fn direct(request: &str, link: crate::mux::Link, peer: &str) -> Self {
+        Self::with_folders(request, link, peer, None)
+    }
+    pub fn host(request: &str, link: crate::mux::Link, peer: &str, roots: Vec<PathBuf>) -> Self {
+        Self::with_folders(request, link, peer, Some(roots))
+    }
+    fn with_folders(
+        request: &str,
+        link: crate::mux::Link,
+        peer: &str,
+        roots: Option<Vec<PathBuf>>,
+    ) -> Self {
         let tx = link.clone();
-        let mut s = Self::start(request, peer.to_string(), Some(link.clone()), move |msg| {
-            tx.file(msg)
-        });
+        let mut s = Self::start(
+            request,
+            peer.to_string(),
+            Some(link.clone()),
+            roots,
+            move |msg| tx.file(msg),
+        );
         s.0.link = Some(link);
         s
     }
@@ -173,6 +224,7 @@ impl Session {
         request: &str,
         peer: String,
         link: Option<crate::mux::Link>,
+        roots: Option<Vec<PathBuf>>,
         send: impl Fn(Message) -> bool + Send + 'static,
     ) -> Self {
         let request = request.to_owned();
@@ -196,6 +248,7 @@ impl Session {
                 let mut folder = folder;
                 let mut transfer = Transfer {
                     peer,
+                    roots,
                     ..Default::default()
                 };
                 let mut last = Instant::now();
@@ -203,10 +256,12 @@ impl Session {
                     if link.as_ref().is_some_and(|l| !l.live())
                         && (transfer.info.active
                             || transfer.info.sharing > 0
+                            || transfer.info.directory.is_some()
                             || !transfer.info.remote.is_empty())
                     {
                         transfer.pause("直连已断开，重连后可续传");
                         transfer.info.remote = Default::default();
+                        transfer.info.directory = None;
                         transfer.info.sharing = 0;
                         transfer.share.clear();
                         *state.lock().unwrap() = transfer.info.clone();
@@ -596,6 +651,12 @@ enum Phase {
 }
 #[derive(Default)]
 struct Transfer {
+    roots: Option<Vec<PathBuf>>,
+    listing: Option<(u32, String)>,
+    pull: Vec<String>,
+    dest: Option<PathBuf>,
+    upload: Option<String>,
+    delivery: bool,
     info: Progress,
     id: u32,
     phase: Phase,
@@ -613,16 +674,24 @@ impl Transfer {
     fn pause(&mut self, msg: &str) {
         // Only the sender can renew an offer. Retain exactly the old manifest:
         // a new file added to the directory during the pause is never included.
-        if matches!(
-            self.phase,
-            Phase::Sending(_) | Phase::Finishing | Phase::Offered
-        ) {
+        if !self.delivery
+            && matches!(
+                self.phase,
+                Phase::Sending(_) | Phase::Finishing | Phase::Offered
+            )
+        {
             self.paused = std::mem::take(&mut self.items);
             self.info.can_resume = true;
         }
         self.end(msg);
     }
     fn end(&mut self, msg: &str) {
+        self.pull.clear();
+        self.dest = None;
+        self.delivery = false;
+        if !self.info.can_resume {
+            self.upload = None;
+        }
         self.info.incoming = Default::default();
         self.phase = Phase::Idle;
         self.hash = None;
@@ -665,6 +734,7 @@ impl Transfer {
         Ok(())
     }
     fn offer(&mut self, items: Vec<Entry>) -> Result<Option<Packet>> {
+        self.upload = None;
         self.id = rand::random();
         self.start(items, false)?;
         Ok(Some(Packet::Offer {
@@ -696,7 +766,8 @@ impl Transfer {
                 prefix,
             }));
         }
-        self.end("已校验并保存到远联接收");
+        self.info.completed = self.info.completed.wrapping_add(1);
+        self.end(&format!("已校验并保存到 {}", folder.display()));
         Ok(Some(Packet::Saved))
     }
     fn next(&mut self) -> Result<Option<Packet>> {
@@ -721,6 +792,11 @@ impl Transfer {
         Ok(Some(Packet::Chunk { offset, bytes }))
     }
     fn step(&mut self, event: Event, folder: &Path) -> Result<Option<Packet>> {
+        if folders::handles(&event) {
+            return self.folder_event(event);
+        }
+        let dest = self.dest.clone();
+        let folder = dest.as_deref().unwrap_or(folder);
         match event {
             Event::Send(paths) if !self.info.active => self.offer(collect(paths)?),
             Event::Share(paths) if !self.info.active => {
@@ -747,6 +823,9 @@ impl Transfer {
                 packet: Packet::Shelf { key, items },
                 ..
             }) => {
+                if self.info.active || self.info.directory.is_some() {
+                    return Ok(None);
+                }
                 if !items.is_empty() {
                     check(&items)?;
                 }
@@ -783,6 +862,9 @@ impl Transfer {
             }
             Event::Resume if !self.info.active && self.info.can_resume => {
                 let items = std::mem::take(&mut self.paused);
+                if let Some(path) = self.upload.take() {
+                    return self.upload_items(path, items);
+                }
                 self.offer(items)
             }
             Event::Cancel if self.info.active => {
@@ -897,6 +979,7 @@ impl Transfer {
                     if matches!(self.phase, Phase::Finishing | Phase::Offered)
                         && self.items[self.index..].iter().all(|i| i.dir) =>
                 {
+                    self.info.completed = self.info.completed.wrapping_add(1);
                     self.end("对方已校验并保存文件");
                     Ok(None)
                 }
@@ -933,6 +1016,77 @@ mod tests {
         let mut json: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
         assert_eq!(json["requestId"], "session-a");
         Event::Peer(serde_json::from_value(json["data"].take()).unwrap())
+    }
+
+    #[test]
+    fn folder_grants_are_scoped_to_one_side_and_one_tree() -> Result<()> {
+        let tmp = TestDir::new();
+        let base = tmp.0.join("working");
+        fs::create_dir(&base)?;
+        fs::write(tmp.0.join("outside.txt"), b"not-shared")?;
+        fs::write(base.join("report.txt"), b"ok")?;
+        let mut host = Transfer {
+            roots: Some(vec![approved_root(&base)?]),
+            ..Default::default()
+        };
+        let mut viewer = Transfer::default();
+        for path in [
+            "working/..",
+            "../working",
+            "working/../working",
+            "other",
+            "working/.ssh",
+            "C:/",
+            "/working",
+            "working//child",
+        ] {
+            let p = host.step(peer(1, Packet::Browse { path: path.into() }), &tmp.0)?;
+            assert!(matches!(p, Some(Packet::Unavailable)));
+        }
+        let upload = || Packet::Upload {
+            path: "working".into(),
+            items: vec![entry(&base.join("report.txt")).unwrap()],
+        };
+        assert!(viewer.step(peer(2, upload()), &tmp.0)?.is_none());
+        assert!(!viewer.info.active);
+        let mut denied = Transfer {
+            roots: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            denied.step(peer(3, upload()), &tmp.0)?,
+            Some(Packet::Unavailable)
+        ));
+        assert!(matches!(
+            host.step(
+                peer(
+                    4,
+                    Packet::Pull {
+                        path: "working".into(),
+                        names: vec!["../outside.txt".into()]
+                    }
+                ),
+                &tmp.0
+            )?,
+            Some(Packet::Unavailable)
+        ));
+        let list = viewer
+            .step(Event::Browse("working".into()), &tmp.0)?
+            .unwrap();
+        let reply = host.step(peer(viewer.id, list), &tmp.0)?.unwrap();
+        viewer.step(peer(host.id, reply), &tmp.0)?;
+        assert_eq!(viewer.info.remote[0].path, "report.txt");
+        assert!(viewer.info.remote[0].local.as_os_str().is_empty());
+        viewer.step(
+            Event::Pull("working".into(), vec!["report.txt".into()], tmp.0.clone()),
+            &tmp.0,
+        )?;
+        let unwanted = Packet::Delivery {
+            items: vec![entry(&tmp.0.join("outside.txt"))?],
+        };
+        assert!(viewer.step(peer(viewer.id, unwanted), &tmp.0).is_err());
+        assert!(!tmp.0.join("report.txt").exists());
+        Ok(())
     }
 
     #[test]
@@ -1098,7 +1252,9 @@ mod tests {
     #[test]
     fn remote_cannot_click_to_approve() {
         let (tx, rx) = mpsc::channel();
-        let session = Session::start("s", String::new(), None, move |msg| tx.send(msg).is_ok());
+        let session = Session::start("s", String::new(), None, None, move |msg| {
+            tx.send(msg).is_ok()
+        });
         session.receive(&mut json!({"data":{"op":"offer","items":[{"path":"hello.txt","size":3,"dir":false,"modified":0}],"id":7}}));
         assert!(session.blocks_input());
         session.0.cancel();

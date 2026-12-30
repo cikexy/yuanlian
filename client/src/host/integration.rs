@@ -92,6 +92,8 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
     wait(|| matches!(bad.lock().unwrap().status, control::Status::Error { .. })).await;
     assert!(state.runtime.lock().unwrap().pending_approval.is_none());
     assert!(history.password_for(&id).is_none());
+    let direct = std::env::var_os("YUANLIAN_TEST_LAN").is_some()
+        || std::env::var_os("YUANLIAN_TEST_WAN").is_some();
     for allow in [false, true] {
         let (viewer, handle) = open("test-secret");
         wait(|| state.runtime.lock().unwrap().pending_approval.is_some()).await;
@@ -180,8 +182,6 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
                 eprintln!("Switched to H.264 without disconnect");
             }
         }
-        let direct = std::env::var_os("YUANLIAN_TEST_LAN").is_some()
-            || std::env::var_os("YUANLIAN_TEST_WAN").is_some();
         let mut baseline = String::new();
         if direct {
             use tokio::io::AsyncWriteExt;
@@ -260,6 +260,103 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
             eprintln!("relay bytes before={baseline} after={after}");
             assert_eq!(baseline, after);
         }
+        handle.tx.send(control::Command::Disconnect).unwrap();
+        wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+    }
+    if direct {
+        use tokio::io::AsyncWriteExt;
+        let key = format!("{} · 987654321", state.config_snapshot().server);
+        let fp = state.history.pins()[&key].clone();
+        let base = dir.join("批准目录");
+        let downloads = dir.join("取回");
+        let original = dir.join("本地文件夹");
+        for path in [&base, &downloads, &original] {
+            std::fs::create_dir_all(path)?;
+        }
+        let bytes = vec![29u8; 2_500_001];
+        std::fs::write(original.join("跨平台.bin"), &bytes)?;
+        state
+            .history
+            .set_folders(&key, &fp, vec![crate::transfer::approved_root(&base)?])?;
+        assert!(state.history.folders(&key, "different-device").is_empty());
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.verifier = Some(crate::secure::Verifier::new("fixed-test-password")?);
+            cfg.require_approval = false;
+            cfg.unattended = true;
+        }
+        let (viewer, handle) = open("fixed-test-password");
+        wait(|| {
+            viewer
+                .lock()
+                .unwrap()
+                .files
+                .as_ref()
+                .is_some_and(|f| f.direct())
+        })
+        .await;
+        let file = viewer.lock().unwrap().files.clone().unwrap();
+        let remote = state.runtime.lock().unwrap().files.clone().unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        node.stdin.as_mut().unwrap().write_all(b"count\n").await?;
+        let baseline = lines.next_line().await?.unwrap();
+        assert!(file.browse("".into()));
+        wait(|| file.status().directory.as_deref() == Some("")).await;
+        assert_eq!(file.status().remote[0].path, "批准目录");
+        assert!(file.browse("批准目录".into()));
+        wait(|| file.status().directory.as_deref() == Some("批准目录")).await;
+        assert!(file.upload("批准目录".into(), vec![original]));
+        wait(|| file.status().completed == 1).await;
+        assert!(remote.status().pending.is_none());
+        assert_eq!(std::fs::read(base.join("本地文件夹/跨平台.bin"))?, bytes);
+        assert!(file.browse("批准目录".into()));
+        wait(|| !file.status().remote.is_empty()).await;
+        assert!(file.pull(
+            "批准目录".into(),
+            vec!["本地文件夹".into()],
+            downloads.clone()
+        ));
+        wait(|| file.status().completed == 2 && remote.status().completed == 2).await;
+        assert_eq!(
+            std::fs::read(downloads.join("本地文件夹/跨平台.bin"))?,
+            bytes
+        );
+        assert!(file.status().pending.is_none() && remote.status().pending.is_none());
+        node.stdin.as_mut().unwrap().write_all(b"count\n").await?;
+        assert_eq!(baseline, lines.next_line().await?.unwrap());
+        handle.tx.send(control::Command::Disconnect).unwrap();
+        wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+        state.history.unpin(&key);
+        assert!(state.history.folders(&key, &fp).is_empty());
+    }
+    // A new controller must authenticate even when local confirmation is off.
+    if !direct {
+        let key = format!("{} · 987654321", state.config_snapshot().server);
+        state.history.unpin(&key);
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.verifier = Some(crate::secure::Verifier::new("fixed-test-password")?);
+            cfg.require_approval = false;
+            cfg.unattended = true;
+            cfg.allow_new_devices = true;
+        }
+        let (bad, _bad) = open("incorrect");
+        wait(|| matches!(bad.lock().unwrap().status, control::Status::Error { .. })).await;
+        assert!(!state.history.pins().contains_key(&key));
+        let (viewer, handle) = open("fixed-test-password");
+        wait(|| viewer.lock().unwrap().frame_gen > 0).await;
+        assert!(state.history.pins().contains_key(&key));
+        assert!(state.runtime.lock().unwrap().pending_approval.is_none());
+        assert!(
+            !state
+                .runtime
+                .lock()
+                .unwrap()
+                .connected
+                .as_ref()
+                .unwrap()
+                .microphone
+        );
         handle.tx.send(control::Command::Disconnect).unwrap();
         wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
     }

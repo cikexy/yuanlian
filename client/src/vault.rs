@@ -2,6 +2,13 @@
 use anyhow::Result;
 use std::path::Path;
 
+#[cfg(any(test, target_os = "macos"))]
+mod local;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub use local::unlock;
+#[cfg(all(target_os = "macos", not(test)))]
+pub use local::{get,put};
+
 pub fn account(path: &Path, name: &str) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, path.to_string_lossy().as_bytes());
     format!(
@@ -10,7 +17,7 @@ pub fn account(path: &Path, name: &str) -> String {
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn native_get(id: &str) -> Result<Option<String>> {
     match keyring::Entry::new("io.yuanlian.remote", id)?.get_password() {
         Ok(s) => Ok(Some(s)),
@@ -18,7 +25,7 @@ pub fn native_get(id: &str) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
     }
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn native_put(id: &str, value: Option<&str>) -> Result<()> {
     let entry = keyring::Entry::new("io.yuanlian.remote", id)?;
     match value {
@@ -58,10 +65,10 @@ pub fn put(id: &str, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(test), any(windows, target_os = "macos")))]
+#[cfg(all(not(test), windows))]
 pub use {native_get as get, native_put as put};
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(all(test, windows))]
 #[test]
 #[ignore = "requires an unlocked native credential store, uses a disposable random test record"]
 fn isolated_native_vault_roundtrip() -> Result<()> {

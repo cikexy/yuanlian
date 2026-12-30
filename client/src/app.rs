@@ -107,7 +107,7 @@ struct WindowUi {
     toast: Option<(String, bool, Instant)>,
     show_about: bool,
     files_open: bool,
-    browser:ui::files::Browser,
+    browser:Arc<std::sync::Mutex<ui::files::Browser>>,
 }
 
 impl WindowUi {
@@ -163,6 +163,7 @@ pub struct App {
     require_approval: bool,
     direct:crate::p2p::Options,
     unattended:bool,
+    allow_new_devices: bool,
     access:crate::access::Form,
     lock_on_disconnect:bool,
     custom_password_input: String,
@@ -225,8 +226,7 @@ impl App {
 
     pub(crate) fn with_window(
         ctx: &egui::Context,
-        #[cfg(windows)] cc: &dyn raw_window_handle::HasWindowHandle,
-        #[cfg(target_os="macos")] cc: &eframe::CreationContext<'_>,
+        #[cfg(any(windows,target_os="macos"))] cc: &dyn raw_window_handle::HasWindowHandle,
         rt: tokio::runtime::Handle,
         host: Arc<HostState>,
         options: Options,
@@ -271,6 +271,7 @@ impl App {
             access:Default::default(),
             direct:cfg.direct,
             unattended:cfg.unattended,
+            allow_new_devices: cfg.allow_new_devices,
             lock_on_disconnect:cfg.lock_on_disconnect,
             custom_password_input: String::new(),
             show_custom_password: false,
@@ -364,6 +365,7 @@ impl App {
         self.require_approval = cfg.require_approval;
         self.direct=cfg.direct;
         self.unattended=cfg.unattended;
+        self.allow_new_devices=cfg.allow_new_devices;
         self.lock_on_disconnect=cfg.lock_on_disconnect;
         self.custom_password_input.clear();
         self.clear_password = false;
@@ -385,6 +387,7 @@ impl App {
             require_approval: self.require_approval,
             direct:self.direct,
             unattended:self.unattended,
+            allow_new_devices:self.allow_new_devices,
             lock_on_disconnect:self.lock_on_disconnect,
             custom_password: self.custom_password_input.clone(),
             clear_password: self.clear_password,

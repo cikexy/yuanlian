@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.18.1"
+version = "0.18.2"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 
@@ -42,10 +42,10 @@ sha2 = "0.10"
 generic-array = "0.14"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-keyring = { version = "3", features = ["windows-native", "apple-native"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 eframe = { version = "0.31.1", default-features = false, features = ["wgpu"] }
 egui-winit = { version = "0.31.1", default-features = false }
 wgpu = { version = "24", default-features = false, features = ["dx12"] }

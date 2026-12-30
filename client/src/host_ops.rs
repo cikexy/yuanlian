@@ -37,6 +37,7 @@ pub struct HostSettings {
     pub require_approval: bool,
     pub direct: crate::p2p::Options,
     pub unattended: bool,
+    pub allow_new_devices: bool,
     pub lock_on_disconnect: bool,
     /// Empty string = use a random temporary password that rotates.
     pub custom_password: String,
@@ -95,8 +96,14 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     if payload.direct.port != 0 && payload.direct.port < 1024 {
         return Err(OpError::BadRequest("P2P 端口需为 0 或 1024–65535".into()));
     }
-    if (payload.unattended != previous.unattended || payload.direct != previous.direct)
-        && app.runtime.lock().unwrap().connected.is_some()
+    let auth_changed = payload.unattended != previous.unattended
+        || payload.allow_new_devices != previous.allow_new_devices
+        || payload.require_approval != previous.require_approval;
+    if (auth_changed || payload.direct != previous.direct)
+        && {
+            let rt = app.runtime.lock().unwrap();
+            rt.connected.is_some() || rt.pending_approval.is_some()
+        }
     {
         return Err(OpError::Conflict(
             "请在远程协助结束后更改授权或直连设置".into(),
@@ -142,6 +149,7 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
         cfg.lock_on_disconnect = payload.lock_on_disconnect;
         cfg.direct = payload.direct;
         cfg.unattended = payload.unattended && verifier.is_some();
+        cfg.allow_new_devices = cfg.unattended && !cfg.require_approval && payload.allow_new_devices;
         cfg.verifier = verifier.clone();
         cfg.send_audio = payload.send_audio;
         cfg.sync_clipboard = payload.sync_clipboard;
@@ -167,6 +175,7 @@ pub fn apply_settings(app: &Arc<HostState>, payload: &HostSettings) -> Result<bo
     let sharing_changed = previous.sync_clipboard != payload.sync_clipboard
         || previous.send_audio != payload.send_audio;
     let reconnect = changed
+        || auth_changed
         || previous.routes.backups != routes.backups
         || server_changed
         || name_changed
@@ -299,6 +308,7 @@ mod tests {
             require_approval: cfg.require_approval,
             direct: cfg.direct,
             unattended: cfg.unattended,
+            allow_new_devices: cfg.allow_new_devices,
             lock_on_disconnect: cfg.lock_on_disconnect,
             custom_password: String::new(),
             clear_password: false,
@@ -306,6 +316,29 @@ mod tests {
             sync_clipboard: cfg.sync_clipboard,
             mac_keys: cfg.mac_keys,
         }
+    }
+
+    #[test]
+    fn direct_after_auth_is_an_explicit_local_policy() {
+        let old: config::Config = serde_json::from_str(r#"{"unattended":true}"#).unwrap();
+        let app = test_host(old);
+        let mut p = payload(&app.config_snapshot());
+        p.custom_password = "example-password".into();
+        apply_settings(&app, &p).unwrap();
+        let cfg = app.config_snapshot();
+        assert!(cfg.needs_approval(false));
+        assert!(!cfg.needs_approval(true));
+        p.custom_password.clear();
+        p.allow_new_devices = true;
+        apply_settings(&app, &p).unwrap();
+        let cfg = config::load_config(&app.config_path);
+        assert!(!cfg.needs_approval(false));
+        assert!(!cfg.needs_approval(true));
+        p.require_approval = true;
+        apply_settings(&app, &p).unwrap();
+        assert!(app.config_snapshot().needs_approval(true));
+        assert!(!app.config_snapshot().allow_new_devices);
+        std::fs::remove_dir_all(app.config_path.parent().unwrap()).unwrap();
     }
 
     #[test]

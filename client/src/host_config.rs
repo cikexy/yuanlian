@@ -25,6 +25,8 @@ pub struct Config {
     pub require_approval: bool,
     pub direct:crate::p2p::Options,
     pub unattended:bool,
+    /// Explicit local consent to accept a first connection after full authentication.
+    pub allow_new_devices: bool,
     pub totp:bool,
     pub lock_on_disconnect:bool,
     /// Only deserialized from pre-0.15 files for one-time migration.
@@ -56,6 +58,7 @@ impl Default for Config {
             require_approval: false,
             direct:Default::default(),
             unattended:false,
+            allow_new_devices: false,
             totp:false,
             lock_on_disconnect:false,
             custom_password: None,
@@ -68,6 +71,12 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn needs_approval(&self, known_certificate: bool) -> bool {
+        self.require_approval
+            || (self.verifier.is_some()
+                && !(self.unattended && (known_certificate || self.allow_new_devices)))
+    }
+
     /// Clamp settings coming from an old or hand-edited config file.
     pub fn sanitize(&mut self) {
         self.server = normalize_server(&self.server).unwrap_or_else(|_| "ws://127.0.0.1:18080".to_string());
