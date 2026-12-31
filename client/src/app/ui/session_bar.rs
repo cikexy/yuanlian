@@ -790,7 +790,7 @@ impl SessionWindow {
                                     }
                                     ControlSubmenu::Tools => {
                                         let available = !self.view_only && self.shared.lock().unwrap_or_else(|e| e.into_inner()).files.is_some();
-                                        if submenu_option_row(ui, "文件传输", if self.view_only {"仅观看"} else {"P2P"}, false, available).clicked() && available {
+                                        if submenu_option_row(ui, "文件传输", if self.view_only {"仅观看"} else {"文件管理器"}, false, available).clicked() && available {
                                             self.ui.files_open = true;
                                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                                             close_menu = true;
@@ -935,9 +935,18 @@ impl SessionWindow {
             anchor.left() - 18.0
         };
         let x = x.clamp(12.0, (screen.right() - 312.0).max(12.0));
-        let (relay, sample, switches)={
+        let (relay, sample, switches, file_route)={
             let s=self.shared.lock().unwrap_or_else(|e|e.into_inner());
-            (s.relay.clone(),s.route_sample.clone(),s.switches)
+            let route = if self.view_only || s.files.is_none() {
+                "未启用"
+            } else if let Some(direct) = s.file_backend.as_ref().filter(|c| c.advanced()).and_then(|c| c.direct()) {
+                if direct { "P2P 直连（QUIC）" } else { "加密中继 · 传块需授权" }
+            } else if mux {
+                "仅 P2P · 已就绪"
+            } else {
+                "等待直连"
+            };
+            (s.relay.clone(),s.route_sample.clone(),s.switches,route)
         };
         let relay=if relay.is_empty(){&host_cfg.server}else{&relay};
         let secure=relay.starts_with("wss://") || relay.starts_with("https://");
@@ -996,7 +1005,7 @@ impl SessionWindow {
                         }else if switches>0 {stats_row(ui,"中继切换",&format!("{switches} 次"));}
                         let delivery=native.and_then(|n|n.delivery);
                         stats_row(ui, "画面通道", if mux && matches!(path,crate::control::VideoPath::Relay) {"P2P 直连（QUIC）"}else if mux && matches!(path,crate::control::VideoPath::Lan) {"局域网直连（QUIC）"}else{path.label_for(delivery)});
-                        stats_row(ui,"文件通道",if mux {"仅 P2P · 已就绪"}else{"等待直连"});
+                        stats_row(ui, "文件通道", file_route);
                         if let Some(d)=delivery {
                             stats_row(ui,"数据报 / 修复",&format!("{} 帧 / {} 帧",d.frames,d.repaired));
                             if d.fallback {stats_row(ui,"传输回退","已切回可靠传输");}

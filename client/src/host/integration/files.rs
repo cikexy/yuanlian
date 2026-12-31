@@ -1,5 +1,10 @@
 use super::*;
 pub(super) mod backend;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Node relay and synthetic viewer"]
+async fn ui_loopback() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(150), file_fixture(true, true, true)).await?
+}
 use crate::fs_transfer::{Client, Direction, Location};
 use std::{fs, path::Path};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -15,7 +15,7 @@ mod session_bar;
 pub(super) mod floating;
 mod settings;
 mod ssh_tools;
-pub(super) mod files;
+pub(crate) mod files;
 
 use crate::control::Status as ControlStatus;
 use crate::host_config::Config;
@@ -1023,7 +1023,7 @@ impl App {
             HomeTab::Devices => self.ui_devices_tab(ctx, &rt, &cfg),
             HomeTab::Settings => self.ui_settings_tab(ctx, &rt, &cfg),
         }
-        self.ui.ui_files(ctx, rt.files.as_ref(), false, rt.connected.as_ref().and_then(|c|c.viewer.as_ref()).map(|v|v.name.as_str()).unwrap_or("远端设备"),egui::ViewportId::ROOT);
+        self.ui.ui_files(ctx, rt.files.as_ref(), None, false, rt.connected.as_ref().and_then(|c|c.viewer.as_ref()).map(|v|v.name.as_str()).unwrap_or("远端设备"),egui::ViewportId::ROOT);
         self.ui.ui_about_window(ctx);
         self.ui.ui_toast_overlay(ctx);
         // winit positions the native IME popup in unscaled window coordinates.
@@ -1040,14 +1040,14 @@ impl App {
             // Keep both native windows attached to the root, so either can be minimized.
             {
                 let mut s=session.lock().unwrap_or_else(|e|e.into_inner());
-                let (endpoint,peer)={
+                let (endpoint,backend,peer)={
                     let guard=s.shared.lock().unwrap_or_else(|e|e.into_inner());
                     match &guard.status{
-                        ControlStatus::Connected{peer_name,..} if !s.view_only => (guard.files.clone(),peer_name.clone()),
-                        _=>(None,String::new())
+                        ControlStatus::Connected{peer_name,..} if !s.view_only => (guard.files.clone(),guard.file_backend.clone(),peer_name.clone()),
+                        _=>(None,None,String::new())
                     }
                 };
-                s.ui.ui_files(ctx,endpoint.as_ref(),true,&peer,window.viewport);
+                s.ui.ui_files(ctx,endpoint.as_ref(),backend.map(|c|(c,self.rt.clone())),true,&peer,window.viewport);
             }
             ctx.show_viewport_deferred(window.viewport, window.builder.clone(), move |ctx, _| {
                 session.lock().unwrap_or_else(|e| e.into_inner()).update_window(ctx);

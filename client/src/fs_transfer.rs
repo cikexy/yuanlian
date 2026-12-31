@@ -10,16 +10,19 @@ fn hash(s: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     data_encoding::HEXLOWER.encode(&Sha256::digest(s))
 }
+pub(crate) use browse::local_error;
 #[allow(unused_imports)]
-pub use browse::{Local, Page, Query, Sort};
+pub use browse::{Entry, Local, Page, Query, Sort};
 pub use ops::{Action, OpResult, Operation};
 use queue::Control;
-pub use queue::{Batch, Decision, Ticket};
+pub use queue::{Batch, Decision, Progress, Ticket};
+pub use storage::{Stat, name as valid_name};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Access {
     pub send: bool,
     pub receive: bool,
+    pub hidden: bool,
     pub manage: bool,
     pub overwrite: bool,
     pub relay: bool,
@@ -29,6 +32,7 @@ impl Default for Access {
         Self {
             send: true,
             receive: true,
+            hidden: false,
             manage: false,
             overwrite: false,
             relay: true,
@@ -83,11 +87,19 @@ pub enum Direction {
     Upload,
     Download,
 }
+#[derive(Debug, Deserialize)]
+pub struct Listing {
+    pub entries: Vec<Row>,
+    #[serde(default)]
+    pub access: Option<Access>,
+    #[serde(default)]
+    pub drives: std::collections::HashMap<String, String>,
+}
 enum Event {
     Wake,
     Rpc(Value, oneshot::Sender<Result<Value>>),
     Batch(Batch, Arc<Control>, oneshot::Sender<Result<()>>),
-    List(Location, oneshot::Sender<Result<Vec<Row>>>),
+    List(Location, oneshot::Sender<Result<Listing>>),
     Copy(Direction, PathBuf, Location, oneshot::Sender<Result<()>>),
     Wire(Packet),
 }
@@ -162,7 +174,16 @@ impl Client {
     pub fn direct(&self) -> Option<bool> {
         self.port().ok().map(|p| p.direct)
     }
+    pub fn advanced(&self) -> bool {
+        self.port().is_ok_and(|p| p.sub.len() == 3)
+    }
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
     pub async fn list(&self, path: Location) -> Result<Vec<Row>> {
+        Ok(self.listing(path).await?.entries)
+    }
+    pub async fn listing(&self, path: Location) -> Result<Listing> {
         let (tx, rx) = oneshot::channel();
         self.port()?
             .tx
@@ -384,8 +405,8 @@ impl Backend {
                         )?;
                         let p = self.recv("", "DirListResp", ALL)?;
                         ensure!(p.body["query_id"] == query);
-                        let rows: Vec<Row> = serde_json::from_value(p.body["entries"].clone())?;
-                        ensure!(rows.len() <= 200);
+                        let rows: Listing = serde_json::from_value(p.body)?;
+                        ensure!(rows.entries.len() <= 200);
                         Ok(rows)
                     })();
                     let _ = reply.send(result);
@@ -439,6 +460,14 @@ impl Backend {
             && !cancelled
             && result.as_ref().is_err_and(|e| e.to_string() == "已暂停")
         {
+            // Pause is a barrier. Do not deliver queued blocks from this manifest
+            // after the peer starts resuming the same stable job ID.
+            self.port
+                .active
+                .lock()
+                .unwrap()
+                .stop
+                .store(true, Ordering::Release);
             return;
         }
         if result.is_err() || remote {
@@ -479,6 +508,7 @@ impl Backend {
             .as_ref()
             .map(|p| (p.access)())
             .unwrap_or(Access {
+                hidden: true,
                 manage: true,
                 overwrite: true,
                 ..Access::default()
@@ -588,6 +618,17 @@ impl Backend {
             .find(|(k, _)| k == key)
             .context("目录未授权")?;
         self.authorized(path)?;
+        if !self.access().hidden {
+            for (i, name) in loc.components.iter().enumerate() {
+                ensure!(
+                    !name.starts_with('.')
+                        && !Directory::open(path, &loc.components[..i])?
+                            .stat(name)?
+                            .is_some_and(|s| s.hidden),
+                    "DENIED"
+                );
+            }
+        }
         Ok(path.clone())
     }
     fn authorized(&self, path: &PathBuf) -> Result<()> {
@@ -614,6 +655,8 @@ impl Backend {
             root_id: serde_json::from_value(v["root_id"].clone())?,
             components: serde_json::from_value(v["components"].clone())?,
         };
+        #[allow(unused_mut)]
+        let mut drives = std::collections::HashMap::<String, String>::new();
         let entries = if loc.root_id.is_none() {
             ensure!(loc.components.is_empty());
             let roots = (self.policy.as_ref().unwrap().roots)();
@@ -631,9 +674,16 @@ impl Backend {
                     key.clone()
                 } else {
                     let key = id();
-                    grants.push((key.clone(), path));
+                    grants.push((key.clone(), path.clone()));
                     key
                 };
+                #[cfg(windows)]
+                if let Some(std::path::Component::Prefix(p)) = path.components().next()
+                    && let std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) =
+                        p.kind()
+                {
+                    drives.insert(key.clone(), format!("{}:", letter as char));
+                }
                 rows.push(Row {
                     root_id: Some(key),
                     name,
@@ -652,7 +702,7 @@ impl Backend {
         self.send(
             "",
             ALL,
-            json!({"kind":"DirListResp","query_id":v["query_id"],"entries":entries}),
+            json!({"kind":"DirListResp","query_id":v["query_id"],"entries":entries,"access":self.access(),"drives":drives}),
         )
     }
 }

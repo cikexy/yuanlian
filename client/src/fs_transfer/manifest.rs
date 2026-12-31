@@ -91,6 +91,7 @@ fn scan(
     validate(path)?;
     let d = p.parent(path)?;
     let stat = d.stat(path.last().unwrap())?.context("源文件不存在")?;
+    ensure!(b.access().hidden || !stat.hidden, "DENIED");
     let dir = stat.dir;
     *budget += 256 + path.iter().map(|s| s.len() + 24).sum::<usize>();
     ensure!(
@@ -133,7 +134,9 @@ impl Backend {
         } else {
             (json!(s.remote), json!(id()))
         };
-        Directory::open(&s.local, &[])?;
+        let mut base = vec![];
+        let root = Local::split(&s.local, &mut base)?;
+        Directory::open(&root, &base)?;
         self.send("",ALL,json!({"kind":"TransferRequest","request_nonce":nonce,"batch_key":s.key,"direction":s.direction,"source":source,"target":target,"selection":s.selection}))?;
         let reply = self.recv("", "TransferRequested", ALL)?;
         ensure!(
@@ -145,8 +148,8 @@ impl Backend {
             Plan {
                 job: reply.job,
                 manifest: String::new(),
-                root: s.local,
-                base: vec![],
+                root,
+                base,
                 sender,
             },
             s.selection,
@@ -321,6 +324,14 @@ impl Backend {
             self.receive_pages(&mut p, "TransferOffer")?
         };
         let total = validate_items(&items, &selection)?;
+        if !self.access().hidden {
+            ensure!(
+                items
+                    .iter()
+                    .all(|it| !it.path.iter().any(|p| p.starts_with('.'))),
+                "DENIED"
+            );
+        }
         self.control.info.lock().unwrap().total = total;
         let accepted: Vec<Accepted> = if p.sender {
             self.receive_pages(&mut p, "TransferAccept")?
@@ -458,6 +469,7 @@ impl Backend {
                     && let Some(dst) = d.stat(n)?
                 {
                     ensure!(self.access().send, "DENIED");
+                    ensure!(self.access().hidden || !dst.hidden, "DENIED");
                     let category = (it.stat.dir, dst.dir);
                     let decision = if let Some(a) = choices.get(&category) {
                         a.clone()
@@ -504,6 +516,7 @@ impl Backend {
                             replace = Some(dst.revision)
                         }
                         Decision::Rename(new) => {
+                            ensure!(self.access().hidden || !new.starts_with('.'), "DENIED");
                             d.check_target(&new)?;
                             *effective.last_mut().unwrap() = new;
                         }

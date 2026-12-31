@@ -75,7 +75,26 @@ pub(crate) async fn exercise(
             .is_err()
     );
     let mut access = state.config_snapshot().file_access;
+    ensure!(!access.hidden);
+    let child = local.join(".hidden-local");
+    fs::create_dir_all(&child)?;
+    fs::write(child.join("nested.txt"), b"fixture")?;
+    let mut picker = crate::fs_transfer::Local::default();
+    ensure!(picker.page(&child, Query::default())?.entries.len() == 1);
+    ensure!(
+        client
+            .page(
+                id(),
+                Query {
+                    show_hidden: true,
+                    ..query()
+                }
+            )
+            .await
+            .is_err()
+    );
     access.manage = true;
+    access.hidden = true;
     crate::host_ops::set_file_access(state, access)
         .map_err(|e| anyhow::anyhow!(e.message().to_owned()))?;
     let create = op(Action::Mkdir {

@@ -464,10 +464,29 @@ impl App {
         settings_card(ui,"文件直通",|ui|{
             let host=self.ui.host.clone();
             let busy={let rt=host.runtime.lock().unwrap();rt.connected.is_some()||rt.pending_approval.is_some()};
-            hint(ui,"为已验证设备授权文件夹。下次连接后，该设备可浏览、下载和写入这些目录，不再逐次询问。仅限 P2P，不覆盖同名文件。");
+            hint(ui,"仅向已验证设备开放下方指定的目录。新版文件管理器优先直连，使用中继传文件需由发送或获取文件的一方另行选择。");
             if busy {
                 hint(ui,"请结束协助后在本机调整授权。");
                 return;
+            }
+            let saved=host.config_snapshot().file_access;
+            let mut access=saved;
+            ui.horizontal_wrapped(|ui|{
+             ui.checkbox(&mut access.send,"允许对方浏览和下载");
+             ui.checkbox(&mut access.receive,"允许对方上传");
+             ui.checkbox(&mut access.relay,"允许加密中继传文件");
+            });
+            ui.horizontal_wrapped(|ui|{
+             ui.checkbox(&mut access.hidden,"允许访问隐藏项");
+             ui.add_enabled_ui(access.receive&&access.send,|ui|{
+              ui.checkbox(&mut access.overwrite,"允许覆盖");
+              ui.checkbox(&mut access.manage,"允许新建、改名和删除");
+             });
+            });
+            if access!=saved{
+             if !access.receive||!access.send{access.manage=false;access.overwrite=false;}
+             let app=host.clone();
+             self.rt.spawn_blocking(move||if let Err(e)=host_ops::set_file_access(&app,access){app.log("warn",e.message());});
             }
             let pins=host.history.pins();
             if pins.is_empty(){hint(ui,"首次连接完成后，请在这里选择设备和目录。");}
@@ -493,7 +512,7 @@ impl App {
                     let mut add=false;
                     ui.horizontal(|ui|{
                         ui.add(TextEdit::singleline(input).desired_width((ui.available_width()-130.).max(120.)).hint_text("输入本机文件夹的完整路径"));
-                        add=ui.button("授权读写").clicked();
+                        add=ui.button("授权目录").clicked();
                     });
                     if add || remove.is_some(){
                         let save=(||->anyhow::Result<()>{

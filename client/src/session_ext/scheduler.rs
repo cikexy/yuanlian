@@ -42,7 +42,7 @@ pub struct Outbox([mpsc::Sender<Item>; 3]);
 impl Outbox {
     pub fn send(&self, p: Packet, stop: &Stop) -> Result<()> {
         let (q, interrupt) = match p.kind() {
-            "TransferCancel" | "TransferCancelled" | "TransferError" => (0, true),
+            "TransferCancel" | "TransferCancelled" | "TransferError" | "TransferPause" => (0, true),
             "TransferRouteResult" | "TransferResume" | "TransferCredit" => (0, false),
             "TransferBlock" => (2, false),
             "TransferDone" if p.body["phase"] == "finish" => (2, false), // barrier behind blocks

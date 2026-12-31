@@ -121,6 +121,13 @@ impl Ticket {
         *self.control.decision.lock().unwrap() = Some((conflict.into(), d, all));
         Ok(())
     }
+    pub fn poll(&mut self) -> Option<Result<()>> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(_) => Some(Err(anyhow::anyhow!("文件连接中断，请重试"))),
+        }
+    }
     pub async fn wait(&mut self) -> Result<Progress> {
         (&mut self.rx).await.context("连接中断，请重试")??;
         Ok(self.progress())

@@ -1,11 +1,21 @@
+mod actions;
+mod conflicts;
+mod manager;
+mod pane;
+mod queue;
+#[cfg(test)]
+pub(crate) mod tests;
 use super::dashboard::{fmt_bytes, small_primary, small_secondary};
 use super::*;
+use crate::fs_transfer as fsx;
 use crate::transfer::{Endpoint, Entry, receive_dir};
+use manager::Manager;
 use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Default)]
 pub(crate) struct Browser {
     visible: bool,
+    manager: Option<Manager>,
     live: bool,
     browsing: bool,
     completed: u64,
@@ -374,15 +384,74 @@ impl Browser {
             .is_some_and(|d| d.0 != remote && d.1 == ui.ctx().viewport_id())
     }
 }
+fn window(peer: &str) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(format!("文件管理器 · {peer}"))
+        .with_inner_size([1120., 720.])
+        .with_min_inner_size([900., 590.])
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_close_button(true)
+}
 impl WindowUi {
     pub(super) fn ui_files(
         &mut self,
         ctx: &Context,
         endpoint: Option<&Endpoint>,
+        backend: Option<(fsx::Client, tokio::runtime::Handle)>,
         controller: bool,
         peer: &str,
         parent: egui::ViewportId,
     ) {
+        if controller {
+            let mut browser = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+            let legacy = endpoint.is_some_and(|e| {
+                let s = e.status();
+                s.active || s.pending.is_some()
+            });
+            if let Some((client, rt)) = backend.as_ref() {
+                if browser
+                    .manager
+                    .as_ref()
+                    .is_some_and(|m| !m.client.same_session(client))
+                {
+                    browser.manager = None;
+                }
+                if client.advanced()
+                    && browser.manager.is_none()
+                    && (self.files_open || browser.visible)
+                {
+                    browser.manager =
+                        Some(Manager::new(client.clone(), rt.clone(), peer.to_owned()));
+                }
+            }
+            if let Some(m) = browser.manager.as_mut() {
+                m.tick(backend.is_some());
+            }
+            if browser.manager.is_some() && !legacy {
+                let viewport = egui::ViewportId::from_hash_of(("file-transfer", parent));
+                if std::mem::take(&mut self.files_open) {
+                    if browser.visible {
+                        ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+                    }
+                    browser.visible = true;
+                }
+                if !browser.visible {
+                    return;
+                }
+                let name = browser.manager.as_ref().unwrap().peer.clone();
+                drop(browser);
+                let browser = self.browser.clone();
+                ctx.show_viewport_deferred(viewport, window(&name), move |ctx, _| {
+                    let mut b = browser.lock().unwrap_or_else(|e| e.into_inner());
+                    b.draw_manager(ctx);
+                });
+                return;
+            }
+        }
         let Some(files) = endpoint else {
             self.files_open = false;
             if let Ok(mut b) = self.browser.try_lock() {
@@ -443,6 +512,19 @@ impl WindowUi {
     }
 }
 impl Browser {
+    fn draw_manager(&mut self, ctx: &Context) {
+        if !self.visible || ctx.input(|i| i.viewport().close_requested()) {
+            self.visible = false;
+            if let Some(m) = self.manager.as_mut() {
+                m.drag = None;
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        if let Some(m) = self.manager.as_mut() {
+            m.draw(ctx);
+        }
+    }
     fn draw(&mut self, ctx: &Context, files: &Endpoint, controller: bool, peer: &str) {
         let b = self;
         let state = files.status();

@@ -50,11 +50,13 @@ fn scan(
     n: &str,
     nodes: &mut Vec<Node>,
     budget: &mut usize,
+    hidden: bool,
     allowed: &impl Fn() -> bool,
 ) -> Result<()> {
     ensure!(allowed() && parts.len() < 64, "DENIED");
     let parent = Directory::open(root, parts)?;
     let st = parent.stat(n)?.context("CONFIRM_REQUIRED")?;
+    ensure!(hidden || !st.hidden, "DENIED");
     *budget += 256 + n.len() + parts.iter().map(|s| s.len() + 24).sum::<usize>();
     ensure!(
         *budget < 32 * 1024 * 1024 && nodes.len() < 100000,
@@ -74,7 +76,7 @@ fn scan(
         })?;
         children.sort();
         for child in children {
-            scan(root, parts, &child, nodes, budget, allowed)?;
+            scan(root, parts, &child, nodes, budget, hidden, allowed)?;
         }
         parts.pop();
     }
@@ -91,10 +93,29 @@ impl Operations {
         &mut self,
         root: &Path,
         op: Operation,
+        hidden: bool,
         allowed: impl Fn() -> bool,
     ) -> Result<OpResult> {
         ensure!(valid_id(&op.op_id) && allowed(), "DENIED");
         let dir = Directory::open(root, &op.parent.components)?;
+        if !hidden {
+            let (existing, new) = match &op.action {
+                Action::Mkdir { new_name } => (None, Some(new_name)),
+                Action::Rename {
+                    target, new_name, ..
+                } => (Some(target), Some(new_name)),
+                Action::Delete { target, .. } => (Some(target), None),
+            };
+            if let Some(n) = new {
+                ensure!(!n.starts_with('.'), "DENIED");
+            }
+            if let Some(n) = existing {
+                ensure!(
+                    !n.starts_with('.') && !dir.stat(n)?.is_some_and(|s| s.hidden),
+                    "DENIED"
+                );
+            }
+        }
         let key = hash(&serde_json::to_vec(&(dir.stable()?, &op))?);
         if let Some((k, r)) = self.cache.get(&op.op_id) {
             ensure!(*k == key, "PATH_INVALID");
@@ -131,6 +152,7 @@ impl Operations {
                     target,
                     &mut tree,
                     &mut 0,
+                    hidden,
                     &allowed,
                 )?;
                 ensure!(*recursive || tree.len() == 1, "CONFIRM_REQUIRED");

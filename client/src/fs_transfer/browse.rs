@@ -193,12 +193,51 @@ pub struct Local {
 }
 #[allow(dead_code)]
 impl Local {
+    // Only the local picker accepts an absolute path. Keep dot folders as
+    // validated children of an ordinary root, never as share grants.
+    pub(super) fn split(path: &std::path::Path, parts: &mut Vec<String>) -> Result<PathBuf> {
+        ensure!(
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "目录无效"
+        );
+        let Some(root) = path
+            .ancestors()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with('.'))
+            })
+            .last()
+            .and_then(|p| p.parent())
+        else {
+            return Ok(path.to_owned());
+        };
+        let mut base = path
+            .strip_prefix(root)?
+            .iter()
+            .map(|s| {
+                s.to_str()
+                    .filter(|s| storage::name(s))
+                    .map(str::to_owned)
+                    .context("目录名称无效")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        base.append(parts);
+        *parts = base;
+        Ok(root.to_owned())
+    }
     pub fn page(&mut self, root: &std::path::Path, q: Query) -> Result<Page> {
-        let dir = Directory::open(root, &q.location.components)?;
+        let mut q = q;
+        let root = Self::split(root, &mut q.location.components)?;
+        let dir = Directory::open(&root, &q.location.components)?;
         self.catalog.page(&dir, q, || true)
     }
     pub fn operate(&mut self, root: &std::path::Path, op: Operation) -> Result<OpResult> {
-        self.ops.apply(root, op, || true)
+        let mut op = op;
+        let root = Self::split(root, &mut op.parent.components)?;
+        self.ops.apply(&root, op, true, || true)
     }
 }
 impl Backend {
@@ -241,7 +280,7 @@ impl Backend {
             let op: Operation = serde_json::from_value(v["op"].clone())?;
             let root = self.root(&op.parent)?;
             let policy = self.policy.clone().unwrap();
-            let result = self.operations.apply(&root, op, || {
+            let result = self.operations.apply(&root, op, access.hidden, || {
                 let a = (policy.access)();
                 a.send && a.receive && a.manage && (policy.roots)().contains(&root)
             })?;
@@ -249,6 +288,7 @@ impl Backend {
             return Ok(serde_json::to_value(result)?);
         }
         let q: Query = serde_json::from_value(v["query"].clone())?;
+        ensure!(!q.show_hidden || access.hidden, "DENIED");
         let root = self.root(&q.location)?;
         let dir = Directory::open(&root, &q.location.components)?;
         let page = self.catalog.page(&dir, q, || {
@@ -344,7 +384,7 @@ pub(super) fn message(s: &str) -> &'static str {
     }
 }
 
-pub(super) fn local_error(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn local_error(e: anyhow::Error) -> anyhow::Error {
     let key = code(&e);
     if key != "IO_ERROR" || e.downcast_ref::<std::io::Error>().is_some() {
         anyhow::anyhow!(message(key))

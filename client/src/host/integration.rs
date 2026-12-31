@@ -26,6 +26,9 @@ async fn run_session(check_files:bool) -> anyhow::Result<()> {
     fixture(check_files,false).await
 }
 async fn fixture(check_files:bool,advanced:bool) -> anyhow::Result<()> {
+    file_fixture(check_files,advanced,false).await
+}
+async fn file_fixture(check_files:bool,advanced:bool,with_ui:bool) -> anyhow::Result<()> {
     let dir = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -194,7 +197,10 @@ async fn fixture(check_files:bool,advanced:bool) -> anyhow::Result<()> {
             }
         }
         if check_files {
-            let resume = if advanced {
+            let resume = if with_ui {
+                crate::app::ui::files::tests::exercise(&dir,&state,&viewer,direct).await?;
+                None
+            } else if advanced {
                 files::backend::exercise(&dir,&state,&viewer,direct).await?
             } else {
                 files::exercise(&dir,&state,&viewer,direct).await?;
