@@ -43,12 +43,19 @@ impl Drop for Session {
     }
 }
 impl Session {
-    pub fn start(request: &str, link: &crate::mux::Link, ws: Ws, policy: Option<Policy>) -> Self {
+    pub fn start(
+        request: &str,
+        link: &crate::mux::Link,
+        ws: Ws,
+        peer: &str,
+        policy: Option<Policy>,
+    ) -> Self {
         let (signals, sig) = mpsc::channel(8);
         let (data, mut relay) = mpsc::channel(32);
-        let (publish, client) = fs_transfer::channel();
+        let (mut publish, client) = fs_transfer::channel(peer);
         let mut n = binding::Negotiation {
             host: policy.is_some(),
+            advanced: false,
             request: request.into(),
             epoch: String::new(),
             ws: ws.clone(),
@@ -61,6 +68,7 @@ impl Session {
         let link = link.clone();
         let task = tokio::spawn(async move {
             n.hello().await?;
+            publish.advanced = n.advanced;
             let mut bucket = scheduler::Bucket::new(link);
             let mut ready = n.ready.clone();
             let mut generation = 0;

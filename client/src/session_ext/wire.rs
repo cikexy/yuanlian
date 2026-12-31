@@ -64,6 +64,7 @@ pub struct Frames {
     h: Header,
     payload: Vec<u8>,
     slice: usize,
+    raw: usize,
 }
 impl Frames {
     pub fn new(c: &Context, p: Packet) -> Result<Self> {
@@ -75,6 +76,12 @@ impl Frames {
             "TransferBlock" => "file_block",
             _ => "file_control",
         };
+        let raw = if block {
+            p.body["raw_len"].as_u64().unwrap_or(p.bytes.len() as u64) as usize
+        } else {
+            0
+        };
+        ensure!(raw <= BLOCK);
         let (payload, meta) = if block {
             (p.bytes, Some(p.body))
         } else {
@@ -103,7 +110,15 @@ impl Frames {
             },
             payload,
             slice: c.slice(),
+            raw,
         })
+    }
+    pub fn charge(&self) -> usize {
+        let from = self.h.fragment_offset as usize;
+        let end = (from + self.slice).min(self.payload.len());
+        // Cumulative floor differences charge exactly raw_len, even for a
+        // tiny independently compressed frame with a short final fragment.
+        self.raw * end / self.payload.len() - self.raw * from / self.payload.len()
     }
     pub fn next(&mut self) -> Result<(Vec<u8>, usize)> {
         let header = serde_json::to_vec(&self.h)?;
@@ -165,7 +180,8 @@ impl Assembly {
             _ => bail!("任务标识无效"),
         };
         match h.kind.as_str() {
-            "ExtBind" | "ExtBound" | "TransferRequest" | "DirListReq" | "DirListResp" => {
+            "ExtBind" | "ExtBound" | "TransferRequest" | "DirListReq" | "DirListResp"
+            | "DirListCancel" | "FsOp" | "FsOpResult" => {
                 ensure!(job.is_empty() && h.file_index == u32::MAX)
             }
             "TransferError" => {}
@@ -175,8 +191,10 @@ impl Assembly {
             | "TransferRouteResult"
             | "TransferCancel"
             | "TransferCancelled" => ensure!(!job.is_empty() && h.file_index == u32::MAX),
-            "TransferBlock" | "TransferCredit" | "TransferAccept" => {
-                ensure!(!job.is_empty() && h.file_index == 0)
+            "TransferAccept" => ensure!(!job.is_empty()),
+            "TransferBlock" | "TransferCredit" | "TransferAck" | "TransferPause"
+            | "TransferResume" | "TransferConflict" | "TransferDecision" => {
+                ensure!(!job.is_empty() && h.file_index < 100000)
             }
             "TransferDone" => ensure!(!job.is_empty()),
             _ => bail!("不支持的文件消息"),

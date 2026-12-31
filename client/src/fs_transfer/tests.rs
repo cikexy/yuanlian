@@ -1,3 +1,4 @@
+mod backend;
 use super::*;
 use std::{fs, io::Write};
 #[test]
@@ -19,12 +20,27 @@ fn raw_sha_offset_credit_and_corruption() {
 #[test]
 fn forbidden_components() {
     for bad in [
-        "", ".", "..", "C:", "C:/a", "a/b", "..\\b", "nul.txt", "COM1", "a:ads", "a ", "a.",
-        "a\0b", ".hidden",
+        "",
+        ".",
+        "..",
+        "C:",
+        "C:/a",
+        "a/b",
+        "..\\b",
+        "nul.txt",
+        "COM1",
+        "a:ads",
+        "a ",
+        "a.",
+        "a\0b",
+        ".yl-internal.part",
+        "io.yuanlian.remote.keys",
+        ".COM¹.txt",
     ] {
         assert!(!storage::name(bad), "{bad:?}");
     }
     assert!(storage::name("中文文件.bin"));
+    assert!(storage::name(".hidden"));
 }
 #[test]
 fn exclusive_commit_staging_and_hardlinks() -> Result<()> {

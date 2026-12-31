@@ -94,12 +94,14 @@ async fn live_mux_and_video_window() -> Result<()> {
                 "session",
                 &host,
                 h,
+                "test-c",
                 Some(crate::fs_transfer::Policy {
+                    access:Arc::new(Default::default),
                     roots: Arc::new(move || vec![grant.clone()]),
                     audit: Arc::new(|_| {}),
                 }),
             );
-            let cs = Session::start("session", &viewer, c, None);
+            let cs = Session::start("session", &viewer, c, "test-h", None);
             for kind in ["ExtHello", "ExtReady", "ExtPrepare", "ExtPrepared"] {
                 let (from, to) = if matches!(kind, "ExtHello" | "ExtPrepare") {
                     (&mut c_rx, &hs)

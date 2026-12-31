@@ -20,6 +20,7 @@ pub struct Config {
     pub max_width: u32,
     /// Index in xcap's monitor list; None means the primary display.
     pub monitor: Option<usize>,
+    pub file_access: crate::fs_transfer::Access,
     pub allow_input: bool,
     pub allow_assistance: bool,
     pub require_approval: bool,
@@ -53,6 +54,7 @@ impl Default for Config {
             max_fps: 60,
             max_width: 1920,
             monitor: None,
+            file_access: Default::default(),
             allow_input: true,
             allow_assistance: true,
             require_approval: false,

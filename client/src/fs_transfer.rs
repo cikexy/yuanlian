@@ -1,5 +1,41 @@
-//! Single-file backend. The UI is deliberately not part of this stage.
+//! File backend. The UI is deliberately not part of this stage.
+mod blocks;
+mod browse;
 mod job;
+mod manifest;
+mod ops;
+mod queue;
+mod resume;
+fn hash(s: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    data_encoding::HEXLOWER.encode(&Sha256::digest(s))
+}
+#[allow(unused_imports)]
+pub use browse::{Local, Page, Query, Sort};
+pub use ops::{Action, OpResult, Operation};
+use queue::Control;
+pub use queue::{Batch, Decision, Ticket};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Access {
+    pub send: bool,
+    pub receive: bool,
+    pub manage: bool,
+    pub overwrite: bool,
+    pub relay: bool,
+}
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            send: true,
+            receive: true,
+            manage: false,
+            overwrite: false,
+            relay: true,
+        }
+    }
+}
+
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -21,8 +57,9 @@ use tokio::sync::{oneshot, watch};
 const ALL: u32 = u32::MAX;
 #[derive(Clone)]
 pub struct Policy {
+    pub access: Arc<dyn Fn() -> Access + Send + Sync>,
     pub roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
-    pub audit: Arc<dyn Fn(&str) + Send + Sync>,
+    pub audit: Arc<dyn Fn(&'static str) + Send + Sync>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -48,6 +85,8 @@ pub enum Direction {
 }
 enum Event {
     Wake,
+    Rpc(Value, oneshot::Sender<Result<Value>>),
+    Batch(Batch, Arc<Control>, oneshot::Sender<Result<()>>),
     List(Location, oneshot::Sender<Result<Vec<Row>>>),
     Copy(Direction, PathBuf, Location, oneshot::Sender<Result<()>>),
     Wire(Packet),
@@ -63,7 +102,7 @@ struct Active {
 impl Active {
     fn cancel(&mut self, remote: bool) {
         self.remote_cancel |= remote;
-        if !self.committed && !self.committing {
+        if !self.committing {
             self.stop.store(true, Ordering::Release);
         }
     }
@@ -73,6 +112,9 @@ pub struct Port {
     #[cfg(test)]
     fault: Arc<tokio::sync::Notify>,
     tx: SyncSender<Event>,
+    sub: Vec<Port>,
+    out: Arc<Outbox>,
+    search: Arc<Mutex<Option<String>>>,
     active: Arc<Mutex<Active>>,
     closed: Stop,
     direct: bool,
@@ -83,16 +125,20 @@ pub struct Port {
 type Grants = Arc<Mutex<Vec<(String, PathBuf)>>>;
 type Requests = Arc<Mutex<std::collections::HashMap<String, (Value, String)>>>;
 pub struct Publisher {
+    peer: String,
+    pub advanced: bool,
     tx: watch::Sender<Option<Port>>,
     grants: Grants,
     requests: Requests,
 }
 #[derive(Clone)]
 pub struct Client(watch::Receiver<Option<Port>>);
-pub fn channel() -> (Publisher, Client) {
+pub fn channel(peer: &str) -> (Publisher, Client) {
     let (tx, rx) = watch::channel(None);
     (
         Publisher {
+            peer: peer.into(),
+            advanced: false,
             tx,
             grants: Default::default(),
             requests: Default::default(),
@@ -159,6 +205,10 @@ impl Client {
 pub struct Worker(Port);
 impl Drop for Worker {
     fn drop(&mut self) {
+        for port in &self.0.sub {
+            port.closed.store(true, Ordering::Release);
+            port.active.lock().unwrap().cancel(false);
+        }
         self.0.closed.store(true, Ordering::Release);
         self.0.active.lock().unwrap().cancel(false);
     }
@@ -166,24 +216,52 @@ impl Drop for Worker {
 impl Worker {
     #[cfg(test)]
     pub async fn fault(&self) {
-        self.0.fault.notified().await
+        if self.0.sub.is_empty() {
+            self.0.fault.notified().await
+        } else {
+            tokio::select! {_=self.0.fault.notified()=>{},_=self.0.sub[0].fault.notified()=>{},_=self.0.sub[1].fault.notified()=>{}}
+        }
     }
     pub fn receive(&self, p: Packet) -> Result<()> {
+        let mut p = p;
+        let lane = match p.body.get("lane") {
+            None => 0,
+            Some(x) => x.as_u64().filter(|v| *v <= 3).context("无效文件通道")?,
+        };
+        let dest = if lane == 0 {
+            &self.0
+        } else {
+            self.0
+                .sub
+                .get((lane - 1) as usize)
+                .context("未协商文件扩展")?
+        };
+        if let Some(o) = p.body.as_object_mut() {
+            o.remove("lane");
+        }
+        if p.kind() == "DirListCancel" {
+            let mut q = dest.search.lock().unwrap();
+            if q.as_deref() == p.body["query_id"].as_str() {
+                *q = None;
+            }
+        } else if p.kind() == "DirListReq" {
+            *dest.search.lock().unwrap() = p.body["query_id"].as_str().map(str::to_owned);
+        }
         if p.kind() == "TransferCancel" && !p.job.is_empty() && p.index == ALL {
-            let mut a = self.0.active.lock().unwrap();
+            let mut a = dest.active.lock().unwrap();
             if a.job == p.job {
                 a.cancel(true);
-                let _ = self.0.tx.try_send(Event::Wake);
+                let _ = dest.tx.try_send(Event::Wake);
                 return Ok(());
             }
         }
         use std::sync::mpsc::TrySendError;
-        match self.0.tx.try_send(Event::Wire(p)) {
+        match dest.tx.try_send(Event::Wire(p)) {
             Ok(()) => Ok(()),
             // Credit limits an honest peer to four blocks. A producer
             // exceeding the queue cannot stall the shared extension reader.
             Err(TrySendError::Full(_)) => {
-                self.0.active.lock().unwrap().cancel(false);
+                dest.active.lock().unwrap().cancel(false);
                 Ok(())
             }
             Err(TrySendError::Disconnected(_)) => anyhow::bail!("文件接收已停止"),
@@ -197,17 +275,50 @@ pub fn start(
     direct: bool,
     publish: &Publisher,
 ) -> Result<Worker> {
-    let (tx, rx) = sync_channel(12);
+    let mut base = spawn(policy.clone(), out.clone(), generation, direct, publish, 0)?;
+    if publish.advanced {
+        for lane in 1..=3 {
+            base.sub.push(spawn(
+                policy.clone(),
+                out.clone(),
+                generation,
+                direct,
+                publish,
+                lane,
+            )?);
+        }
+    }
+    publish.tx.send_replace(Some(base.clone()));
+    Ok(Worker(base))
+}
+fn spawn(
+    policy: Option<Policy>,
+    out: Arc<Outbox>,
+    generation: u64,
+    direct: bool,
+    publish: &Publisher,
+    lane: u8,
+) -> Result<Port> {
+    let (tx, rx) = sync_channel(16);
     let port = Port {
         #[cfg(test)]
         fault: Default::default(),
         tx,
+        out: out.clone(),
+        sub: vec![],
+        search: Default::default(),
         active: Default::default(),
         waiting: Default::default(),
         closed: Default::default(),
         direct,
     };
     let mut worker = Backend {
+        lane,
+        backlog: Default::default(),
+        peer: publish.peer.clone(),
+        control: Default::default(),
+        catalog: Default::default(),
+        operations: Default::default(),
         policy,
         out,
         generation,
@@ -220,10 +331,15 @@ pub fn start(
     std::thread::Builder::new()
         .name("yl-file".into())
         .spawn(move || worker.run())?;
-    publish.tx.send_replace(Some(port.clone()));
-    Ok(Worker(port))
+    Ok(port)
 }
 struct Backend {
+    backlog: Mutex<std::collections::VecDeque<Event>>,
+    lane: u8,
+    peer: String,
+    control: Arc<Control>,
+    catalog: browse::Catalog,
+    operations: ops::Operations,
     policy: Option<Policy>,
     out: Arc<Outbox>,
     generation: u64,
@@ -235,11 +351,26 @@ struct Backend {
 impl Backend {
     fn run(&mut self) {
         while !self.port.closed.load(Ordering::Acquire) {
-            let Ok(event) = self.rx.recv_timeout(Duration::from_millis(100)) else {
+            let event = self.backlog.lock().unwrap().pop_front();
+            let Some(event) =
+                event.or_else(|| self.rx.recv_timeout(Duration::from_millis(100)).ok())
+            else {
                 continue;
             };
             *self.port.active.lock().unwrap() = Active::default();
             match event {
+                Event::Rpc(body, reply) if self.lane == 3 && self.policy.is_none() => {
+                    let _ = reply.send(self.rpc(body));
+                }
+                Event::Batch(spec, c, reply)
+                    if self.policy.is_none() && matches!(self.lane, 1 | 2) =>
+                {
+                    self.control = c;
+                    let result = self.initiate(spec).map_err(browse::local_error);
+                    self.control.finish(&result);
+                    self.finish(&result);
+                    let _ = reply.send(result);
+                }
                 Event::List(loc, reply) if self.policy.is_none() => {
                     let query = id();
                     let result = (|| {
@@ -265,7 +396,13 @@ impl Backend {
                     let _ = reply.send(r);
                 }
                 Event::Wire(p) if self.policy.is_some() && p.job.is_empty() && p.index == ALL => {
+                    if self.lane == 3 {
+                        self.handle_rpc(p.body);
+                        continue;
+                    }
+                    self.control = Default::default();
                     let result = match p.kind() {
+                        "TransferRequest" if self.lane != 0 => self.accept_batch(p.body),
                         "DirListReq" => self.list(&p.body),
                         "TransferRequest" => self.accept(p.body),
                         _ => continue,
@@ -278,6 +415,9 @@ impl Backend {
     }
     fn finish(&self, result: &Result<()>) {
         *self.port.waiting.lock().unwrap() = None;
+        if self.control.cancelled() {
+            self.port.active.lock().unwrap().cancel(false);
+        }
         let (job, remote, cancelled, committed) = {
             let a = self.port.active.lock().unwrap();
             (
@@ -290,10 +430,16 @@ impl Backend {
         if let Some(policy) = &self.policy {
             (policy.audit)(match (cancelled, result.is_ok(), job.is_empty()) {
                 (true, _, _) => "文件传输已取消",
-                (_, true, false) => "单文件传输完成",
+                (_, true, false) => "文件传输完成",
                 (_, true, true) => "已读取授权目录",
                 _ => "文件请求未完成",
             });
+        }
+        if self.control.pause.load(Ordering::Acquire)
+            && !cancelled
+            && result.as_ref().is_err_and(|e| e.to_string() == "已暂停")
+        {
+            return;
         }
         if result.is_err() || remote {
             self.port
@@ -305,7 +451,7 @@ impl Backend {
             let body = if (cancelled || remote) && !job.is_empty() {
                 json!({"kind":if remote{"TransferCancelled"}else{"TransferCancel"},"scope":"job","reason":"cancelled","committed_count":committed as u32,"cleanup_status":"closed"})
             } else {
-                json!({"kind":"TransferError","code":"OPERATION_FAILED","stage":"file","retryable":true})
+                json!({"kind":"TransferError","code":result.as_ref().err().map(browse::code),"stage":"file","retryable":true})
             };
             let _ = self.send(&job, ALL, body);
             if cancelled && !remote && !job.is_empty() {
@@ -314,17 +460,34 @@ impl Backend {
                 while !self.port.closed.load(Ordering::Acquire)
                     && start.elapsed() < Duration::from_secs(5)
                 {
-                    if let Ok(Event::Wire(p)) = self.rx.recv_timeout(Duration::from_millis(50))
-                        && p.job == job
-                        && matches!(p.kind(), "TransferCancelled" | "TransferError")
-                    {
-                        break;
+                    match self.rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Event::Wire(p))
+                            if p.job == job
+                                && matches!(p.kind(), "TransferCancelled" | "TransferError") =>
+                        {
+                            break;
+                        }
+                        Ok(e @ Event::Batch(..)) => self.defer(e),
+                        _ => {}
                     }
                 }
             }
         }
     }
-    fn send(&self, job: &str, index: u32, body: Value) -> Result<()> {
+    fn access(&self) -> Access {
+        self.policy
+            .as_ref()
+            .map(|p| (p.access)())
+            .unwrap_or(Access {
+                manage: true,
+                overwrite: true,
+                ..Access::default()
+            })
+    }
+    fn send(&self, job: &str, index: u32, mut body: Value) -> Result<()> {
+        if self.lane > 0 {
+            body["lane"] = json!(self.lane);
+        }
         self.out.send(
             Packet::new(job, index, body),
             &self.port.active.lock().unwrap().stop,
@@ -333,7 +496,7 @@ impl Backend {
     fn check(&self) -> Result<()> {
         ensure!(
             !self.port.closed.load(Ordering::Acquire),
-            "文件通道已切换，请从头重试"
+            "文件通道已切换，请重试"
         );
         ensure!(
             !self
@@ -345,14 +508,26 @@ impl Backend {
                 .load(Ordering::Acquire),
             "传输已取消"
         );
+        ensure!(!self.control.cancelled(), "传输已取消");
         Ok(())
     }
+    fn defer(&self, e: Event) {
+        let mut q = self.backlog.lock().unwrap();
+        if q.len() < 12 {
+            q.push_back(e)
+        } else if let Event::Batch(_, _, r) = e {
+            let _ = r.send(Err(anyhow::anyhow!("队列已满")));
+        }
+    }
     fn recv(&self, job: &str, kind: &str, index: u32) -> Result<Packet> {
-        let start = Instant::now();
+        let mut start = Instant::now();
         loop {
             self.check()?;
             ensure!(
-                start.elapsed() < Duration::from_secs(30),
+                matches!(
+                    kind,
+                    "TransferDecision" | "TransferAccept" | "TransferRoute"
+                ) || start.elapsed() < Duration::from_secs(120),
                 "等待文件消息超时"
             );
             match self.rx.recv_timeout(Duration::from_millis(50)) {
@@ -360,11 +535,36 @@ impl Backend {
                     if p.job != job && !(kind == "TransferRequested" && p.kind() == kind) {
                         continue;
                     }
-                    ensure!(
-                        p.kind() != "TransferError",
-                        "对方无法处理文件请求，请检查目录授权、文件状态及写入权限"
-                    );
+                    if p.kind() == "TransferError" {
+                        anyhow::bail!("{}", browse::message(p.body["code"].as_str().unwrap_or("")))
+                    }
                     ensure!(p.kind() != "TransferCancelled", "任务已取消");
+                    if self.lane != 0 {
+                        match p.kind() {
+                            "TransferConflict"
+                                if self.policy.is_none() && kind == "TransferAccept" =>
+                            {
+                                let c: queue::Conflict =
+                                    serde_json::from_value(p.body["conflict"].clone())?;
+                                ensure!(c.file_index == p.index);
+                                let (d, all) = self.wait_decision(c.clone())?;
+                                self.send(job,p.index,json!({"kind":"TransferDecision","id":c.conflict_id,"action":d,"all":all}))?;
+                                start = Instant::now();
+                                continue;
+                            }
+                            "TransferAck" if p.index == index => {
+                                let offset =
+                                    p.body["durable_offset"].as_u64().context("无效检查点")?;
+                                self.control.info.lock().unwrap().durable = offset;
+                                continue;
+                            }
+                            "TransferPause" if p.index == index && p.body["scope"] == "file" => {
+                                self.control.pause.store(true, Ordering::Release);
+                                anyhow::bail!("已暂停")
+                            }
+                            _ => {}
+                        }
+                    }
                     ensure!(p.kind() == kind && p.index == index, "文件消息顺序错误");
                     return Ok(p);
                 }
@@ -375,6 +575,8 @@ impl Backend {
                     let _ = r.send(Err(anyhow::anyhow!("已有传输任务")));
                 }
                 Ok(Event::Wake) | Err(_) => {}
+                Ok(e @ Event::Batch(..)) => self.defer(e),
+                Ok(_) => anyhow::bail!("已有文件任务"),
             }
         }
     }
@@ -390,12 +592,23 @@ impl Backend {
     }
     fn authorized(&self, path: &PathBuf) -> Result<()> {
         self.check()?;
+        let a = self.access();
+        if self.lane == 1 {
+            ensure!(a.receive, "DENIED");
+        }
+        if self.lane == 2 {
+            ensure!(a.send, "DENIED");
+        }
         if let Some(policy) = &self.policy {
             ensure!((policy.roots)().contains(path), "目录授权已撤销")
         }
         Ok(())
     }
     fn list(&mut self, v: &Value) -> Result<()> {
+        ensure!(
+            self.access().send || (self.access().receive && v["root_id"].is_null()),
+            "没有访问权限"
+        );
         ensure!(valid_id(v["query_id"].as_str().unwrap_or("")));
         let loc = Location {
             root_id: serde_json::from_value(v["root_id"].clone())?,

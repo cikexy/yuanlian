@@ -97,6 +97,14 @@ impl Backend {
         ensure!(requests.len() < 4096 && v.to_string().len() <= 8192);
         drop(requests);
         let sender = req.direction == Direction::Download;
+        ensure!(
+            if sender {
+                self.access().send
+            } else {
+                self.access().receive
+            },
+            "DENIED"
+        );
         let (remote, reference) = if sender {
             (req.source, req.target)
         } else {
@@ -159,7 +167,7 @@ impl Backend {
             self.send(job, 0, accept)?
         }
         self.route(job, &manifest)?;
-        self.authorized(&plan.root)?;
+        self.check_access(&plan.root, plan.sender)?;
         if let Some(f) = source.as_mut() {
             self.upload(job, &manifest, size, &plan, f)?;
         } else {
@@ -167,20 +175,20 @@ impl Backend {
         }
         self.done(job,ALL,json!({"kind":"TransferDone","scope":"job","size":size,"counts":{"files":1,"dirs":0,"skipped":0,"failed":0,"cancelled":0}}),plan.sender)
     }
-    fn route(&self, job: &str, manifest: &str) -> Result<()> {
+    pub(super) fn route(&self, job: &str, manifest: &str) -> Result<()> {
         let relay = !self.port.direct;
         let viewer = self.policy.is_none();
+        ensure!(!relay || self.access().relay, "RELAY_DENIED");
         let mut route = json!({"kind":"TransferRoute","manifest_id":manifest,"route_generation":self.generation,"path":if relay{"relay"}else{"direct"},"rate_limit":if relay{RATE}else{0}});
         if viewer {
             if relay {
                 *self.port.waiting.lock().unwrap() = Some((job.into(), false));
-                let start = Instant::now();
+                self.control.info.lock().unwrap().relay = true;
                 loop {
                     self.check()?;
-                    ensure!(
-                        start.elapsed() < Duration::from_secs(25),
-                        "中继许可等待超时"
-                    );
+                    if self.control.relay.load(Ordering::Acquire) {
+                        break;
+                    }
                     if self
                         .port
                         .waiting
@@ -194,6 +202,7 @@ impl Backend {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 *self.port.waiting.lock().unwrap() = None;
+                self.control.info.lock().unwrap().relay = false;
                 route["consent_id"] = json!(id());
             }
             self.send(job, ALL, route.clone())?;
@@ -217,7 +226,7 @@ impl Backend {
             self.send(job, ALL, route)
         }
     }
-    fn done(&self, job: &str, index: u32, mut body: Value, sender: bool) -> Result<()> {
+    pub(super) fn done(&self, job: &str, index: u32, mut body: Value, sender: bool) -> Result<()> {
         let (finish, ack) = if index == ALL {
             ("job_done", "job_ack")
         } else {
@@ -261,7 +270,7 @@ impl Backend {
                 until = bound;
             }
             let mut bytes = vec![0; (end - offset) as usize];
-            self.authorized(&plan.root)?;
+            self.check_access(&plan.root, plan.sender)?;
             file.read_exact(&mut bytes)?;
             self.check()?;
             hash.update(&bytes);
@@ -274,7 +283,7 @@ impl Backend {
             self.out.send(p, &self.port.active.lock().unwrap().stop)?;
             offset = end;
         }
-        self.authorized(&plan.root)?;
+        self.check_access(&plan.root, plan.sender)?;
         ensure!(file.metadata()?.len() == size, "源文件已变化");
         self.done(job,0,json!({"kind":"TransferDone","scope":"file","size":size,"sha256":HEXLOWER.encode(&hash.finalize())}),true)
     }
@@ -282,7 +291,7 @@ impl Backend {
         let mut dest = plan.dir.stage(&plan.name)?;
         let (mut offset, mut until) = (0u64, 0u64);
         while offset < size {
-            self.authorized(&plan.root)?;
+            self.check_access(&plan.root, plan.sender)?;
             if until < size {
                 until = (offset + WINDOW).min(size);
                 self.send(job,0,json!({"kind":"TransferCredit","manifest_id":manifest,"route_generation":self.generation,"send_until":until}))?;
@@ -290,7 +299,7 @@ impl Backend {
             let p = self.recv(job, "TransferBlock", 0)?;
             let n = (size - offset).min(BLOCK as u64);
             validate_block(&p, offset, n, until)?;
-            self.authorized(&plan.root)?;
+            self.check_access(&plan.root, plan.sender)?;
             dest.file.write_all(&p.bytes)?;
             offset += n;
         }
@@ -300,7 +309,7 @@ impl Backend {
         let mut hash = Sha256::new();
         let mut buf = vec![0; BLOCK];
         loop {
-            self.authorized(&plan.root)?;
+            self.check_access(&plan.root, plan.sender)?;
             let n = dest.file.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -313,7 +322,7 @@ impl Backend {
                     == json!({"kind":"TransferDone","scope":"file","phase":"finish","size":size,"sha256":HEXLOWER.encode(&hash.finalize())}),
             "文件校验失败"
         );
-        self.authorized(&plan.root)?;
+        self.check_access(&plan.root, plan.sender)?;
         {
             let mut a = self.port.active.lock().unwrap();
             ensure!(!a.stop.load(Ordering::Acquire), "已取消");

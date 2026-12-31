@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 const WAIT: Duration = Duration::from_secs(5);
 const FEATURES: [&str; 3] = ["fs_base_v2", "relay_blocks_v1", "direct_ext_v1"];
+const EXTRA: [&str; 4] = ["fs_batch_v2", "fs_ops_v2", "fs_resume_v2", "zstd_block_v1"];
 pub const LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 pub fn exporter(conn: &quinn::Connection) -> Result<[u8; 32]> {
     let mut out = [0; 32];
@@ -26,6 +27,7 @@ pub(super) fn matches_binding(value: &Value, expected: &[u8; 32]) -> bool {
 // Never move a ticket to another WS session, even on relay failover.
 pub struct Negotiation {
     pub host: bool,
+    pub advanced: bool,
     pub request: String,
     pub epoch: String,
     pub ws: Ws,
@@ -74,12 +76,18 @@ impl Negotiation {
                         .is_some_and(|a| FEATURES.iter().all(|f| a.contains(&json!(f))))
             );
             self.epoch = id();
-            let reply = json!({"kind":"ExtReady","hello_id":v["hello_id"],"epoch":self.epoch,"selected":FEATURES,"limits":limits,"permissions":"granted_roots_only"});
+            self.advanced = v["optional"] == json!(EXTRA);
+            let selected = if self.advanced {
+                [FEATURES.as_slice(), EXTRA.as_slice()].concat()
+            } else {
+                FEATURES.to_vec()
+            };
+            let reply = json!({"kind":"ExtReady","hello_id":v["hello_id"],"epoch":self.epoch,"selected":selected,"limits":limits,"permissions":"granted_roots_only"});
             self.send(reply.clone()).await?;
             self.cached = Some((v, reply));
             return Ok(());
         }
-        let hello = json!({"kind":"ExtHello","hello_id":id(),"versions":[1],"features":FEATURES,"limits":limits,"compression":[]});
+        let hello = json!({"kind":"ExtHello","hello_id":id(),"versions":[1],"features":FEATURES,"limits":limits,"optional":EXTRA,"compression":["zstd"]});
         for _ in 0..2 {
             self.send(hello.clone()).await?;
             let reply = timeout(WAIT, async {
@@ -93,7 +101,11 @@ impl Negotiation {
             .await;
             if let Ok(r) = reply {
                 let r = r?;
-                ensure!(r["selected"] == json!(FEATURES) && r["limits"] == limits);
+                self.advanced =
+                    r["selected"] == json!([FEATURES.as_slice(), EXTRA.as_slice()].concat());
+                ensure!(
+                    (self.advanced || r["selected"] == json!(FEATURES)) && r["limits"] == limits
+                );
                 self.epoch = r["epoch"].as_str().unwrap_or_default().into();
                 ensure!(valid_id(&self.epoch));
                 return Ok(());

@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod backend;
 use crate::fs_transfer::{Client, Direction, Location};
 use std::{fs, path::Path};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

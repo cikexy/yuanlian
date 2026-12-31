@@ -24,6 +24,25 @@ impl OpError {
     }
 }
 
+/// Local settings only. Existing sessions read the saved policy on each operation.
+#[allow(dead_code)]
+pub fn set_file_access(app: &HostState, rules: crate::fs_transfer::Access) -> Result<(), OpError> {
+    let _guard = app.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = app.config.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = cfg.clone();
+    next.file_access = rules;
+    config::save_config(&app.config_path, &next)
+        .map_err(|e| OpError::Internal(format!("保存文件权限失败：{e}")))?;
+    *cfg = next;
+    drop(cfg);
+    if let Some(dir) = app.config_path.parent()
+        && crate::audit::file_event(dir, "local", "文件权限已更新").is_err()
+    {
+        app.log("warn", "无法保存文件权限审计");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct HostSettings {
     pub server: String,

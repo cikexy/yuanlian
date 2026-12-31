@@ -26,6 +26,12 @@ pub fn approved_root(path: &Path) -> Result<PathBuf> {
         "不能共享远联配置目录或其上级目录"
     );
     if let Some(user) = directories::UserDirs::new() {
+        #[cfg(target_os = "macos")]
+        {
+            let keys = user.home_dir().join("Library/Application Support/io.yuanlian.remote.keys");
+            let keys = fs::canonicalize(&keys).unwrap_or(keys);
+            ensure!(!keys.starts_with(&canonical) && !canonical.starts_with(&keys), "禁止共享凭据目录");
+        }
         ensure!(
             !fs::canonicalize(user.home_dir())?.starts_with(&canonical),
             "请选择具体文件夹，不可共享整个用户目录"

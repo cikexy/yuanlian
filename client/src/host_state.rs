@@ -136,8 +136,25 @@ impl HostState {
     pub fn file_policy(self: &std::sync::Arc<Self>, key: String, fingerprint: String) -> crate::fs_transfer::Policy {
         let grants = self.clone();
         let audit = self.clone();
+        let peer = fingerprint.clone();
+        let access=self.clone();
         crate::fs_transfer::Policy {
-            audit: std::sync::Arc::new(move |event| audit.log("info", event)),
+            access:std::sync::Arc::new(move || {
+                let cfg=access.config_snapshot();
+                let mut rules=cfg.file_access;
+                if !cfg.allow_input || !cfg.allow_assistance {
+                    rules.send=false; rules.receive=false;
+                }
+                rules
+            }),
+            audit: std::sync::Arc::new(move |event| {
+                audit.log("info", event);
+                if let Some(dir) = audit.config_path.parent()
+                    && crate::audit::file_event(dir, &peer, event).is_err()
+                {
+                    audit.log("warn", "无法保存文件操作审计，请检查目录权限和磁盘空间");
+                }
+            }),
             roots: std::sync::Arc::new(move || {
                 let cfg = grants.config_snapshot();
                 if !cfg.allow_input || !cfg.allow_assistance {

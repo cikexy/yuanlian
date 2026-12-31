@@ -43,7 +43,7 @@ impl Outbox {
     pub fn send(&self, p: Packet, stop: &Stop) -> Result<()> {
         let (q, interrupt) = match p.kind() {
             "TransferCancel" | "TransferCancelled" | "TransferError" => (0, true),
-            "TransferRouteResult" | "TransferCredit" => (0, false),
+            "TransferRouteResult" | "TransferResume" | "TransferCredit" => (0, false),
             "TransferBlock" => (2, false),
             "TransferDone" if p.body["phase"] == "finish" => (2, false), // barrier behind blocks
             _ => (1, false),
@@ -57,13 +57,14 @@ pub struct Queues([mpsc::Receiver<Item>; 3]);
 pub fn queues() -> (Arc<Outbox>, Queues) {
     let (a, x) = mpsc::channel(16);
     let (b, y) = mpsc::channel(16);
-    let (c, z) = mpsc::channel(6);
+    let (c, z) = mpsc::channel(12);
     (Arc::new(Outbox([a, b, c])), Queues([x, y, z]))
 }
 struct Pending {
     frames: Frames,
     stop: Option<Stop>,
     block: bool,
+    prepaid: usize,
 }
 impl Pending {
     fn new(c: &wire::Context, (p, stop): Item) -> Result<Self> {
@@ -72,6 +73,7 @@ impl Pending {
             frames: Frames::new(c, p)?,
             stop,
             block,
+            prepaid: 0,
         })
     }
 }
@@ -114,7 +116,8 @@ pub async fn pump(
             let mut wait = if c.direct {
                 Duration::ZERO
             } else {
-                bucket.delay(c.slice())
+                let due = item.frames.charge() - item.prepaid;
+                bucket.delay(due.min(BURST as usize))
             };
             if bucket.link.as_ref().is_some_and(|l| l.desktop_busy()) {
                 wait = wait.max(Duration::from_millis(3));
@@ -130,7 +133,14 @@ pub async fn pump(
                 continue;
             }
         }
-        let (frame, raw) = item.frames.next()?;
+        let charge = item.frames.charge() - item.prepaid;
+        if item.block && !c.direct && charge > BURST as usize {
+            bucket.tokens -= BURST;
+            item.prepaid += BURST as usize;
+            continue;
+        }
+        item.prepaid = 0;
+        let (frame, _) = item.frames.next()?;
         let start = Instant::now();
         if let Some(tx) = stream.as_mut() {
             timeout(Duration::from_secs(10), wire::write(tx, &frame)).await??;
@@ -146,7 +156,7 @@ pub async fn pump(
             }
             if item.block {
                 bucket.delay(0);
-                bucket.tokens -= raw as f64;
+                bucket.tokens -= charge as f64;
             }
             permit.send(Message::binary(frame));
         }

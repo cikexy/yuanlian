@@ -929,8 +929,8 @@ async fn run_attempt(
                                 if value["p2p"] != true { p2p_host = None; }
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
-                                    if history_store.is_some() {
-                                        let ext=crate::session_ext::Session::start(id,&link,ext_tx.clone(),None);
+                                    if history_store.is_some() && let Some(session) = channel.get() {
+                                        let ext=crate::session_ext::Session::start(id,&link,ext_tx.clone(),&session.fingerprint,None);
                                         update(&shared,attempt,|s|s.file_backend=Some(ext.client.clone()));
                                         extension=Some(ext);
                                     }

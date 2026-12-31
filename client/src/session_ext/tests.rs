@@ -156,7 +156,7 @@ async fn p0_preempts_relay_fragments() -> Result<()> {
 async fn old_host_gets_only_two_identical_probes() {
     let (link, _) = crate::mux::Link::new();
     let (tx, mut rx) = mpsc::channel(3);
-    let session = Session::start("legacy", &link, tx, None);
+    let session = Session::start("legacy", &link, tx, "legacy", None);
     let first = rx.recv().await.unwrap();
     let now = tokio::time::Instant::now();
     let second = rx.recv().await.unwrap();
@@ -165,4 +165,20 @@ async fn old_host_gets_only_two_identical_probes() {
     assert!(rx.recv().await.is_none());
     assert_eq!(session.client.direct(), None);
     assert!(now.elapsed() >= Duration::from_secs(10));
+}
+
+#[test]
+fn compressed_fragments_charge_original_length() -> Result<()> {
+    for len in [1, 1024, 4097, 65535, BLOCK] {
+        let mut p = block(len);
+        p.body["raw_len"] = json!(BLOCK);
+        let mut f = wire::Frames::new(&context(false), p)?;
+        let mut total = 0;
+        while !f.done() {
+            total += f.charge();
+            f.next()?;
+        }
+        assert_eq!(total, BLOCK);
+    }
+    Ok(())
 }

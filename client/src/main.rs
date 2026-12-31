@@ -27,6 +27,7 @@ mod native;
 mod access;
 mod mux;
 mod session_ext;
+mod audit;
 mod fs_transfer;
 mod overview;
 mod p2p;

@@ -198,16 +198,17 @@ impl Endpoint {
 
 impl Session {
     pub fn direct(request: &str, link: crate::mux::Link, peer: &str) -> Self {
-        Self::with_folders(request, link, peer, None)
+        Self::with_folders(request, link, peer, None, None)
     }
-    pub fn host(request: &str, link: crate::mux::Link, peer: &str, roots: Vec<PathBuf>) -> Self {
-        Self::with_folders(request, link, peer, Some(roots))
+    pub fn host(request: &str, link: crate::mux::Link, peer: &str, roots: Vec<PathBuf>, policy: crate::fs_transfer::Policy) -> Self {
+        Self::with_folders(request, link, peer, Some(roots), Some(policy))
     }
     fn with_folders(
         request: &str,
         link: crate::mux::Link,
         peer: &str,
         roots: Option<Vec<PathBuf>>,
+        policy: Option<crate::fs_transfer::Policy>,
     ) -> Self {
         let tx = link.clone();
         let mut s = Self::start(
@@ -215,6 +216,7 @@ impl Session {
             peer.to_string(),
             Some(link.clone()),
             roots,
+            policy,
             move |msg| tx.file(msg),
         );
         s.0.link = Some(link);
@@ -225,6 +227,7 @@ impl Session {
         peer: String,
         link: Option<crate::mux::Link>,
         roots: Option<Vec<PathBuf>>,
+        policy: Option<crate::fs_transfer::Policy>,
         send: impl Fn(Message) -> bool + Send + 'static,
     ) -> Self {
         let request = request.to_owned();
@@ -299,7 +302,18 @@ impl Session {
                         }
                         e => e,
                     };
-                    let result = transfer.step(event, &folder);
+                    let result = if let Some(policy)=&policy {
+                        let access=(policy.access)();
+                        let current=(policy.roots)();
+                        let allowed=match &event {
+                            Event::Send(_)|Event::Share(_)|Event::Resume|Event::Peer(Wire{packet:Packet::Browse{..}|Packet::Pull{..}|Packet::Get{..}|Packet::Accept{..}|Packet::Ack{..},..})=>access.send,
+                            Event::Approve(_)|Event::Get(..)|Event::Peer(Wire{packet:Packet::Upload{..}|Packet::Offer{..}|Packet::Delivery{..}|Packet::Chunk{..}|Packet::Finish{..},..})=>access.receive,
+                            _=>true,
+                        };
+                        if !allowed || transfer.roots.as_ref()!=Some(&current) {
+                            Err(anyhow::anyhow!("文件授权已改变，请重新连接"))
+                        }else{transfer.step(event,&folder)}
+                    }else{transfer.step(event,&folder)};
                     let mut reply = match result {
                         Ok(reply) => reply,
                         Err(e) => {
@@ -318,6 +332,9 @@ impl Session {
                             break;
                         }
                         last = Instant::now();
+                        if chunk && policy.as_ref().is_some_and(|p|!(p.access)().send || transfer.roots.as_ref()!=Some(&(p.roots)())) {
+                            transfer.end("文件授权已撤销");break;
+                        }
                         if chunk && !stop.load(Ordering::Acquire) {
                             reply = match transfer.next() {
                                 Ok(next) => next,
@@ -419,6 +436,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         .trim()
         .to_ascii_uppercase();
     !name.is_empty()
+        && !name.eq_ignore_ascii_case("io.yuanlian.remote.keys")
         && name.len() <= 200
         && name == name.trim()
         && !name.ends_with('.')
@@ -1252,7 +1270,7 @@ mod tests {
     #[test]
     fn remote_cannot_click_to_approve() {
         let (tx, rx) = mpsc::channel();
-        let session = Session::start("s", String::new(), None, None, move |msg| {
+        let session = Session::start("s", String::new(), None, None, None, move |msg| {
             tx.send(msg).is_ok()
         });
         session.receive(&mut json!({"data":{"op":"offer","items":[{"path":"hello.txt","size":3,"dir":false,"modified":0}],"id":7}}));

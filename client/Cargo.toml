@@ -9,6 +9,9 @@ name = "yuanlian"
 path = "src/main.rs"
 
 [dependencies]
+zstd = { version = "0.13", default-features = false }
+unicode-normalization = "0.1"
+caseless = "0.2"
 data-encoding = "2.11"
 anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }

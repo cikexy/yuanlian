@@ -23,6 +23,9 @@ mod files;
 mod extensions;
 
 async fn run_session(check_files:bool) -> anyhow::Result<()> {
+    fixture(check_files,false).await
+}
+async fn fixture(check_files:bool,advanced:bool) -> anyhow::Result<()> {
     let dir = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -191,9 +194,27 @@ async fn run_session(check_files:bool) -> anyhow::Result<()> {
             }
         }
         if check_files {
-            files::exercise(&dir,&state,&viewer,direct).await?;
+            let resume = if advanced {
+                files::backend::exercise(&dir,&state,&viewer,direct).await?
+            } else {
+                files::exercise(&dir,&state,&viewer,direct).await?;
+                None
+            };
             handle.tx.send(control::Command::Disconnect).unwrap();
             wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+            if let Some(retry) = resume {
+                wait(||state.runtime.lock().unwrap().password!="test-secret").await;
+                let password=state.runtime.lock().unwrap().password.clone();
+                let (viewer, handle)=open(&password);
+                wait(||state.runtime.lock().unwrap().pending_approval.is_some()).await;
+                let request_id=state.runtime.lock().unwrap().pending_approval.as_ref().unwrap().request_id.clone();
+                state.host_tx.send(HostCommand::Approve{request_id,allow:true,microphone:false,curtain:false}).await?;
+                wait(||viewer.lock().unwrap().frame_gen>0).await;
+                assert!(viewer.lock().unwrap().cipher.is_some());
+                files::backend::resume(&viewer,retry).await?;
+                handle.tx.send(control::Command::Disconnect).unwrap();
+                wait(||state.runtime.lock().unwrap().connected.is_none()).await;
+            }
             break
         }
         let mut baseline = String::new();
@@ -286,7 +307,7 @@ async fn run_session(check_files:bool) -> anyhow::Result<()> {
         assert_eq!(report["leaks"],0);
         let bytes=report["bytes"].as_u64().unwrap();
         assert!(bytes>0);
-        if direct{assert!(bytes<128*1024)}else{assert!(bytes>1024*1024)}
+        if direct{assert!(bytes<128*1024)}else if !advanced{assert!(bytes>1024*1024)}
     }
     if direct && !check_files {
         use tokio::io::AsyncWriteExt;

@@ -1417,13 +1417,15 @@ impl Connection {
             .map(|v| {
                 let key = format!("{} · {}", cfg.server, v.id);
                 let policy = self.state.file_policy(key, channel.fingerprint.clone());
-                crate::session_ext::Session::start(request_id, &link, ext_tx, Some(policy))
+                crate::session_ext::Session::start(request_id, &link, ext_tx, &channel.fingerprint, Some(policy))
             });
         let files = allow_files.then(|| {
             let roots = viewer.as_ref().filter(|v|cfg.allow_input && !v.id.is_empty())
                 .map(|v|self.state.history.folders(&format!("{} · {}",cfg.server,v.id), &channel.fingerprint))
                 .unwrap_or_default();
-            crate::transfer::Session::host(request_id, link.clone(), &channel.fingerprint, roots)
+            let id = viewer.as_ref().map_or("", |v| v.id.as_str());
+            let policy = self.state.file_policy(format!("{} · {}", cfg.server, id), channel.fingerprint.clone());
+            crate::transfer::Session::host(request_id, link.clone(), &channel.fingerprint, roots, policy)
         });
         let started_at_ms = now_ms();
         let (frames_at_start, bytes_at_start) = {
