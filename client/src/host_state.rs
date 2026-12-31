@@ -62,6 +62,8 @@ pub struct Runtime {
     pub last_error: Option<String>,
     pub password: String,
     pub connected: Option<ConnectedInfo>,
+    #[serde(skip)]
+    pub terminal_disabled: Option<String>,
     pub pending_approval: Option<PendingApprovalInfo>,
     #[serde(skip)]
     pub files: Option<crate::transfer::Endpoint>,
@@ -83,6 +85,7 @@ impl Runtime {
             last_error: None,
             password,
             connected: None,
+            terminal_disabled: None,
             pending_approval: None,
             files: None,
             logs: VecDeque::new(),
@@ -111,6 +114,7 @@ pub struct HostState {
     pub reconnect_tx: watch::Sender<u64>,
     /// Connection history and saved devices (also written by the controller task).
     pub history: std::sync::Arc<crate::history::HistoryStore>,
+    pub terminals: crate::terminal::Registry,
     pub(crate) save_lock: Mutex<()>,
 }
 

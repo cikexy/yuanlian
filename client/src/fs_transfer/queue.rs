@@ -44,6 +44,8 @@ pub struct Progress {
 #[derive(Default)]
 pub(super) struct Control {
     #[cfg(test)]
+    pub disk_gate: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
     pub fail_on: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub interrupt: std::sync::atomic::AtomicU64,
@@ -93,6 +95,14 @@ impl Ticket {
     }
     pub fn cancel(&self) {
         self.control.cancel.store(true, Ordering::Release)
+    }
+    #[cfg(test)]
+    pub fn hold_disk(&self) {
+        self.control.disk_gate.store(1, Ordering::Release)
+    }
+    #[cfg(test)]
+    pub fn disk_held(&self) -> bool {
+        self.control.disk_gate.load(Ordering::Acquire) == 2
     }
     #[cfg(test)]
     pub fn fail_at(&self, offset: u64) {

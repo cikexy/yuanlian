@@ -21,6 +21,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
 
 mod files;
 mod extensions;
+mod terminal;
 
 async fn run_session(check_files:bool) -> anyhow::Result<()> {
     fixture(check_files,false).await
@@ -29,6 +30,15 @@ async fn fixture(check_files:bool,advanced:bool) -> anyhow::Result<()> {
     file_fixture(check_files,advanced,false).await
 }
 async fn file_fixture(check_files:bool,advanced:bool,with_ui:bool) -> anyhow::Result<()> {
+    transport_fixture(check_files, advanced, with_ui, false).await
+}
+
+async fn transport_fixture(
+    check_files: bool,
+    advanced: bool,
+    with_ui: bool,
+    with_terminal: bool,
+) -> anyhow::Result<()> {
     let dir = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -73,6 +83,7 @@ async fn file_fixture(check_files:bool,advanced:bool,with_ui:bool) -> anyhow::Re
         input_tx,
         reconnect_tx,
         history: Arc::new(HistoryStore::load(dir.join("host.json"))),
+        terminals: Default::default(),
         save_lock: Mutex::new(()),
     });
     let host = tokio::spawn(run(state.clone(), commands, reconnect, shutdown));
@@ -195,6 +206,84 @@ async fn file_fixture(check_files:bool,advanced:bool,with_ui:bool) -> anyhow::Re
                 }
                 eprintln!("Switched to H.264 without disconnect");
             }
+        }
+        if with_terminal {
+            let key = format!("{} · 987654321", state.config_snapshot().server);
+            let fp = state.history.pins()[&key].clone();
+            assert!(!state.config_snapshot().terminal_enabled);
+            wait(|| {
+                viewer
+                    .lock()
+                    .unwrap()
+                    .file_backend
+                    .as_ref()
+                    .is_some_and(|c| c.direct() == Some(direct))
+            })
+            .await;
+            assert!(
+                viewer
+                    .lock()
+                    .unwrap()
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .direct()
+                    .is_none()
+            );
+            handle.tx.send(control::Command::Disconnect).unwrap();
+            wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+            crate::host_ops::terminal_policy(&state, true, [(key.clone(), fp.clone())].into())
+                .map_err(|e| anyhow::anyhow!(e.message().to_string()))?;
+            let mut service = None;
+            for phase in 0..2 {
+                let password = state.runtime.lock().unwrap().password.clone();
+                let (viewer, handle) = open(&password);
+                wait(|| state.runtime.lock().unwrap().pending_approval.is_some()).await;
+                let request_id = state
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .pending_approval
+                    .as_ref()
+                    .unwrap()
+                    .request_id
+                    .clone();
+                state
+                    .host_tx
+                    .send(HostCommand::Approve {
+                        request_id,
+                        allow: true,
+                        microphone: false,
+                        curtain: false,
+                    })
+                    .await?;
+                wait(|| viewer.lock().unwrap().frame_gen > 0).await;
+                wait(|| {
+                    viewer
+                        .lock()
+                        .unwrap()
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|c| c.direct() == Some(direct))
+                })
+                .await;
+                let c = viewer.lock().unwrap().terminal.clone().unwrap();
+                if phase == 0 {
+                    service = Some(terminal::exercise(&c, &viewer, &state, &dir, direct).await?);
+                } else {
+                    terminal::restore(&c, service.take().unwrap(), &state).await?;
+                }
+                assert!(viewer.lock().unwrap().cipher.is_some());
+                handle.tx.send(control::Command::Disconnect).unwrap();
+                wait(|| state.runtime.lock().unwrap().connected.is_none()).await;
+            }
+            let log = std::fs::read_to_string(dir.join("file-events.log"))?;
+            assert!(
+                log.contains("终端恢复")
+                    && !log.contains("yl-pty-sentinel")
+                    && !log.contains("WriteLine")
+            );
+            break;
         }
         if check_files {
             let resume = if with_ui {
@@ -439,6 +528,10 @@ async fn file_fixture(check_files:bool,advanced:bool,with_ui:bool) -> anyhow::Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires Node and a pair of local relays"]
 async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
+    failover_fixture(false).await
+}
+
+async fn failover_fixture(terms: bool) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let dir = std::env::temp_dir()
         .canonicalize()
@@ -483,6 +576,7 @@ async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
         input_tx,
         reconnect_tx,
         history: Arc::new(HistoryStore::load(dir.join("host.json"))),
+        terminals: Default::default(),
         save_lock: Mutex::new(()),
     });
     let host = tokio::spawn(run(state.clone(), commands, reconnect, shutdown));
@@ -526,12 +620,21 @@ async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
         rt.connected.is_none() && rt.password != "route-test"
     })
     .await;
+    if terms {
+        crate::host_ops::terminal_policy(&state, true, state.history.pins())
+            .map_err(|e| anyhow::anyhow!(e.message().to_owned()))?;
+    }
     let password = state.runtime.lock().unwrap().password.clone();
     let (viewer, handle) = open(None, &password);
     wait(|| viewer.lock().unwrap().frame_gen > 0).await;
     wait(|| viewer.lock().unwrap().rtt_ms.is_some()).await;
     let active = viewer.lock().unwrap().relay.clone();
     assert!(viewer.lock().unwrap().route_sample.is_some());
+    let attachment = if terms {
+        Some(terminal::before_switch(&viewer).await?)
+    } else {
+        None
+    };
     let port = active.rsplit(':').next().unwrap();
     node.stdin
         .as_mut()
@@ -551,6 +654,9 @@ async fn encrypted_relay_end_to_end_failover() -> anyhow::Result<()> {
     assert_ne!(password, state.runtime.lock().unwrap().password);
     assert_eq!(state.config_snapshot().id.as_deref(), Some(id.as_str()));
     assert_eq!(history.password_for(&id), Some(password));
+    if let Some(saved) = attachment {
+        terminal::after_switch(&viewer, saved).await?;
+    }
     handle
         .tx
         .send(control::Command::Json(

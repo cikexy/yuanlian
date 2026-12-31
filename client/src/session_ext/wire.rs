@@ -70,10 +70,21 @@ impl Frames {
     pub fn new(c: &Context, p: Packet) -> Result<Self> {
         let kind = p.kind().to_owned();
         let block = kind == "TransferBlock";
-        ensure!(block == !p.bytes.is_empty());
+        let terminal = kind == "TerminalData";
+        ensure!((block || terminal) == !p.bytes.is_empty());
+        if terminal {
+            ensure!(
+                p.bytes.len() <= c.slice()
+                    && p.body["raw_len"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0 && n <= c.slice() as u64)
+            );
+        }
         let class = match kind.as_str() {
             "ExtBind" | "ExtBound" => "management",
             "TransferBlock" => "file_block",
+            "TerminalData" => "terminal_data",
+            k if k.starts_with("Terminal") => "terminal_control",
             _ => "file_control",
         };
         let raw = if block {
@@ -82,7 +93,7 @@ impl Frames {
             0
         };
         ensure!(raw <= BLOCK);
-        let (payload, meta) = if block {
+        let (payload, meta) = if block || terminal {
             (p.bytes, Some(p.body))
         } else {
             (serde_json::to_vec(&p.body)?, None)
@@ -156,11 +167,20 @@ impl Assembly {
                 && valid_id(&h.msg_id)
         );
         let block = h.kind == "TransferBlock";
+        let terminal = h.kind.starts_with("Terminal");
+        let data = h.kind == "TerminalData";
+        if terminal {
+            ensure!(h.total_len <= if data { c.slice() as u64 } else { 8192 });
+        }
         let mgmt = matches!(h.kind.as_str(), "ExtBind" | "ExtBound");
         ensure!(
             h.class
                 == if block {
                     "file_block"
+                } else if data {
+                    "terminal_data"
+                } else if terminal {
+                    "terminal_control"
                 } else if mgmt {
                     "management"
                 } else {
@@ -168,7 +188,8 @@ impl Assembly {
                 }
         );
         ensure!(
-            h.block.is_some() == block && (!mgmt || (c.direct && part.len() as u64 == h.total_len))
+            h.block.is_some() == (block || data)
+                && (!mgmt || (c.direct && part.len() as u64 == h.total_len))
         );
         ensure!(
             part.len() <= c.slice()
@@ -180,6 +201,7 @@ impl Assembly {
             _ => bail!("任务标识无效"),
         };
         match h.kind.as_str() {
+            _ if terminal => ensure!(job.is_empty() && h.file_index == u32::MAX),
             "ExtBind" | "ExtBound" | "TransferRequest" | "DirListReq" | "DirListResp"
             | "DirListCancel" | "FsOp" | "FsOpResult" => {
                 ensure!(job.is_empty() && h.file_index == u32::MAX)

@@ -38,27 +38,48 @@ impl Bucket {
 }
 pub type Stop = Arc<AtomicBool>;
 type Item = (Packet, Option<Stop>);
-pub struct Outbox([mpsc::Sender<Item>; 3]);
+pub struct Outbox([mpsc::Sender<Item>; 3], Stop);
 impl Outbox {
+    pub fn congested(&self) -> bool {
+        self.1.load(Ordering::Acquire)
+    }
+    pub fn room(&self) -> bool {
+        self.0[1].capacity() > 8
+    }
     pub fn send(&self, p: Packet, stop: &Stop) -> Result<()> {
         let (q, interrupt) = match p.kind() {
             "TransferCancel" | "TransferCancelled" | "TransferError" | "TransferPause" => (0, true),
+            "TerminalOpened" if p.body["ok"] == false => (0, false),
+            "TerminalAck" | "TerminalResize" | "TerminalClose" | "TerminalDetach"
+            | "TerminalClosed" | "TerminalDetached" | "TerminalError" => (0, false),
+            "TerminalData" if p.body["interactive"] == true && p.bytes.len() <= 512 => (0, false),
             "TransferRouteResult" | "TransferResume" | "TransferCredit" => (0, false),
             "TransferBlock" => (2, false),
             "TransferDone" if p.body["phase"] == "finish" => (2, false), // barrier behind blocks
             _ => (1, false),
         };
+        // Keep eight P0 slots for release, cancellation and cumulative credit.
+        if q == 0
+            && matches!(p.kind(), "TerminalData" | "TerminalResize")
+            && self.0[q].capacity() <= 8
+        {
+            bail!("终端控制队列繁忙")
+        }
         self.0[q]
             .try_send((p, (!interrupt).then(|| stop.clone())))
             .map_err(|_| anyhow::anyhow!("扩展发送队列已满"))
     }
 }
-pub struct Queues([mpsc::Receiver<Item>; 3]);
+pub struct Queues([mpsc::Receiver<Item>; 3], Stop);
 pub fn queues() -> (Arc<Outbox>, Queues) {
-    let (a, x) = mpsc::channel(16);
-    let (b, y) = mpsc::channel(16);
+    let slow = Stop::default();
+    let (a, x) = mpsc::channel(64);
+    let (b, y) = mpsc::channel(48);
     let (c, z) = mpsc::channel(12);
-    (Arc::new(Outbox([a, b, c])), Queues([x, y, z]))
+    (
+        Arc::new(Outbox([a, b, c], slow.clone())),
+        Queues([x, y, z], slow),
+    )
 }
 struct Pending {
     frames: Frames,
@@ -88,7 +109,11 @@ pub async fn pump(
     let mut streak = 0;
     let mut slow = 0;
     let mut retry = Instant::now();
+    let mut resumed = None;
     loop {
+        if queues.1.load(Ordering::Acquire) && Instant::now() >= retry {
+            queues.1.store(false, Ordering::Release);
+        }
         for (i, rx) in queues.0.iter_mut().enumerate() {
             if slots[i].is_none()
                 && let Ok(item) = rx.try_recv()
@@ -99,7 +124,7 @@ pub async fn pump(
         let order = if streak < 4 { [0, 1, 2] } else { [0, 2, 1] };
         let Some(i) = order.into_iter().find(|i| slots[*i].is_some()) else {
             let [a, b, d] = &mut queues.0;
-            let (i, item) = tokio::select! {biased;Some(p)=a.recv()=>(0,p),Some(p)=b.recv()=>(1,p),Some(p)=d.recv()=>(2,p),else=>return Ok(())};
+            let (i, item) = tokio::select! {biased;Some(p)=a.recv()=>(0,p),Some(p)=b.recv()=>(1,p),Some(p)=d.recv()=>(2,p),_=tokio::time::sleep_until(retry),if queues.1.load(Ordering::Acquire)=>continue,else=>return Ok(())};
             slots[i] = Some(Pending::new(c, item)?);
             continue;
         };
@@ -160,10 +185,22 @@ pub async fn pump(
             }
             permit.send(Message::binary(frame));
         }
-        if start.elapsed() > Duration::from_millis(50) {
+        let latency = start.elapsed();
+        if latency < Duration::from_millis(20) {
+            if resumed.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1) {
+                queues.1.store(false, Ordering::Release);
+            }
+        } else {
+            resumed = None;
+            if queues.1.load(Ordering::Acquire) {
+                retry = Instant::now() + Duration::from_secs(1);
+            }
+        }
+        if latency > Duration::from_millis(50) {
             slow += 1;
             if slow >= 3 {
                 retry = Instant::now() + Duration::from_secs(1);
+                queues.1.store(true, Ordering::Release);
                 slow = 0;
             }
         } else {

@@ -16,7 +16,7 @@ const extensions = process.argv[3] === '--extensions';
 if (!cluster && (extensions || process.env.YUANLIAN_TEST_LAN || process.env.YUANLIAN_TEST_WAN)) {
   let bytes = 0;
   let leaks = 0;
-  const patterns = ['yl-marker.bin', 'yl-synthetic-file-body', 'TransferOffer', 'yl_ext', 'YLX1'].flatMap(s =>
+  const patterns = ['yl-marker.bin', 'yl-synthetic-file-body', 'TransferOffer', 'TerminalOpen', 'TerminalData', 'yl-pty-sentinel', 'yl_ext', 'YLX1'].flatMap(s =>
     [s, Buffer.from(s).toString('base64'), Buffer.from(s).toString('hex')]);
   const wss = relay.hub.wss;
   const upgrade = wss.handleUpgrade.bind(wss);

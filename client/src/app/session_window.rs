@@ -137,6 +137,7 @@ impl SessionWindow {
         self.disconnect();
         self.closed = false;
         self.shared = control::new_state();
+        self.shared.lock().unwrap().view_only = self.view_only;
         let cfg=self.ui.host.config_snapshot();
         if cfg.server==self.request.server {self.request.routes=cfg.routes;self.request.direct=cfg.direct;}
         self.conn = Some(control::connect(

@@ -20,6 +20,8 @@ pub struct Config {
     pub max_width: u32,
     /// Index in xcap's monitor list; None means the primary display.
     pub monitor: Option<usize>,
+    pub terminal_enabled: bool,
+    pub terminal_peers: std::collections::BTreeMap<String, String>,
     pub file_access: crate::fs_transfer::Access,
     pub allow_input: bool,
     pub allow_assistance: bool,
@@ -54,6 +56,8 @@ impl Default for Config {
             max_fps: 60,
             max_width: 1920,
             monitor: None,
+            terminal_enabled: false,
+            terminal_peers: Default::default(),
             file_access: Default::default(),
             allow_input: true,
             allow_assistance: true,

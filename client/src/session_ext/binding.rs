@@ -28,6 +28,7 @@ pub(super) fn matches_binding(value: &Value, expected: &[u8; 32]) -> bool {
 pub struct Negotiation {
     pub host: bool,
     pub advanced: bool,
+    pub terminal: bool,
     pub request: String,
     pub epoch: String,
     pub ws: Ws,
@@ -82,12 +83,13 @@ impl Negotiation {
             } else {
                 FEATURES.to_vec()
             };
-            let reply = json!({"kind":"ExtReady","hello_id":v["hello_id"],"epoch":self.epoch,"selected":selected,"limits":limits,"permissions":"granted_roots_only"});
+            self.terminal &= self.advanced && v["pty_v1"] == true;
+            let reply = json!({"kind":"ExtReady","pty_v1":self.terminal,"hello_id":v["hello_id"],"epoch":self.epoch,"selected":selected,"limits":limits,"permissions":"granted_roots_only"});
             self.send(reply.clone()).await?;
             self.cached = Some((v, reply));
             return Ok(());
         }
-        let hello = json!({"kind":"ExtHello","hello_id":id(),"versions":[1],"features":FEATURES,"limits":limits,"optional":EXTRA,"compression":["zstd"]});
+        let hello = json!({"kind":"ExtHello","pty_v1":self.terminal,"hello_id":id(),"versions":[1],"features":FEATURES,"limits":limits,"optional":EXTRA,"compression":["zstd"]});
         for _ in 0..2 {
             self.send(hello.clone()).await?;
             let reply = timeout(WAIT, async {
@@ -106,6 +108,7 @@ impl Negotiation {
                 ensure!(
                     (self.advanced || r["selected"] == json!(FEATURES)) && r["limits"] == limits
                 );
+                self.terminal &= self.advanced && r["pty_v1"] == true;
                 self.epoch = r["epoch"].as_str().unwrap_or_default().into();
                 ensure!(valid_id(&self.epoch));
                 return Ok(());

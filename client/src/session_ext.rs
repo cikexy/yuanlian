@@ -36,6 +36,7 @@ pub struct Session {
     data: mpsc::Sender<Vec<u8>>,
     task: tokio::task::JoinHandle<Result<()>>,
     pub client: Client,
+    pub terminal: crate::terminal::Client,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -43,6 +44,7 @@ impl Drop for Session {
     }
 }
 impl Session {
+    #[cfg(test)]
     pub fn start(
         request: &str,
         link: &crate::mux::Link,
@@ -50,12 +52,31 @@ impl Session {
         peer: &str,
         policy: Option<Policy>,
     ) -> Self {
+        Self::with_terminal(request, link, ws, peer, policy, None, false)
+    }
+    pub fn with_terminal(
+        request: &str,
+        link: &crate::mux::Link,
+        ws: Ws,
+        peer: &str,
+        policy: Option<Policy>,
+        permit: Option<crate::terminal::Permit>,
+        enabled: bool,
+    ) -> Self {
+        let terminal = crate::terminal::Client::default();
+        let tc = terminal.clone();
         let (signals, sig) = mpsc::channel(8);
         let (data, mut relay) = mpsc::channel(32);
         let (mut publish, client) = fs_transfer::channel(peer);
         let mut n = binding::Negotiation {
             host: policy.is_some(),
             advanced: false,
+            terminal: enabled
+                && if policy.is_some() {
+                    permit.as_ref().is_some_and(|p| p.trusted())
+                } else {
+                    true
+                },
             request: request.into(),
             epoch: String::new(),
             ws: ws.clone(),
@@ -69,13 +90,18 @@ impl Session {
         let task = tokio::spawn(async move {
             n.hello().await?;
             publish.advanced = n.advanced;
+            let terms = crate::terminal::Channel {
+                client: tc,
+                permit,
+                enabled: n.terminal,
+            };
             let mut bucket = scheduler::Bucket::new(link);
             let mut ready = n.ready.clone();
             let mut generation = 0;
             loop {
                 let ctx = n.context(false);
                 let pair = tokio::select! {
-                 r=serve(ctx,&ws,Some(&mut relay),None,policy.clone(),&publish,&mut bucket)=>return r,
+                 r=serve(ctx,&ws,Some(&mut relay),None,policy.clone(),&publish,&mut bucket,&terms)=>return r,
                  r=n.open()=>r?,
                 };
                 generation += 1;
@@ -87,7 +113,7 @@ impl Session {
                 tokio::select! {
                  _=ready.changed()=>{},
                  _=discard=>return Ok(()),
-                 _=serve(ctx,&ws,None,Some(pair),policy.clone(),&publish,&mut bucket)=>{},
+                 _=serve(ctx,&ws,None,Some(pair),policy.clone(),&publish,&mut bucket,&terms)=>{},
                 }
                 if generation >= 1024 {
                     bail!("直连重试次数超限")
@@ -100,6 +126,7 @@ impl Session {
             data,
             task,
             client,
+            terminal,
         }
     }
     pub fn signal(&self, v: Value, via_quic: bool) {
@@ -122,12 +149,14 @@ async fn serve(
     policy: Option<Policy>,
     publish: &fs_transfer::Publisher,
     bucket: &mut scheduler::Bucket,
+    terms: &crate::terminal::Channel,
 ) -> Result<()> {
     let (tx, mut rx) = match streams {
         Some((t, r)) => (Some(t), Some(r)),
         None => (None, None),
     };
     let (out, queues) = scheduler::queues();
+    let terminal = terms.start(ctx.direct, out.clone())?;
     let worker = fs_transfer::start(policy, out, ctx.generation, ctx.direct, publish)?;
     let read = async {
         let mut assembly = wire::Assembly::default();
@@ -144,7 +173,13 @@ async fn serve(
             };
             if let Some(packet) = assembly.push(&ctx, &b)? {
                 ensure!(!matches!(packet.kind(), "ExtBind" | "ExtBound"));
-                worker.receive(packet)?;
+                if packet.kind().starts_with("Terminal") {
+                    if let Some(t) = terminal.as_ref() {
+                        t.receive(packet)
+                    }
+                } else {
+                    worker.receive(packet)?;
+                }
             }
         }
     };

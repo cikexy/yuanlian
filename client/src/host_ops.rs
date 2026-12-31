@@ -24,6 +24,58 @@ impl OpError {
     }
 }
 
+/// Local API only. Changes never grant access to a replacement certificate.
+#[allow(dead_code)]
+pub fn terminal_policy(
+    app: &HostState,
+    enabled: bool,
+    grants: std::collections::BTreeMap<String, String>,
+) -> Result<(), OpError> {
+    let _save = app.save_lock.lock().unwrap();
+    let pins = app.history.pins();
+    if grants.iter().any(|(k, v)| pins.get(k) != Some(v)) {
+        return Err(OpError::BadRequest("请先核对该设备证书".into()));
+    }
+    let mut cfg = app.config.lock().unwrap();
+    let mut next = cfg.clone();
+    next.terminal_enabled = enabled;
+    next.terminal_peers = grants;
+    config::save_config(&app.config_path, &next)
+        .map_err(|_| OpError::Internal("无法保存终端权限".into()))?;
+    let removed = cfg
+        .terminal_peers
+        .keys()
+        .filter(|k| next.terminal_peers.get(*k) != cfg.terminal_peers.get(*k))
+        .cloned()
+        .collect::<Vec<_>>();
+    *cfg = next;
+    drop(cfg);
+    if !enabled {
+        app.terminals.revoke(None)
+    } else {
+        for k in removed {
+            app.terminals.revoke(Some(&k))
+        }
+    }
+    if let Some(dir) = app.config_path.parent()
+        && crate::audit::terminal_event(dir, "local", "终端授权变更", None).is_err()
+    {
+        app.log("warn", "无法写入终端授权审计");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn disable_terminal(app: &HostState) {
+    let mut rt = app.runtime.lock().unwrap();
+    rt.terminal_disabled = rt.connected.as_ref().map(|c| c.request_id.clone());
+    let id = rt.terminal_disabled.clone();
+    drop(rt);
+    if let Some(request) = id {
+        app.terminals.end_request(&request);
+    }
+}
+
 /// Local settings only. Existing sessions read the saved policy on each operation.
 #[allow(dead_code)]
 pub fn set_file_access(app: &HostState, rules: crate::fs_transfer::Access) -> Result<(), OpError> {
@@ -310,6 +362,7 @@ mod tests {
             input_tx,
             reconnect_tx,
             history: Arc::new(crate::history::HistoryStore::load(dir.join("history.json"))),
+            terminals: Default::default(),
             save_lock: Mutex::new(()),
         })
     }

@@ -298,6 +298,14 @@ impl HistoryStore {
         }
         Ok(())
     }
+    pub(crate) fn pinned(&self, key: &str, fingerprint: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pins
+            .get(key)
+            .is_some_and(|s| s == fingerprint)
+    }
     pub fn pins(&self) -> std::collections::BTreeMap<String, String> {
         self.inner
             .lock()

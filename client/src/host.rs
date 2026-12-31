@@ -1416,8 +1416,22 @@ impl Connection {
             .filter(|v| allow_files && cfg.allow_input && !v.id.is_empty())
             .map(|v| {
                 let key = format!("{} · {}", cfg.server, v.id);
+                let permit = crate::terminal::Permit {
+                    app: Arc::downgrade(&self.state),
+                    key: key.clone(),
+                    fingerprint: channel.fingerprint.clone(),
+                    request: request_id.into(),
+                };
                 let policy = self.state.file_policy(key, channel.fingerprint.clone());
-                crate::session_ext::Session::start(request_id, &link, ext_tx, &channel.fingerprint, Some(policy))
+                crate::session_ext::Session::with_terminal(
+                    request_id,
+                    &link,
+                    ext_tx,
+                    &channel.fingerprint,
+                    Some(policy),
+                    Some(permit),
+                    true,
+                )
             });
         let files = allow_files.then(|| {
             let roots = viewer.as_ref().filter(|v|cfg.allow_input && !v.id.is_empty())

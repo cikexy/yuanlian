@@ -173,6 +173,16 @@ impl Backend {
                 let data = unpack(block, offset, n as usize)?;
                 self.check_access(&p.root, false)?;
                 #[cfg(test)]
+                if self.control.disk_gate.load(Ordering::Acquire) == 1 {
+                    self.control.disk_gate.store(2, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < deadline {
+                        self.check_access(&p.root, false)?;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    anyhow::bail!("测试磁盘超时")
+                }
+                #[cfg(test)]
                 if offset > 0 && self.control.fail_on.load(Ordering::Acquire) == offset {
                     dest.file.write_all(&data[..data.len() / 2])?;
                     anyhow::bail!(std::io::Error::from(std::io::ErrorKind::StorageFull))

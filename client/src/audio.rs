@@ -980,6 +980,7 @@ mod tests {
             history: Arc::new(crate::history::HistoryStore::load(
                 std::path::PathBuf::from("/tmp/yuanlian-audio-test/history.json"),
             )),
+            terminals: Default::default(),
             save_lock: Mutex::new(()),
         });
 

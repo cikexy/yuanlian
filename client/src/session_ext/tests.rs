@@ -182,3 +182,65 @@ fn compressed_fragments_charge_original_length() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_keys_and_file_fairness() -> Result<()> {
+    let c = context(false);
+    let (out, queues) = scheduler::queues();
+    let (tx, mut rx) = mpsc::channel(16);
+    let stop = Stop::default();
+    let addr = crate::terminal::wire::Address::tab(&id());
+    use crate::terminal::wire::Direction;
+    out.send(block(4096), &stop)?;
+    for offset in 0..6 {
+        out.send(
+            addr.data(Direction::Output, offset, b"a", false, false)?,
+            &stop,
+        )?;
+    }
+    out.send(addr.data(Direction::Input, 0, b"b", false, true)?, &stop)?;
+    let context = c.clone();
+    let task = tokio::spawn(async move {
+        scheduler::pump(&context, queues, &tx, None, &mut Default::default()).await
+    });
+    let mut a = wire::Assembly::default();
+    for i in 0..8 {
+        let b = rx.recv().await.unwrap().into_data();
+        let p = a.push(&c, &b)?.unwrap();
+        if i == 0 {
+            assert_eq!(p.bytes, b"b")
+        } else if i == 5 {
+            assert_eq!(p.kind(), "TransferBlock")
+        } else {
+            assert_eq!(p.bytes, b"a")
+        }
+    }
+    task.abort();
+    Ok(())
+}
+#[tokio::test]
+async fn congested_writer_recovers_even_if_idle() -> Result<()> {
+    let c = context(false);
+    let (out, queues) = scheduler::queues();
+    let stop = Stop::default();
+    let (tx, mut rx) = mpsc::channel(1);
+    for _ in 0..4 {
+        out.send(
+            Packet::new("", u32::MAX, json!({"kind":"TerminalList"})),
+            &stop,
+        )?;
+    }
+    let task = tokio::spawn(async move {
+        scheduler::pump(&c, queues, &tx, None, &mut Default::default()).await
+    });
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        rx.recv().await.unwrap();
+    }
+    rx.recv().await.unwrap();
+    assert!(out.congested());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!out.congested());
+    task.abort();
+    Ok(())
+}

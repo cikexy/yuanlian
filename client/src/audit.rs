@@ -13,12 +13,18 @@ static WRITE: Mutex<()> = Mutex::new(());
 const LIMIT: u64 = 5 * 1024 * 1024;
 
 pub fn file_event(dir: &Path, peer: &str, event: &'static str) -> Result<()> {
+    record(dir, peer, event, None)
+}
+pub fn terminal_event(dir: &Path, peer: &str, event: &str, exit: Option<i32>) -> Result<()> {
+    record(dir, peer, event, exit)
+}
+fn record(dir: &Path, peer: &str, event: &str, exit: Option<i32>) -> Result<()> {
     let _lock = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join("file-events.log");
     let line = serde_json::to_vec(&serde_json::json!({
     "time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     "peer":data_encoding::HEXLOWER.encode(&Sha256::digest(peer.as_bytes())[..8]),
-    "event":event
+    "event":event,"exit_code":exit
     }))?;
     if fs::symlink_metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 + 1 > LIMIT) {
         let prev = dir.join("file-events.1.log");

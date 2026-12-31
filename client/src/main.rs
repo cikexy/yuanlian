@@ -27,6 +27,8 @@ mod native;
 mod access;
 mod mux;
 mod session_ext;
+mod terminal_pty;
+mod terminal;
 mod audit;
 mod fs_transfer;
 mod overview;
@@ -267,6 +269,7 @@ fn start_host(cli: &Cli, rt: &tokio::runtime::Handle) -> Result<HostStart> {
         input_tx,
         reconnect_tx,
         history,
+        terminals: Default::default(),
         save_lock: Mutex::new(()),
     });
 

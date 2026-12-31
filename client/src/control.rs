@@ -67,6 +67,8 @@ impl VideoPath {
 
 pub struct Shared {
     pub pin_change: Option<crate::history::PinChange>,
+    pub terminal: Option<crate::terminal::Client>,
+    pub view_only: bool,
     pub file_backend: Option<crate::fs_transfer::Client>,
     pub link:Option<crate::mux::Link>,
     pub relay:String,
@@ -118,6 +120,8 @@ pub fn new_state() -> State {
         pin_change: None,
         relay:String::new(),route_sample:None,switches:0,
         repaint: None,
+        view_only: false,
+        terminal: None,
         file_backend: None,
         link:None,
         files: None,
@@ -223,6 +227,8 @@ pub fn connect(
             detail: "正在通过中继联系对方设备".to_string(),
         };
         guard.files = None;
+        guard.terminal = None;
+        guard.file_backend = None;
         guard.frame = None;
         guard.frame_gen = 0;
         guard.clipboard_enabled = false;
@@ -280,6 +286,8 @@ fn fail(shared: &State, attempt: u64, title: &str, detail: String) {
             };
         }
         s.files = None;
+        s.terminal = None;
+        s.file_backend = None;
         s.frame = None;
         s.audio_active = false;
         s.audio_remote_error = None;
@@ -465,6 +473,8 @@ async fn run_routes(
             };
             s.frame = None;
             s.files = None;
+            s.terminal = None;
+            s.file_backend = None;
             s.audio_active = false;
             s.video_path = VideoPath::Relay;
             s.desktop_paused=false;
@@ -705,6 +715,8 @@ async fn run_attempt(
                                 s.status = Status::Idle;
                             }
                             s.files = None;
+                            s.terminal = None;
+                            s.file_backend = None;
                             s.frame = None;
                             s.rtt_ms = None;
                             s.audio_active = false;
@@ -930,8 +942,20 @@ async fn run_attempt(
                                 request_id = value["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                                 if let Some(id) = request_id.as_ref().filter(|_| value["files"] == true) {
                                     if history_store.is_some() && let Some(session) = channel.get() {
-                                        let ext=crate::session_ext::Session::start(id,&link,ext_tx.clone(),&session.fingerprint,None);
-                                        update(&shared,attempt,|s|s.file_backend=Some(ext.client.clone()));
+                                        let writable = !lock(&shared).view_only;
+                                        let ext = crate::session_ext::Session::with_terminal(
+                                            id,
+                                            &link,
+                                            ext_tx.clone(),
+                                            &session.fingerprint,
+                                            None,
+                                            None,
+                                            writable,
+                                        );
+                                        update(&shared, attempt, |s| {
+                                            s.file_backend = Some(ext.client.clone());
+                                            s.terminal = writable.then(|| ext.terminal.clone());
+                                        });
                                         extension=Some(ext);
                                     }
                                     files = Some(crate::transfer::Session::direct(id,link.clone(),&channel.get().unwrap().fingerprint));
@@ -1309,6 +1333,8 @@ fn finish_closed(shared: &State, attempt: u64, close: Option<(u16, String)>, tra
         detail,
     };
     guard.files = None;
+    guard.terminal = None;
+    guard.file_backend = None;
     guard.frame = None;
     guard.audio_active = false;
     guard.audio_remote_error = None;
