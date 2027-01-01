@@ -1,8 +1,7 @@
 // Local only. All profiles, captured output and test transfers are disposable.
 // Usage and platform prerequisites: docs/session-extension-validation.md
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -26,8 +25,8 @@ function inside(parent, child) {
   if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) throw Error('outside test tree');
 }
 inside(root, target);
-const work = join(target, 'session-test-' + randomUUID());
-mkdirSync(work);
+// Leave room for the Linux vault test's Unix socket in sockaddr_un.sun_path.
+const work = mkdtempSync(join(target, 'yl-'));
 inside(target, work);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^YUANLIAN_/i.test(k)));
 const buildEnv = { ...env, TEMP: work, TMP: work, TMPDIR: work, CARGO_TARGET_DIR: target };
