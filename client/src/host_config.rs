@@ -95,9 +95,7 @@ impl Config {
         if self.routes.normalize(&self.server).is_err() {
             self.routes = Default::default();
         }
-        let name = self.name.chars().filter(|c|!c.is_control()).collect::<String>();
-        let name = name.trim();
-        self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };
+        self.name = device_name(&self.name).unwrap_or_else(default_device_name);
         self.terminal_font_size = self.terminal_font_size.clamp(11, 26);
         self.quality = self.quality.clamp(30, 95);
         self.max_fps = self.max_fps.clamp(5, 120);
@@ -222,13 +220,20 @@ pub fn platform_name() -> &'static str {
     }
 }
 
+// System-provided names must satisfy the same limits as the settings form.
+fn device_name(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let short: String = clean.trim().chars().take(48).collect();
+    let name = short.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 pub fn default_device_name() -> String {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output() {
             if output.status.success() {
-                let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !name.is_empty() {
+                if let Some(name) = device_name(&String::from_utf8_lossy(&output.stdout)) {
                     return name;
                 }
             }
@@ -236,16 +241,14 @@ pub fn default_device_name() -> String {
     }
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return trimmed.chars().take(48).collect();
+            if let Some(name) = device_name(&value) {
+                return name;
             }
         }
     }
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().take(48).collect();
+        if let Some(name) = device_name(&name) {
+            return name;
         }
     }
     "我的电脑".to_string()
@@ -254,6 +257,17 @@ pub fn default_device_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_device_names_fit_settings_without_splitting_unicode() {
+        let first = "远联".repeat(24);
+        assert_eq!(device_name(&format!("  {first} excess\n")), Some(first));
+        assert_eq!(device_name(" \tMac\n mini "), Some("Mac mini".into()));
+        assert_eq!(device_name(" \n\t "), None);
+        let name = Config::default().name;
+        assert!((1..=48).contains(&name.chars().count()));
+        assert!(!name.chars().any(char::is_control));
+    }
 
     #[test]
     fn normalizes_server_urls() {
