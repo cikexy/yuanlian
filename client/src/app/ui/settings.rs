@@ -461,6 +461,58 @@ impl App {
             });
         });
 
+        settings_card(ui, "远程终端", |ui| {
+            let host = self.ui.host.clone();
+            let cfg = host.config_snapshot();
+            let busy = {
+                let rt = host.runtime.lock().unwrap();
+                rt.connected.is_some() || rt.pending_approval.is_some()
+            };
+            let mut enabled = cfg.terminal_enabled;
+            let pins = host.history.pins();
+            let mut grants = cfg.terminal_peers.clone();
+            grants.retain(|key, fp| pins.get(key) == Some(fp));
+            let mut changed = ui.add_enabled_ui(!busy || enabled, |ui| {
+                switch_row(ui, &mut enabled, "允许指定设备打开终端", "")
+            }).inner;
+            hint(ui, "对方可以用你的登录身份执行命令，访问范围不受文件共享目录限制。关闭权限会结束相关终端，包括后台进程。");
+            if busy { hint(ui, "协助期间只能撤销权限。请先断开，再在本机授权。"); }
+            if enabled {
+                if pins.is_empty() { hint(ui, "请先连接设备并核对证书，再回到此处授权。"); }
+                for (key,fp) in pins {
+                    let mut allowed = grants.contains_key(&key);
+                    let text = format!("{}   ·   {}…",key,fp.chars().take(12).collect::<String>());
+                    if ui.add_enabled(!busy || allowed, egui::Checkbox::new(&mut allowed,text))
+                        .on_hover_text(&fp).changed() {
+                        if allowed { grants.insert(key, fp); } else { grants.remove(&key); }
+                        changed = true;
+                    }
+                }
+            }
+            if changed && let Err(err) = host_ops::terminal_policy(&host, enabled, grants) {
+                self.ui.toast(err.message(),true);
+            }
+            for (owner,(total,detached)) in host.terminals.activity() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{owner} · {total} 个终端，后台 {detached} 个"));
+                    if ui.button("全部停止").clicked() { host.terminals.revoke(Some(&owner)); }
+                });
+            }
+            card_rule(ui);
+            let mut system = cfg.terminal_system_font;
+            let mut size = cfg.terminal_font_size.clamp(11,26);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("本机终端字体");
+                let available = terminal::system_font(ui).is_some();
+                let a = ui.selectable_value(&mut system,false,"内置等宽").changed();
+                let b = ui.add_enabled_ui(available, |ui| ui.selectable_value(&mut system,true,"系统等宽")).inner.changed();
+                let r = ui.add(egui::DragValue::new(&mut size).range(11..=26).suffix(" pt"));
+                if (a || b || r.changed()) && let Err(err) = host_ops::terminal_style(&host,system,size) {
+                    self.ui.toast(err.message(),true);
+                }
+            });
+        });
+
         settings_card(ui,"文件直通",|ui|{
             let host=self.ui.host.clone();
             let busy={let rt=host.runtime.lock().unwrap();rt.connected.is_some()||rt.pending_approval.is_some()};

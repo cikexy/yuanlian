@@ -48,6 +48,9 @@ impl Client {
         );
         op(&mut p)
     }
+    pub(crate) fn route_token(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.with(|p| Ok(p.stop.clone())).ok()
+    }
     pub fn direct(&self) -> Option<bool> {
         self.with(|p| Ok(p.limit == 16384)).ok()
     }

@@ -140,6 +140,11 @@ impl SessionWindow {
                                 if control_center_button(ui, self.show_control_center).clicked() {
                                     cc_clicked = true;
                                 }
+                                if !self.view_only && width > 740. {
+                                    let tip = if self.terminal.visible { "返回桌面" } else { "远程终端" };
+                                    let icon = if self.terminal.visible { Icon::Monitor } else { Icon::Terminal };
+                                    if icon_button(ui,icon,30.,tip).clicked(){ self.toggle_terminal(ctx); }
+                                }
                                 if audio_active {
                                     ui.add_space(2.0);
                                     let mute_icon = if audio_muted {
@@ -327,6 +332,27 @@ impl SessionWindow {
             self.stats_popup_rect = None;
         }
         disconnect
+    }
+
+    fn toggle_terminal(&mut self, ctx: &Context) {
+        self.close_session_popups(ctx);
+        if self.terminal.visible {
+            self.terminal.hide();
+        } else {
+            let mut release = Vec::new();
+            self.input.release_all(&mut release);
+            self.send_msgs(&release);
+            self.input.reset();
+            self.remote_copy = None;
+            if self.overview.active {
+                self.overview.active = false;
+                self.send_host_control("overview",Some("off"));
+            }
+            self.terminal.visible = true;
+            if let Some(conn) = &self.conn {
+                conn.set_workspace_focus(ctx.input(|i| i.focused),true);
+            }
+        }
     }
 
     pub(super) fn release_text_focus(&mut self, ctx: &Context) {
@@ -790,6 +816,11 @@ impl SessionWindow {
                                     }
                                     ControlSubmenu::Tools => {
                                         let available = !self.view_only && self.shared.lock().unwrap_or_else(|e| e.into_inner()).files.is_some();
+                                        let label = if self.terminal.visible { "返回桌面" } else { "远程终端" };
+                                        if submenu_option_row(ui, label, if self.view_only {"仅观看"} else {"原生 PTY"}, false, !self.view_only).clicked() && !self.view_only {
+                                            self.toggle_terminal(ctx);
+                                            close_menu = true;
+                                        }
                                         if submenu_option_row(ui, "文件传输", if self.view_only {"仅观看"} else {"文件管理器"}, false, available).clicked() && available {
                                             self.ui.files_open = true;
                                             ctx.request_repaint_of(egui::ViewportId::ROOT);

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct SessionWindow {
+    pub(super) terminal: ui::terminal::Workspace,
     pub(super) overview:crate::overview::Windows,
     pub(super) ui: WindowUi,
     rt: tokio::runtime::Handle,
@@ -64,6 +65,7 @@ impl SessionWindow {
         screenshot: Option<ScreenshotJob>,
     ) -> Self {
         let mut session = Self {
+            terminal: Default::default(),
             overview:Default::default(),
             ui: WindowUi::new(host),
             rt,

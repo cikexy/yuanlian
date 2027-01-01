@@ -81,6 +81,12 @@ impl SessionWindow {
                     self.stage_rect = None;
                     return;
                 }
+                if self.terminal.visible && connected && !closing {
+                    self.stage_rect = None;
+                    let active = !self.show_control_center && !self.show_net_stats && host_rt.pending_approval.is_none();
+                    self.terminal.show(ui, active, host_cfg);
+                    return;
+                }
                 ui.allocate_rect(stage, Sense::hover());
                 ui.painter().rect_filled(stage, session_corners(ctx, false), STAGE_BG);
 

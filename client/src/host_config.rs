@@ -20,6 +20,8 @@ pub struct Config {
     pub max_width: u32,
     /// Index in xcap's monitor list; None means the primary display.
     pub monitor: Option<usize>,
+    pub terminal_font_size: u8,
+    pub terminal_system_font: bool,
     pub terminal_enabled: bool,
     pub terminal_peers: std::collections::BTreeMap<String, String>,
     pub file_access: crate::fs_transfer::Access,
@@ -56,6 +58,8 @@ impl Default for Config {
             max_fps: 60,
             max_width: 1920,
             monitor: None,
+            terminal_font_size: 15,
+            terminal_system_font: false,
             terminal_enabled: false,
             terminal_peers: Default::default(),
             file_access: Default::default(),
@@ -94,6 +98,7 @@ impl Config {
         let name = self.name.chars().filter(|c|!c.is_control()).collect::<String>();
         let name = name.trim();
         self.name = if name.is_empty() { default_device_name() } else { name.chars().take(48).collect() };
+        self.terminal_font_size = self.terminal_font_size.clamp(11, 26);
         self.quality = self.quality.clamp(30, 95);
         self.max_fps = self.max_fps.clamp(5, 120);
         self.max_width = self.max_width.clamp(640, 3840);

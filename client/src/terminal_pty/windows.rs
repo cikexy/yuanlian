@@ -202,6 +202,9 @@ pub fn spawn(size: Size) -> Result<Pty> {
                 env.insert(key, v);
             }
         }
+        // Without PATHEXT Windows PowerShell treats even absolute *.exe
+        // paths as documents, preventing console programs from using the PTY.
+        env.insert("PATHEXT", ".COM;.EXE;.BAT;.CMD".into());
         env.insert("SYSTEMROOT", root.display().to_string());
         env.insert("WINDIR", root.display().to_string());
         env.insert("COMSPEC", system.join("cmd.exe").display().to_string());

@@ -449,3 +449,9 @@ pub(super) async fn after_switch(s: &control::State, (service, end): (String, u6
     until(&c, &t, "testswitch").await?;
     finish(&c, &[t]).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real current-user PTYs and isolated encrypted relay with egui input"]
+async fn ui_loopback() -> Result<()> {
+    transport_fixture(true, true, true, true).await
+}

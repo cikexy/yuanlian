@@ -268,7 +268,9 @@ async fn transport_fixture(
                 })
                 .await;
                 let c = viewer.lock().unwrap().terminal.clone().unwrap();
-                if phase == 0 {
+                if with_ui {
+                    crate::app::ui::terminal::tests::exercise(c, phase, &state).await?;
+                } else if phase == 0 {
                     service = Some(terminal::exercise(&c, &viewer, &state, &dir, direct).await?);
                 } else {
                     terminal::restore(&c, service.take().unwrap(), &state).await?;

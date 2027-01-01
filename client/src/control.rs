@@ -170,9 +170,15 @@ pub struct ConnHandle {
 
 impl ConnHandle {
     pub fn set_foreground(&self, active: bool) {
+        self.set_workspace_focus(active, false);
+    }
+
+    // Bit 0 gates audio, bit 1 isolates clipboard. Never reuse a worker lease.
+    pub fn set_workspace_focus(&self, active: bool, terminal: bool) {
         let mut revision = self.focus.write().unwrap_or_else(|e| e.into_inner());
-        if (*revision % 2 == 0) != active {
-            *revision = revision.wrapping_add(1);
+        let flags = u64::from(!active) | (u64::from(terminal) << 1);
+        if *revision & 3 != flags {
+            *revision = (revision.wrapping_add(4) & !3) | flags;
             let _ = self.tx.send(Command::ForegroundChanged);
         }
     }
@@ -684,7 +690,7 @@ async fn run_attempt(
                             update(&shared, attempt, |s| s.audio_active = false);
                         }
                         if connected {
-                            if active && lock(&shared).clipboard_enabled {
+                            if revision & 3 == 0 && lock(&shared).clipboard_enabled {
                                 clipboard_tx = Some(start_clipboard(revision));
                             }
                         }
@@ -1009,7 +1015,7 @@ async fn run_attempt(
                                     s.session_notice = None;
                                 });
                                 let revision = focus_revision();
-                                if revision % 2 == 0 {
+                                if revision & 3 == 0 {
                                     if clipboard_enabled { clipboard_tx = Some(start_clipboard(revision)); }
                                 }
                                 if !visible {
@@ -1456,6 +1462,25 @@ mod tests {
             self.ws.send(msg).await
         }
     }
+    #[test]
+    fn terminal_focus_invalidates_clipboard_but_not_audio() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let h = ConnHandle { focus: Default::default(), tx };
+        let rev = || *h.focus.read().unwrap();
+        let initial = rev();
+        h.set_workspace_focus(true, true);
+        assert_ne!(rev(), initial);
+        assert_eq!(rev() & 3, 2);
+        let blocked = rev();
+        h.set_workspace_focus(true, true);
+        assert_eq!(rev(), blocked);
+        h.set_workspace_focus(false, true);
+        assert_eq!(rev() & 3, 3);
+        h.set_workspace_focus(true, false);
+        assert_eq!(rev() & 3, 0);
+        assert_ne!(rev(), initial);
+    }
+
     async fn test_peer(stream:tokio::net::TcpStream)->TestPeer{
         TestPeer{ws:tokio_tungstenite::accept_async(stream).await.unwrap(),auth:Value::Null,channel:None}
     }

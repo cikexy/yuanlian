@@ -179,6 +179,15 @@ pub fn install(ctx: &egui::Context) -> Option<String> {
         .families
         .insert(semibold_family(), semibold_list);
 
+    let mut mono = fonts.families[&FontFamily::Monospace].clone();
+    for path in [r"C:\Windows\Fonts\consola.ttf", "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf"] {
+        if load_face(&mut fonts, "terminal_mono", path, 0) {
+            mono.insert(0, "terminal_mono".into());
+            fonts.families.insert(FontFamily::Name("terminal_mono".into()), mono);
+            break;
+        }
+    }
     ctx.set_fonts(fonts);
     let mut loaded = description;
     if semibold_loaded {

@@ -24,6 +24,18 @@ impl OpError {
     }
 }
 
+pub fn terminal_style(app: &HostState, system: bool, size: u8) -> Result<(), OpError> {
+    let _save = app.save_lock.lock().unwrap();
+    let mut cfg = app.config.lock().unwrap();
+    let mut next = cfg.clone();
+    next.terminal_font_size = size.clamp(11, 26);
+    next.terminal_system_font = system;
+    config::save_config(&app.config_path, &next)
+        .map_err(|_| OpError::Internal("无法保存终端外观".into()))?;
+    *cfg = next;
+    Ok(())
+}
+
 /// Local API only. Changes never grant access to a replacement certificate.
 #[allow(dead_code)]
 pub fn terminal_policy(
@@ -38,6 +50,12 @@ pub fn terminal_policy(
     }
     let mut cfg = app.config.lock().unwrap();
     let mut next = cfg.clone();
+    if enabled && (!cfg.terminal_enabled || grants.iter().any(|(k,v)| cfg.terminal_peers.get(k) != Some(v))) {
+        let runtime = app.runtime.lock().unwrap();
+        if runtime.connected.is_some() || runtime.pending_approval.is_some() {
+            return Err(OpError::BadRequest("请结束协助后在本机授权".into()));
+        }
+    }
     next.terminal_enabled = enabled;
     next.terminal_peers = grants;
     config::save_config(&app.config_path, &next)
@@ -365,6 +383,34 @@ mod tests {
             terminals: Default::default(),
             save_lock: Mutex::new(()),
         })
+    }
+
+    #[test]
+    fn terminal_options_are_local_pinned_and_persistent() {
+        let app = test_host(Default::default());
+        assert!(!app.config_snapshot().terminal_enabled);
+        terminal_style(&app,true,60).unwrap();
+        let saved = config::load_config(&app.config_path);
+        assert_eq!(saved.terminal_font_size, 26);
+        assert!(saved.terminal_system_font);
+        app.history.pin("test", "123456789", "approved").unwrap();
+        let pins = app.history.pins();
+        let mut bad = pins.clone();
+        *bad.values_mut().next().unwrap() = "changed".into();
+        assert!(terminal_policy(&app,true,bad).is_err());
+        app.runtime.lock().unwrap().connected = Some(crate::host_state::ConnectedInfo {
+            viewer: None, request_id: "current".into(), connected_at_ms: 1, microphone: false,
+        });
+        assert!(terminal_policy(&app,true,pins.clone()).is_err());
+        disable_terminal(&app);
+        assert_eq!(app.runtime.lock().unwrap().terminal_disabled.as_deref(),Some("current"));
+        app.runtime.lock().unwrap().connected = None;
+        terminal_policy(&app,true,pins.clone()).unwrap();
+        let cfg = config::load_config(&app.config_path);
+        assert!(cfg.terminal_enabled && cfg.terminal_peers == pins);
+        terminal_policy(&app,false,Default::default()).unwrap();
+        assert!(!config::load_config(&app.config_path).terminal_enabled);
+        std::fs::remove_dir_all(app.config_path.parent().unwrap()).unwrap();
     }
 
     fn payload(cfg: &config::Config) -> HostSettings {

@@ -9,6 +9,7 @@ name = "yuanlian"
 path = "src/main.rs"
 
 [dependencies]
+vt100 = { version = "=0.18.1", default-features = false }
 zstd = { version = "0.13", default-features = false }
 unicode-normalization = "0.1"
 caseless = "0.2"

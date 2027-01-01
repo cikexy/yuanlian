@@ -16,6 +16,7 @@ pub(super) mod floating;
 mod settings;
 mod ssh_tools;
 pub(crate) mod files;
+pub(crate) mod terminal;
 
 use crate::control::Status as ControlStatus;
 use crate::host_config::Config;
@@ -1066,7 +1067,7 @@ impl SessionWindow {
         if closing { self.close(ctx); }
         let focused = ctx.input(|i| i.focused);
         if let Some(conn) = &self.conn {
-            conn.set_foreground(focused);
+            conn.set_workspace_focus(focused, self.terminal.visible);
         }
         let (status, frame_gen, next_frame, rtt, audio_active, files) = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1157,6 +1158,11 @@ impl SessionWindow {
             self.frame_gen_seen = frame_gen;
         }
 
+        let terminal_client = if connected && !closing && !self.view_only {
+            self.shared.lock().unwrap().terminal.clone()
+        } else { None };
+        if !connected || closing || self.view_only { self.terminal.hide(); }
+        self.terminal.tick(terminal_client, focused && !host_pending && !self.show_control_center && !self.show_net_stats);
         if connected {
             if frame_gen != self.frame_gen_seen {
                 if let Some(frame) = next_frame {
@@ -1180,12 +1186,12 @@ impl SessionWindow {
                     self.floating = Default::default();
                     false
                 };
-                let input_blocked = closing || !focused || host_pending || self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused
+                let input_blocked = self.terminal.visible || closing || !focused || host_pending || self.shared.lock().unwrap_or_else(|e|e.into_inner()).desktop_paused
                     || files.as_ref().is_some_and(|f| f.status().pending.is_some())
                     || self.view_only
                     || self.show_control_center
                     || self.show_net_stats;
-                if !closing && focused && !host_pending && !self.show_control_center && !self.show_net_stats {
+                if !self.terminal.visible && !closing && focused && !host_pending && !self.show_control_center && !self.show_net_stats {
                     self.handle_local_shortcuts(ctx);
                 }
                 self.handle_session_input(ctx, input_blocked || using_tab, platform, host_cfg.mac_keys);

@@ -297,6 +297,21 @@ impl Registry {
             })
             .collect()
     }
+    pub fn activity(&self) -> std::collections::BTreeMap<String, (usize, usize)> {
+        let mut counts = std::collections::BTreeMap::new();
+        if let Ok(entries) = self.entries.try_lock() {
+            for entry in entries.values() {
+                let state = entry.state.lock().unwrap();
+                if !state.stopped {
+                    let (total, detached) = counts.entry(entry.owner.key.clone()).or_insert((0, 0));
+                    *total += 1;
+                    *detached += usize::from(state.detached.is_some());
+                }
+            }
+        }
+        counts
+    }
+
     pub fn end_request(&self, request: &str) {
         let entries = self.entries.lock().unwrap();
         for entry in entries.values() {

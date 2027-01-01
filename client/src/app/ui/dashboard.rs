@@ -822,6 +822,19 @@ impl App {
                         }
                     });
                 });
+                let host = &self.ui.host;
+                if cfg.terminal_enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        for (owner,(total,detached)) in host.terminals.activity() {
+                            ui.label(RichText::new(format!("{owner} · 终端 {total} 个，后台 {detached} 个")).color(ACCENT));
+                        }
+                        if rt.terminal_disabled.as_ref() == Some(&connected.request_id) {
+                            ui.label("本次协助已禁用终端");
+                        } else if small_secondary(ui,"本次禁用并停止终端").clicked(){
+                            host_ops::disable_terminal(host);
+                        }
+                    });
+                }
                 if connected.microphone && small_secondary(ui,"停止本次麦克风共享").clicked(){
                     let _=self.ui.host.host_tx.try_send(crate::host_state::HostCommand::StopMicrophone);
                 }
