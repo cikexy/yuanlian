@@ -14,7 +14,7 @@ const { values: opts } = parseArgs({ options: {
 const root = realpathSync(join(dirname(fileURLToPath(import.meta.url)), '..'));
 const target = join(root, 'client', 'target');
 const suite = opts.suite;
-if (!['core', 'large', 'interactive', 'stress', 'vim'].includes(suite)) throw Error('unknown test suite');
+if (!['core', 'large', 'interactive', 'stress', 'vim', 'elevated-denial'].includes(suite)) throw Error('unknown test suite');
 if (suite === 'vim' && (!opts.vim || !isAbsolute(opts.vim) || !statSync(opts.vim).isFile())) {
   throw Error('vim suite requires --vim <absolute Vim executable>');
 }
@@ -81,6 +81,9 @@ if (suite === 'core') {
   }
   for (const route of ['lan', 'wan', 'stun']) schedule(route, host + 'encrypted_relay_end_to_end');
   console.log('SKIP real PTY/Vim: require interactive desktop. Large file and minute loads use dedicated suites.');
+} else if (suite === 'elevated-denial') {
+  if (process.platform !== 'win32') throw Error('Windows elevated runner only');
+  schedule('local', 'terminal_pty::tests::elevated_desktop_denies_terminal');
 } else if (suite === 'large') {
   schedule('lan', host + 'files::backend::batch', { GIB: '1' });
 } else if (suite === 'vim') {

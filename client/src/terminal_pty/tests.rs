@@ -6,6 +6,14 @@ fn size_limits() {
     assert_ne!(Size::new(2, 2).unwrap().temporary().cols, 2);
 }
 #[test]
+#[cfg(windows)]
+#[ignore = "requires an elevated interactive Windows runner"]
+fn elevated_desktop_denies_terminal() {
+    let error = identity().expect_err("elevated process must not be allowed to start a terminal");
+    assert_eq!(error.to_string(), "请以普通用户打开远联");
+}
+
+#[test]
 #[ignore = "opens the current user's local PTY"]
 fn user_shell() -> Result<()> {
     let size = Size::new(32, 120)?;

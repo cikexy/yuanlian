@@ -144,6 +144,12 @@ jobs:
             Write-Output "::warning::BLOCKED B3/B4/X1 - no interactive Windows desktop"
             exit 0
           }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-Output "::warning::BLOCKED B3/B4/X1 - elevated runner. Testing B5 refusal instead."
+            node scripts/test-session-extensions.mjs --suite elevated-denial --release
+            exit $LASTEXITCODE
+          }
           node scripts/test-session-extensions.mjs --suite interactive --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test-session-extensions.mjs --suite vim --vim "$env:ProgramFiles/Git/usr/bin/vim.exe" --release

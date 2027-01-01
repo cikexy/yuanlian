@@ -17,7 +17,7 @@ node scripts/test-session-extensions.mjs --suite vim --vim "/absolute/path/to/vi
 - `core` 包括常规单测、双中继、QUIC 窗口、单文件、批量、双栏操作和选路。`large` 需要预留至少 3 GiB 可用空间。`interactive` 和 `stress` 会启动当前登录用户的本机测试 shell。`vim` 使用指定的 Vim 并禁用配置、插件和交换文件。无交互桌面时不要以服务或管理员替代当前登录用户。
 - 可传 `--bin` 指向 `client/target` 内已构建的测试程序。逐例记录平台、路由、命令、退出码及实际命中数，命中零项直接失败。常规组的 ignored 列表与单独启动的专用组有重合，不能直接相加算覆盖率。
 - 另外运行 `node --test "test/*.test.js"`（在 `server` 中）及 `cargo test --locked --manifest-path client/Cargo.toml --bin yuanlian p2p::tests -- --ignored --test-threads=1`。生产 Linux 凭据测试只在一次性 Linux VM 中按 `scripts/test-linux-vault.sh` 的要求使用两个不同 UID 执行。
-- CI 保留原有构建触发条件。三平台运行核心组，Linux 单跑大文件。手动触发时在隔离的 GitHub 托管 Linux 主机验证生产凭据，在有交互桌面的 Mac 和 Windows 主机执行真实终端、Vim 和长测。无桌面标记 BLOCKED，不能作为通过证据。
+- CI 保留原有构建触发条件。三平台运行核心组，Linux 单跑大文件。手动触发时在隔离的 GitHub 托管 Linux 主机验证生产凭据，在有交互桌面的 Mac 和 Windows 主机执行真实终端、Vim 和长测。无桌面或 Windows 使用提升权限的令牌时，真实终端组标记 BLOCKED，不能作为通过证据。对提升权限的 Windows 构建机另跑 `elevated-denial`，只有明确拒绝终端才通过。
 
 ## 本轮结果
 
