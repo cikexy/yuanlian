@@ -34,16 +34,20 @@ jobs:
           sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev libxdo-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libegl1-mesa-dev
       - name: Test unified desktop client
         run: cd client && cargo test --locked
-      - name: Verify encrypted sessions and failover between local relays
-        run: cd client && cargo test --locked encrypted_relay_end_to_end -- --ignored --test-threads=1
+      - name: Session compatibility, local relay pair, files and simulated NAT
+        run: node scripts/test-session-extensions.mjs --suite core
+      - name: 1 GiB resume and 10,000 entry directory
+        run: node scripts/test-session-extensions.mjs --suite large
       - name: Test ICE and QUIC on loopback and simulated NAT
         run: cd client && cargo test --locked p2p::tests -- --ignored
-      - name: Verify no relay payload after direct connection
-        working-directory: client
+      - name: Exercise production Linux credential adapter in disposable runner
+        if: github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
         run: |
-          YUANLIAN_TEST_LAN=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
-          YUANLIAN_TEST_WAN=1 YUANLIAN_DISABLE_NATIVE_VIDEO=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
-          YUANLIAN_TEST_STUN=1 YUANLIAN_TEST_WAN=1 YUANLIAN_DISABLE_NATIVE_VIDEO=1 cargo test --locked -- --ignored --exact host::integration::encrypted_relay_end_to_end
+          sudo apt-get install -y xvfb xauth dbus-x11 gnome-keyring
+          cargo build --locked --manifest-path client/Cargo.toml --example linux_vault_loopback
+          sudo useradd -M yltesta
+          sudo useradd -M yltestb
+          sudo env YL_ISOLATED_VM=1 xvfb-run -a sh scripts/test-linux-vault.sh "$PWD/client/target/debug/examples/linux_vault_loopback" yltesta yltestb
       - name: Docker build relay server
         run: docker build -t yuanlian-server:ci ./server
 
@@ -78,6 +82,26 @@ jobs:
         run: |
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           cargo test --locked --release --manifest-path client/Cargo.toml --target "$host" -- routing::tests datagram::tests encrypted_udp_tls_roundtrip vault::local::tests unlock::tests transfer::tests direct_after_auth_is_an_explicit_local_policy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install loopback relay dependencies
+        run: npm ci --prefix server
+      - name: macOS session compatibility and loopbacks
+        run: |
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          node scripts/test-session-extensions.mjs --suite core --release --target "$host"
+      - name: Real PTYs and Vim in a logged-in macOS desktop
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "$(stat -f %u /dev/console)" != "$(id -u)" ] || ! launchctl print "gui/$(id -u)" >/dev/null; then
+            echo "::warning::BLOCKED B3/B4/X1 - no logged-in macOS GUI session"
+            exit 0
+          fi
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          node scripts/test-session-extensions.mjs --suite interactive --release --target "$host"
+          node scripts/test-session-extensions.mjs --suite vim --vim /usr/bin/vim --release --target "$host"
+          node scripts/test-session-extensions.mjs --suite stress --release --target "$host"
       - name: Package 远联.app, DMG, PKG and zip
         run: |
           bash scripts/make-macos-app.sh dist/yuanlian-universal dist/远联.app
@@ -105,6 +129,26 @@ jobs:
       - name: Test Windows startup, GDI, relay selection and encrypted video recovery
         run: |
           cargo test --locked --release --manifest-path client/Cargo.toml -- windows_startup:: windows_gdi:: routing::tests datagram::tests encrypted_udp_tls_roundtrip vault::local::tests unlock::tests transfer::tests direct_after_auth_is_an_explicit_local_policy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install loopback relay dependencies
+        run: npm ci --prefix server
+      - name: Windows session compatibility and loopbacks
+        run: node scripts/test-session-extensions.mjs --suite core --release
+      - name: Real PTYs and Vim in a logged-in Windows desktop
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          if ((Get-Process -Id $PID).SessionId -eq 0) {
+            Write-Output "::warning::BLOCKED B3/B4/X1 - no interactive Windows desktop"
+            exit 0
+          }
+          node scripts/test-session-extensions.mjs --suite interactive --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/test-session-extensions.mjs --suite vim --vim "$env:ProgramFiles/Git/usr/bin/vim.exe" --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/test-session-extensions.mjs --suite stress --release
       - name: Package portable zip and NSIS installer
         shell: pwsh
         run: |

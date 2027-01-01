@@ -44,6 +44,18 @@ impl Link {
     pub fn ready(&self) -> watch::Receiver<Option<quinn::Connection>> {
         self.ready.subscribe()
     }
+    // Temporarily withdraw the test path without changing the WS session.
+    #[cfg(test)]
+    pub(crate) fn suspend_path(&self) -> impl FnOnce() + use<> {
+        let link = self.clone();
+        let ready = self.ready.send_replace(None).expect("QUIC ready");
+        let lanes = self.lanes.send_replace(None).expect("QUIC lanes");
+        move || {
+            assert!(ready.close_reason().is_none());
+            link.lanes.send_replace(Some(lanes));
+            link.ready.send_replace(Some(ready));
+        }
+    }
     pub fn desktop_busy(&self) -> bool {
         self.lanes.borrow().as_ref().is_some_and(|queues| {
             [INPUT, AUDIO, FRAME].iter().any(|&i| queues[i].capacity() <= DEPTH[i] / 2)

@@ -3,6 +3,114 @@ use data_encoding::HEXLOWER;
 use ring::hkdf::{HKDF_SHA256, Prk};
 use sha2::{Digest, Sha256};
 
+mod compat {
+    use super::*;
+
+    // Frozen base-only peer. Do not build these offers from current constants.
+    fn base() -> Value {
+        json!(["fs_base_v2", "relay_blocks_v1", "direct_ext_v1"])
+    }
+    fn limits() -> Value {
+        json!({"block":131072,"relay_fragment":4096,"direct_fragment":16384})
+    }
+    async fn next(rx: &mut mpsc::Receiver<Message>) -> Result<Value> {
+        let msg = timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("missing reply")?;
+        Ok(serde_json::from_str(msg.to_text()?)?)
+    }
+
+    #[tokio::test]
+    async fn base_viewer_retry_is_idempotent_and_scoped() -> Result<()> {
+        let (link, _inbox) = crate::mux::Link::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let host = Session::start(
+            "active",
+            &link,
+            tx,
+            "test",
+            Some(Policy {
+                access: Arc::new(Default::default),
+                roots: Arc::new(Vec::new),
+                audit: Arc::new(|_| {}),
+            }),
+        );
+        let mut hello = json!({"type":"yl_ext","kind":"ExtHello","request_id":"active","hello_id":id(),
+            "versions":[1],"features":base(),"limits":limits()});
+        let mut stale = hello.clone();
+        stale["request_id"] = json!("prior");
+        host.signal(stale, false);
+        host.signal(hello.clone(), true);
+        hello["hello_id"] = json!(id());
+        host.signal(hello.clone(), false);
+        let reply = next(&mut rx).await?;
+        assert_eq!(reply["hello_id"], hello["hello_id"]);
+        assert_eq!(reply["selected"], base());
+        assert_eq!(reply["pty_v1"], false);
+        assert!(valid_id(reply["epoch"].as_str().unwrap()));
+        host.signal(hello, false);
+        assert_eq!(next(&mut rx).await?, reply);
+        assert_eq!(host.terminal.direct(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn base_host_cannot_enable_unsupported_features() -> Result<()> {
+        let (link, _inbox) = crate::mux::Link::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let viewer = Session::with_terminal("active", &link, tx, "test", None, None, true);
+        let hello = next(&mut rx).await?;
+        let mut reply = json!({"type":"yl_ext","kind":"ExtReady","request_id":"active","hello_id":id(),
+            "epoch":id(),"selected":base(),"limits":limits(),"pty_v1":true});
+        viewer.signal(reply.clone(), false);
+        reply["hello_id"] = hello["hello_id"].clone();
+        viewer.signal(reply, false);
+        timeout(Duration::from_secs(2), async {
+            while viewer.client.direct().is_none() {
+                tokio::task::yield_now().await
+            }
+        })
+        .await?;
+        assert_eq!(viewer.client.direct(), Some(false));
+        assert!(!viewer.client.advanced());
+        assert_eq!(viewer.terminal.direct(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_version_leaves_desktop_queue_available() -> Result<()> {
+        let (link, _inbox) = crate::mux::Link::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let host = Session::start(
+            "active",
+            &link,
+            tx.clone(),
+            "test",
+            Some(Policy {
+                access: Arc::new(Default::default),
+                roots: Arc::new(Vec::new),
+                audit: Arc::new(|_| {}),
+            }),
+        );
+        host.signal(
+            json!({"type":"yl_ext","kind":"ExtHello","request_id":"active","hello_id":id(),
+            "versions":[999],"features":base(),"limits":limits()}),
+            false,
+        );
+        timeout(Duration::from_secs(2), async {
+            while !host.task.is_finished() {
+                tokio::task::yield_now().await
+            }
+        })
+        .await?;
+        assert_eq!(host.client.direct(), None);
+        let ping = Message::text(r#"{"type":"ping","t":123}"#);
+        tx.try_send(ping.clone())?;
+        assert_eq!(rx.try_recv()?, ping);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn read_split_coalesced_truncated_and_oversize() -> Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -153,7 +261,7 @@ async fn p0_preempts_relay_fragments() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn old_host_gets_only_two_identical_probes() {
+async fn compat_old_host_gets_only_two_identical_probes() {
     let (link, _) = crate::mux::Link::new();
     let (tx, mut rx) = mpsc::channel(3);
     let session = Session::start("legacy", &link, tx, "legacy", None);

@@ -331,6 +331,8 @@ where F: Fn(Arc<Vec<u8>>) -> Option<image::RgbaImage> + Send + Sync + 'static {
             if s.status.is_connected() && !s.video_path.direct() {
                 s.frame = Some(frame);
                 s.frame_gen = s.frame_gen.wrapping_add(1);
+                #[cfg(test)]
+                crate::host::integration::coexistence::frame();
                 s.frame_latency_ms = Some(started.elapsed().as_millis().min(999) as u32);
                 s.video_error = None;
             }
@@ -809,6 +811,8 @@ async fn run_attempt(
                                 p.push_frame(&data);
                             }
                         }else if bytes.starts_with(crate::audio::AUDIO_MAGIC) {
+                            #[cfg(test)]
+                            if crate::host::integration::coexistence::audio(&bytes) { continue; }
                             if focus_revision() % 2 != 0 { continue; }
                             // Retry opening the local output device every 3 s so
                             // a missing/changed output device recovers mid-session.
@@ -1156,6 +1160,8 @@ async fn run_attempt(
                                 allow_switch=allow_resume && value["approval"]==false;
                             }
                             "pong" => {
+                                #[cfg(test)]
+                                crate::host::integration::coexistence::pong(&value["t"]);
                                 last_pong=tokio::time::Instant::now();
                                 if let Some(t) = value.get("t").and_then(Value::as_f64) {
                                     let rtt = ((now_ms() - t).max(0.0).round() as u32).min(9999);

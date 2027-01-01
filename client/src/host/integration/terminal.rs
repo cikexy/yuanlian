@@ -308,7 +308,7 @@ pub(super) fn authorized(
     Ok((app, permit))
 }
 pub(super) async fn tabs(c: &Client) -> Result<Vec<String>> {
-    wait(|| c.direct() == Some(true)).await;
+    wait(|| c.direct().is_some()).await;
     let mut tabs = vec![];
     for _ in 0..4 {
         tabs.push(open(c).await?.0)

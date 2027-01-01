@@ -1495,6 +1495,10 @@ impl Connection {
             request: request_id.to_owned(),
             control: ctrl_tx.clone(),
         };
+        #[cfg(test)]
+        if capture_state.config_path.ends_with("mix.json") && capture_state.config_snapshot().name == "loopback-e2ee-test" {
+            integration::coexistence::register(link.clone(), frame_tx.clone(), audio_tx.clone());
+        }
         let capture_task = tokio::spawn(async move {
             #[cfg(test)]
             if capture_state.config_snapshot().name == "loopback-e2ee-test" {
@@ -1823,4 +1827,4 @@ fn describe_ws_error(error: &tokio_tungstenite::tungstenite::Error) -> String {
 }
 
 #[cfg(test)]
-mod integration;
+pub(crate) mod integration;

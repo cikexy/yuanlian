@@ -21,6 +21,7 @@ async fn encrypted_relay_end_to_end() -> anyhow::Result<()> {
 
 mod files;
 mod extensions;
+pub(crate) mod coexistence;
 mod terminal;
 
 async fn run_session(check_files:bool) -> anyhow::Result<()> {
@@ -39,6 +40,10 @@ async fn transport_fixture(
     with_ui: bool,
     with_terminal: bool,
 ) -> anyhow::Result<()> {
+    run_fixture(check_files, advanced, with_ui, with_terminal, false).await
+}
+
+async fn run_fixture(check_files: bool, advanced: bool, with_ui: bool, with_terminal: bool, mixed: bool) -> anyhow::Result<()> {
     let dir = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -76,7 +81,7 @@ async fn transport_fixture(
     let (reconnect_tx, reconnect) = watch::channel(0);
     let (stop, shutdown) = watch::channel(false);
     let state = Arc::new(HostState {
-        config_path: dir.join("config.json"),
+        config_path: dir.join(if mixed { "mix.json" } else { "config.json" }),
         config: Mutex::new(cfg),
         runtime: Mutex::new(Runtime::new("test-secret".into())),
         host_tx,
@@ -235,7 +240,7 @@ async fn transport_fixture(
             crate::host_ops::terminal_policy(&state, true, [(key.clone(), fp.clone())].into())
                 .map_err(|e| anyhow::anyhow!(e.message().to_string()))?;
             let mut service = None;
-            for phase in 0..2 {
+            for phase in 0..if mixed { 1 } else { 2 } {
                 let password = state.runtime.lock().unwrap().password.clone();
                 let (viewer, handle) = open(&password);
                 wait(|| state.runtime.lock().unwrap().pending_approval.is_some()).await;
@@ -268,7 +273,9 @@ async fn transport_fixture(
                 })
                 .await;
                 let c = viewer.lock().unwrap().terminal.clone().unwrap();
-                if with_ui {
+                if mixed {
+                    coexistence::run(&dir, &state, &viewer, &handle, direct).await?;
+                } else if with_ui {
                     crate::app::ui::terminal::tests::exercise(c, phase, &state).await?;
                 } else if phase == 0 {
                     service = Some(terminal::exercise(&c, &viewer, &state, &dir, direct).await?);
@@ -281,7 +288,7 @@ async fn transport_fixture(
             }
             let log = std::fs::read_to_string(dir.join("file-events.log"))?;
             assert!(
-                log.contains("终端恢复")
+                (mixed || log.contains("终端恢复"))
                     && !log.contains("yl-pty-sentinel")
                     && !log.contains("WriteLine")
             );
@@ -404,7 +411,7 @@ async fn transport_fixture(
         assert_eq!(report["leaks"],0);
         let bytes=report["bytes"].as_u64().unwrap();
         assert!(bytes>0);
-        if direct{assert!(bytes<128*1024)}else if !advanced{assert!(bytes>1024*1024)}
+        if mixed { assert!(report["outbound"].as_u64().unwrap()>0); }else if direct{assert!(bytes<128*1024)}else if !advanced{assert!(bytes>1024*1024)}
     }
     if direct && !check_files {
         use tokio::io::AsyncWriteExt;
