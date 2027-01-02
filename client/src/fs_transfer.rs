@@ -451,6 +451,7 @@ impl Backend {
         if let Some(policy) = &self.policy {
             (policy.audit)(match (cancelled, result.is_ok(), job.is_empty()) {
                 (true, _, _) => "文件传输已取消",
+                (_, true, false) if self.control.info.lock().unwrap().failed > 0 => "文件传输存在名称错误",
                 (_, true, false) => "文件传输完成",
                 (_, true, true) => "已读取授权目录",
                 _ => "文件请求未完成",

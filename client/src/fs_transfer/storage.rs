@@ -29,7 +29,7 @@ pub fn name(s: &str) -> bool {
         .or_else(|| base.strip_prefix("LPT"))
         .is_some_and(|suffix| matches!(suffix, "¹" | "²" | "³"));
     crate::transfer::valid_name(visible)
-        && s.len() <= 200
+        && s.encode_utf16().count() <= 255
         && !reserved
         && !s.to_ascii_lowercase().starts_with(".yl-")
         && !s.eq_ignore_ascii_case("io.yuanlian.remote.keys")
@@ -125,6 +125,9 @@ impl Directory {
         self.handles.last().unwrap()
     }
     pub fn names(&self, mut visit: impl FnMut(String) -> Result<()>) -> Result<()> {
+        self.visit_names(|n| visit(n.context("名称编码不受支持")?))
+    }
+    pub fn visit_names(&self, mut visit: impl FnMut(Option<String>) -> Result<()>) -> Result<()> {
         #[cfg(windows)]
         let items = fs::read_dir(&self.path)?.map(|e| Ok::<_, anyhow::Error>(e?.file_name()));
         #[cfg(unix)]
@@ -136,11 +139,9 @@ impl Directory {
         });
         for (i, n) in items.enumerate() {
             ensure!(i < 100_002, "DIR_LIMIT");
-            let n = n?
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("名称编码不受支持"))?;
+            let n = n?;
             if n != "." && n != ".." {
-                visit(n)?;
+                visit(n.into_string().ok())?;
             }
         }
         Ok(())

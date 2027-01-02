@@ -141,6 +141,10 @@ pub(crate) async fn exercise(
             == 1
     );
     fs::create_dir_all(local.join("目录/空目录"))?;
+    let long = format!("{}.txt", "文".repeat(80));
+    let unsupported = "io.yuanlian.remote.keys";
+    fs::write(local.join("目录").join(&long), b"long")?;
+    fs::write(local.join("目录").join(unsupported), b"excluded")?;
     fs::write(
         local.join("目录/a.txt"),
         b"yl-synthetic-file-body".repeat(3200),
@@ -151,8 +155,19 @@ pub(crate) async fn exercise(
     let up = client.submit(spec(upload, &local, &names))?;
     let down = client.submit(spec(download, &recv, &["down.txt"]))?;
     tokio::try_join!(run(up, direct), run(down, direct))?;
+    ensure!(fs::read(host.join("目录").join(&long))? == b"long");
+    ensure!(!host.join("目录").join(unsupported).exists());
+    fs::write(host.join("目录").join(unsupported), b"excluded")?;
     ensure!(host.join("目录/空目录").is_dir() && fs::read(recv.join("down.txt"))? == b"remote");
-    run(client.submit(spec(download, &recv, &names))?, direct).await?;
+    let mut mixed = client.submit(spec(download, &recv, &names))?;
+    if !direct {
+        wait(|| mixed.progress().relay).await;
+        mixed.allow_relay()?;
+    }
+    let progress = mixed.wait().await?;
+    ensure!(progress.failed == 1 && progress.name_error.contains("目录"));
+    ensure!(fs::read(recv.join("目录").join(&long))? == b"long");
+    ensure!(!recv.join("目录").join(unsupported).exists());
     ensure!(
         recv.join("目录/空目录").is_dir()
             && fs::read(recv.join("目录/a.txt"))? == fs::read(local.join("目录/a.txt"))?

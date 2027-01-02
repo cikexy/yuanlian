@@ -244,6 +244,14 @@ impl Pane {
             && self.error.is_empty()
             && (self.request.is_none() || self.fetch_more)
     }
+    fn drop_destination(&self, target: Option<Place>) -> Option<Place> {
+        if (target.is_none() && self.nav_only) || !self.error.is_empty() || self.deadline.is_some()
+        {
+            return None;
+        }
+        let dest = target.unwrap_or_else(|| self.at.clone());
+        (dest != Place::Roots).then_some(dest)
+    }
     pub fn reload(&mut self, delay: bool) {
         self.deadline = Some(Instant::now() + Duration::from_millis(if delay { 250 } else { 0 }));
         self.error.clear();
@@ -370,12 +378,15 @@ impl Manager {
         let active = !modal && (!remote || self.online);
         let access = self.access;
         let manage = active && p.usable() && (!remote || access.is_none_or(|a| a.manage));
-        let drag = self
-            .drag
-            .as_ref()
-            .is_some_and(|d| d.0 == ctx.viewport_id() && d.1 != side);
-        let external = remote
-            && ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        // Explorer reports a window-level drop, often without a current pointer.
+        let system_drag =
+            ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        let external = remote && system_drag;
+        let drag = !system_drag
+            && self
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.0 == ctx.viewport_id() && d.1 != side);
         let frame =
             ui.allocate_ui_with_layout(egui::vec2(w, h), Layout::top_down(Align::Min), |ui| {
                 Frame::new()
@@ -675,9 +686,8 @@ impl Manager {
                                             Sense::click_and_drag(),
                                         );
                                         let selected = p.picks.contains(&p.entries[i].name);
-                                        let hover = res.contains_pointer()
-                                            && (drag || external)
-                                            && p.entries[i].stat.dir;
+                                        let hover =
+                                            res.contains_pointer() && drag && p.entries[i].stat.dir;
                                         if hover {
                                             target = Some(p.at.child(&p.entries[i]))
                                         }
@@ -869,41 +879,53 @@ impl Manager {
         }
         if active
             && self.online
-            && (drag || external)
-            && ctx.input(|i| i.pointer.latest_pos().is_some_and(|pos| rect.contains(pos)))
+            && (external
+                || (drag
+                    && ctx.input(|i| i.pointer.latest_pos().is_some_and(|pos| rect.contains(pos)))))
         {
-            let dest = target.unwrap_or_else(|| p.at.clone());
-            if dest == Place::Roots || p.nav_only || !p.error.is_empty() || p.deadline.is_some() {
+            let Some(dest) = p.drop_destination(target) else {
                 if ctx.input(|i| i.pointer.any_released() || !i.raw.dropped_files.is_empty()) {
                     self.error = "请拖到有效的目标文件夹".into();
                 }
                 return;
-            }
+            };
             ui.painter()
                 .rect_stroke(rect, 12., Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
             egui::show_tooltip_at_pointer(&ctx, ui.layer_id(), Id::new(("drop", side)), |ui| {
                 ui.label(format!("保存到 {peer} · {}", dest.label()));
             });
-            if drag
-                && ctx.input(|i| i.pointer.any_released())
-                && let Some((_, s, from, names)) = self.drag.take()
-            {
-                self.submit(s, from, names, dest.clone());
-            }
             if external {
-                let paths = ctx.input(|i| {
+                let paths = ctx.input_mut(|i| {
                     i.raw
                         .dropped_files
-                        .iter()
-                        .filter_map(|f| f.path.clone())
+                        .drain(..)
+                        .filter_map(|f| f.path)
                         .collect::<Vec<_>>()
                 });
                 if !paths.is_empty() {
                     self.external(paths, dest);
                 }
+            } else if ctx.input(|i| i.pointer.any_released())
+                && let Some((_, s, from, names)) = self.drag.take()
+            {
+                self.submit(s, from, names, dest);
             }
         }
     }
+}
+
+#[test]
+fn navigation_accepts_only_a_ready_child_folder() {
+    let mut p = Pane::new(Place::Local(std::env::temp_dir()));
+    p.nav_only = true;
+    let child = p.at.child(&folder("Downloads".into(), String::new()));
+    assert!(p.drop_destination(Some(child.clone())).is_none());
+    p.deadline = None;
+    assert_eq!(p.drop_destination(Some(child.clone())), Some(child.clone()));
+    assert!(p.drop_destination(None).is_none());
+    assert!(p.drop_destination(Some(Place::Roots)).is_none());
+    p.error = "读取失败".into();
+    assert!(p.drop_destination(Some(child)).is_none());
 }
 
 impl Pane {

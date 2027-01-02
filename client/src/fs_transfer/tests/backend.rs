@@ -100,6 +100,29 @@ fn resume_prefix_and_unrelated_replacement() -> Result<()> {
 }
 
 #[test]
+fn long_names_survive_browse_and_unsupported_children_are_counted() -> Result<()> {
+    let root = Scratch::new()?;
+    let long = format!("{}.txt", "文".repeat(80));
+    for name in [long.as_str(), "ok.txt", "io.yuanlian.remote.keys"] {
+        fs::write(root.0.join(name), "test")?;
+    }
+    let dir = Directory::open(&root.0, &[])?;
+    let page = browse::Catalog::default().page(&dir, Query::default(), || true)?;
+    assert!(page.entries.iter().any(|e| e.name == long));
+    assert_eq!(page.issues, 1);
+    let (names, failed) = manifest::children(&dir, true, || Ok(()))?;
+    assert_eq!(names, ["ok.txt", long.as_str()]);
+    assert_eq!(failed, 1);
+    let (legacy, failed) = manifest::children(&dir, false, || Ok(()))?;
+    assert_eq!(legacy, ["ok.txt"]);
+    assert_eq!(failed, 2);
+    assert!(manifest::children(&dir, true, || anyhow::bail!("CANCELLED")).is_err());
+    assert!(storage::name(&format!(".{}", "文".repeat(254))));
+    assert!(!storage::name(&format!(".{}", "文".repeat(255))));
+    Ok(())
+}
+
+#[test]
 fn browse_limits_sort_filter_cancel_stale() -> Result<()> {
     let root = Scratch::new()?;
     let dir = Directory::open(&root.0, &[])?;

@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+const INPUT_BUSY: &str = "输入繁忙，请稍后再试";
+
 #[derive(Default)]
 pub(super) struct Effects {
     pub clip: Option<String>,
@@ -114,6 +116,9 @@ impl Tab {
         self.state == Phase::Live
     }
     pub fn reset(&mut self) {
+        if !matches!(self.state, Phase::Lost | Phase::Ended) {
+            self.note.clear();
+        }
         self.ctrl = false;
         self.alt = false;
         self.ime = None;
@@ -135,9 +140,10 @@ impl Tab {
             return false;
         }
         if self.input.len() + b.len() > 48 * 1024 {
-            self.note = "输入繁忙，请稍后再试".into();
+            self.note = INPUT_BUSY.into();
             return false;
         }
+        self.note.clear();
         self.input.extend(b);
         true
     }
@@ -145,6 +151,9 @@ impl Tab {
         if self.writable() && !self.input.is_empty() {
             let n = c.input(&self.id, self.input.make_contiguous())?;
             self.input.drain(..n);
+            if n > 0 && self.note == INPUT_BUSY {
+                self.note.clear();
+            }
         }
         Ok(())
     }
@@ -250,7 +259,11 @@ impl Tab {
                     }
                 }
                 TerminalError { message, .. } => {
-                    self.lost(&message);
+                    self.lost(if message == "请以普通用户打开远联" {
+                        crate::terminal_pty::ELEVATED_NOTICE
+                    } else {
+                        &message
+                    });
                     break;
                 }
                 TerminalDetached { .. } => return Ok(true),

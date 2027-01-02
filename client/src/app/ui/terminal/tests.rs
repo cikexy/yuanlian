@@ -168,6 +168,36 @@ fn mouse_sgr_and_shift_select() {
     ));
 }
 
+#[test]
+fn temporary_notes_release_grid_space_and_keep_exit_reasons() {
+    let mut h = Harness::new();
+    h.w.tabs.push(sample());
+    h.frame(vec![]);
+    let rows = h.w.size.rows;
+    assert!(!h.w.tabs[0].enqueue(&vec![0; 48 * 1024 + 1]));
+    h.frame(vec![]);
+    assert!(h.w.size.rows < rows);
+    assert!(h.w.tabs[0].enqueue(b"x"));
+    h.frame(vec![]);
+    assert_eq!(h.w.size.rows, rows);
+    let t = &mut h.w.tabs[0];
+    t.paste("\x1b");
+    assert!(!t.note.is_empty());
+    t.paste("ok");
+    assert!(t.note.is_empty());
+    t.paste("\x1b");
+    t.reset();
+    assert!(t.note.is_empty());
+    t.lost("连接中断");
+    t.reset();
+    assert_eq!(t.note, "连接中断");
+    t.state = Phase::Ended;
+    t.note = "进程已退出 · 退出码 17".into();
+    t.reset();
+    t.paste("\x1b");
+    assert_eq!(t.note, "进程已退出 · 退出码 17");
+}
+
 struct Harness {
     w: Workspace,
     ctx: Context,

@@ -433,11 +433,8 @@ impl WindowUi {
                 m.tick(connected);
             }
             if browser.manager.is_some() && !legacy {
-                if std::mem::take(&mut self.files_open) {
-                    if browser.visible {
-                        ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
-                    }
+                let show = std::mem::take(&mut self.files_open);
+                if show {
                     browser.visible = true;
                 }
                 if !browser.visible {
@@ -450,6 +447,10 @@ impl WindowUi {
                     let mut b = browser.lock().unwrap_or_else(|e| e.into_inner());
                     b.draw_manager(ctx, connected);
                 });
+                if show {
+                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+                }
                 return;
             }
         }

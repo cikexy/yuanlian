@@ -33,6 +33,8 @@ pub struct Progress {
     pub wire: u64,
     pub completed: usize,
     pub skipped: usize,
+    pub failed: usize,
+    pub name_error: String,
     pub current: String,
     pub speed: f64,
     pub conflict: Option<Conflict>,
@@ -57,6 +59,13 @@ pub(super) struct Control {
     sample: Mutex<Option<(Instant, u64)>>,
 }
 impl Control {
+    pub fn name_failure(&self, count: usize, detail: String) {
+        let mut info = self.info.lock().unwrap();
+        info.failed += count;
+        if info.name_error.is_empty() {
+            info.name_error = detail;
+        }
+    }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }

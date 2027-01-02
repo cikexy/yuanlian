@@ -169,7 +169,12 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
         } else {
             done as f32 / p.total.max(1) as f32
         };
-        let status = if p.conflict.is_some() {
+        let partial = p.state == "完成" && p.failed > 0;
+        let status = if partial && p.completed == 0 {
+            "未传输 · 名称错误"
+        } else if partial {
+            "部分完成 · 名称错误"
+        } else if p.conflict.is_some() {
             "存在同名项"
         } else if p.relay {
             if j.waiting {
@@ -232,7 +237,7 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
                 ))
                 .truncate(),
             )
-            .on_hover_text(status);
+            .on_hover_text(if partial { &p.name_error } else { status });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = |ui: &mut Ui, label: &str| {
                     let r = ui.small_button(label);
@@ -300,7 +305,7 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
         } else {
             0
         };
-        let stats = format!(
+        let mut stats = format!(
             "已完成 {} 项 · 跳过 {} 项     {} / {}    剩余 {}    {}/s     {}",
             p.completed,
             p.skipped,
@@ -310,6 +315,9 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
             fmt_bytes(speed),
             route
         );
+        if p.failed > 0 {
+            stats = format!("失败 {} 项 · {}     {stats}", p.failed, p.name_error);
+        }
         ui.add(Label::new(RichText::new(&stats).color(MUTED).size(12.)).truncate())
             .on_hover_text(stats);
     });

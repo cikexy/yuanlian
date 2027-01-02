@@ -320,18 +320,33 @@ async fn open_from_session(
     let mut input = egui::RawInput::default();
     input.viewport_id = session;
     input.viewports.entry(session).or_default();
-    let output = ctx.run(input, |ctx| {
-        ui.ui_files(
-            ctx,
-            None,
-            Some((client.clone(), tokio::runtime::Handle::current())),
-            true,
-            "Mac mini",
-        );
-    });
+    let show = |ui: &mut WindowUi| {
+        ctx.run(input.clone(), |ctx| {
+            ui.ui_files(
+                ctx,
+                None,
+                Some((client.clone(), tokio::runtime::Handle::current())),
+                true,
+                "Mac mini",
+            );
+        })
+    };
+    let output = show(&mut ui);
     let files = egui::ViewportId::from_hash_of(("file-transfer", session));
     let viewport = &output.viewport_output[&files];
     ensure!(viewport.parent == session && !ui.files_open);
+    for visible in [true, false] {
+        ui.browser.lock().unwrap().visible = visible;
+        ui.files_open = true;
+        let reopened = show(&mut ui);
+        let commands = &reopened.viewport_output[&files].commands;
+        ensure!(
+            commands
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::Minimized(false)))
+        );
+        ensure!(commands.iter().any(|c| matches!(c, ViewportCommand::Focus)));
+    }
     let draw = viewport.viewport_ui_cb.as_ref().unwrap();
     {
         let mut b = ui.browser.lock().unwrap();
@@ -517,16 +532,20 @@ pub(crate) async fn exercise(
     let extra = dir.join("External.txt");
     fs::write(&extra, vec![23; 2 * 1024 * 1024])?;
     h.until("remote refresh", |m| m.panes[1].usable()).await?;
-    let dest = h.point("1/Projects");
-    let dropped = || egui::RawInput {
-        events: vec![Event::PointerMoved(dest)],
+    // Explorer may leave a stale subfolder position or no pointer at all.
+    if direct {
+        h.frame(vec![Event::PointerMoved(h.point("1/Projects"))]);
+    } else {
+        h.frame(vec![Event::PointerGone]);
+    }
+    h.input(egui::RawInput {
         dropped_files: vec![egui::DroppedFile {
             path: Some(extra.clone()),
             ..Default::default()
         }],
         ..Default::default()
-    };
-    h.input(dropped());
+    });
+    h.frame(vec![]);
     ensure!(
         h.jobs.len() == if direct { 6 } else { 4 },
         "external drag: {}",
@@ -538,7 +557,7 @@ pub(crate) async fn exercise(
         h.click("取消任务");
         h.until("cancelled", |m| m.jobs.last().unwrap().ticket.is_none())
             .await?;
-        ensure!(!remote.join("Projects/External.txt").exists());
+        ensure!(!remote.join("External.txt").exists());
         h.click("重试");
         h.route(false).await?;
         h.until("sender progress", |m| {
@@ -562,7 +581,8 @@ pub(crate) async fn exercise(
         eprintln!("UI resumed={} new={}", p.resumed, p.bytes);
         ensure!(p.resumed > 0 && p.resumed + p.bytes == 2097152);
     }
-    ensure!(fs::read(remote.join("Projects/External.txt"))? == fs::read(extra)?);
+    ensure!(!remote.join("Projects/External.txt").exists());
+    ensure!(fs::read(remote.join("External.txt"))? == fs::read(extra)?);
     waiting_without_relay(&mut h, state, &home, &remote, direct).await?;
     eprintln!(
         "egui direct={direct}: double-click, drag both ways, viewport close, conflict, external drop OK"

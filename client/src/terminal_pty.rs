@@ -2,6 +2,8 @@
 //! command line, environment, working directory or PID enters this adapter.
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, path::PathBuf};
+pub(crate) const ELEVATED_NOTICE: &str =
+    "远联以管理员身份运行，远程终端仅支持普通用户打开，请以普通用户重启远联";
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

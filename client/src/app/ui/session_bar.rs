@@ -817,7 +817,11 @@ impl SessionWindow {
                                     ControlSubmenu::Tools => {
                                         let available = !self.view_only && self.shared.lock().unwrap_or_else(|e| e.into_inner()).files.is_some();
                                         let label = if self.terminal.visible { "返回桌面" } else { "远程终端" };
-                                        if submenu_option_row(ui, label, if self.view_only {"仅观看"} else {"原生 PTY"}, false, !self.view_only).clicked() && !self.view_only {
+                                        let terminal = submenu_option_row(ui, label, if self.view_only {"仅观看"} else {"原生 PTY"}, false, !self.view_only);
+                                        if !self.terminal.visible && !self.view_only {
+                                            terminal.clone().on_hover_text("Windows 被控端需以普通用户身份运行远联才能打开远程终端");
+                                        }
+                                        if terminal.clicked() && !self.view_only {
                                             self.toggle_terminal(ctx);
                                             close_menu = true;
                                         }

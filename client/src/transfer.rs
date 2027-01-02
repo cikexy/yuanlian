@@ -437,7 +437,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         .to_ascii_uppercase();
     !name.is_empty()
         && !name.eq_ignore_ascii_case("io.yuanlian.remote.keys")
-        && name.len() <= 200
+        && name.encode_utf16().count() <= 255
         && name == name.trim()
         && !name.ends_with('.')
         && !name.starts_with('.')
@@ -1134,6 +1134,14 @@ mod tests {
             assert_eq!(fs::read(folder.join("测试.bin")).unwrap(), bytes);
             assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn name_length_counts_utf16_units() {
+        assert!(valid_name(&"文".repeat(255)));
+        assert!(!valid_name(&"文".repeat(256)));
+        assert!(valid_name(&"😀".repeat(127)));
+        assert!(!valid_name(&"😀".repeat(128)));
     }
 
     #[test]

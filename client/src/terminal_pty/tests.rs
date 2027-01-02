@@ -10,7 +10,7 @@ fn size_limits() {
 #[ignore = "requires an elevated interactive Windows runner"]
 fn elevated_desktop_denies_terminal() {
     let error = identity().expect_err("elevated process must not be allowed to start a terminal");
-    assert_eq!(error.to_string(), "请以普通用户打开远联");
+    assert_eq!(error.to_string(), ELEVATED_NOTICE);
 }
 
 #[test]

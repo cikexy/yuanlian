@@ -9,12 +9,16 @@ pub(super) struct Item {
     pub file_index: u32,
     pub path: Vec<String>,
     pub stat: Stat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<u32>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Accepted {
     pub file_index: u32,
     pub skip: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_long: bool,
     pub effective: Vec<String>,
     pub point: Option<Point>,
     #[serde(skip)]
@@ -26,6 +30,8 @@ pub(super) struct Plan {
     pub root: PathBuf,
     pub base: Vec<String>,
     pub sender: bool,
+    // Older receivers reject unknown item fields. Only send them after opt-in.
+    name_errors: bool,
 }
 impl Plan {
     pub fn parent(&self, path: &[String]) -> Result<Directory> {
@@ -80,6 +86,31 @@ fn validate_items(items: &[Item], selected: &[String]) -> Result<u64> {
     );
     Ok(total)
 }
+pub(super) fn children(
+    dir: &Directory,
+    name_errors: bool,
+    check: impl Fn() -> Result<()>,
+) -> Result<(Vec<String>, u32)> {
+    let mut names = vec![];
+    let mut unsupported = 0;
+    dir.visit_names(|n| {
+        check()?;
+        if let Some(n) = n.filter(|n| storage::name(n) && (name_errors || n.len() <= 200)) {
+            names.push(n);
+        } else {
+            unsupported += 1;
+        }
+        ensure!(names.len() + unsupported as usize <= 100000, "DIR_LIMIT");
+        Ok(())
+    })?;
+    names.sort();
+    Ok((names, unsupported))
+}
+
+fn exceeds_byte_limit(name: &str, linux: bool) -> bool {
+    linux && name.len() > 255
+}
+
 fn scan(
     b: &Backend,
     p: &Plan,
@@ -98,24 +129,29 @@ fn scan(
         items.len() < 100000 && *budget <= 64 * 1024 * 1024,
         "DIR_LIMIT"
     );
+    let index = items.len();
     items.push(Item {
-        file_index: items.len() as u32,
+        file_index: index as u32,
         path: path.clone(),
         stat,
+        unsupported: None,
     });
     if dir {
         let mut parts = p.base.clone();
         parts.extend_from_slice(path);
         let d = Directory::open(&p.root, &parts)?;
-        let mut children = vec![];
-        d.names(|n| {
-            b.check()?;
-            ensure!(storage::name(&n), "PATH_INVALID");
-            ensure!(items.len() + children.len() < 100000, "DIR_LIMIT");
-            children.push(n);
-            Ok(())
-        })?;
-        children.sort();
+        let (children, unsupported) = children(&d, p.name_errors, || b.check())?;
+        ensure!(items.len() + children.len() <= 100000, "DIR_LIMIT");
+        if unsupported > 0 {
+            if p.name_errors {
+                items[index].unsupported = Some(unsupported);
+            } else {
+                b.control.name_failure(
+                    unsupported as usize,
+                    format!("{} 中有当前版本不支持的文件名", path.join("/")),
+                );
+            }
+        }
         for n in children {
             path.push(n);
             scan(b, p, path, items, budget)?;
@@ -137,7 +173,7 @@ impl Backend {
         let mut base = vec![];
         let root = Local::split(&s.local, &mut base)?;
         Directory::open(&root, &base)?;
-        self.send("",ALL,json!({"kind":"TransferRequest","request_nonce":nonce,"batch_key":s.key,"direction":s.direction,"source":source,"target":target,"selection":s.selection}))?;
+        self.send("",ALL,json!({"kind":"TransferRequest","request_nonce":nonce,"batch_key":s.key,"direction":s.direction,"source":source,"target":target,"selection":s.selection,"name_errors":true}))?;
         let reply = self.recv("", "TransferRequested", ALL)?;
         ensure!(
             reply.body["accepted"] == true
@@ -151,6 +187,7 @@ impl Backend {
                 root,
                 base,
                 sender,
+                name_errors: reply.body["name_errors"] == true,
             },
             s.selection,
         )
@@ -194,7 +231,11 @@ impl Backend {
             &selection,
         ))?)[..32]
             .to_string();
-        let reply = json!({"kind":"TransferRequested","request_nonce":nonce,"accepted":true});
+        let name_errors = v["name_errors"] == true;
+        let mut reply = json!({"kind":"TransferRequested","request_nonce":nonce,"accepted":true});
+        if name_errors {
+            reply["name_errors"] = json!(true);
+        }
         {
             let mut requests = self.nonce_cache.lock().unwrap();
             if let Some((prior, known)) = requests.get(nonce) {
@@ -215,6 +256,7 @@ impl Backend {
                 root,
                 base: loc.components,
                 sender,
+                name_errors,
             },
             selection,
         )
@@ -324,6 +366,18 @@ impl Backend {
             self.receive_pages(&mut p, "TransferOffer")?
         };
         let total = validate_items(&items, &selection)?;
+        let mut failed = 0usize;
+        for it in &items {
+            if let Some(count) = it.unsupported {
+                ensure!(p.name_errors && it.stat.dir && count > 0 && count <= 100000);
+                failed += count as usize;
+                ensure!(failed + items.len() <= 100000, "DIR_LIMIT");
+                self.control.name_failure(
+                    count as usize,
+                    format!("{} 中有 {count} 个不支持的名称", it.path.join("/")),
+                );
+            }
+        }
         if !self.access().hidden {
             ensure!(
                 items
@@ -344,6 +398,22 @@ impl Backend {
         for (it, a) in items.iter().zip(&accepted) {
             validate(&a.effective)?;
             ensure!(it.file_index == a.file_index && (!it.stat.dir || a.point.is_none()));
+            if a.too_long {
+                ensure!(
+                    p.name_errors
+                        && a.skip
+                        && a.point.is_none()
+                        && a.effective.last().unwrap().len() > 255
+                );
+                failed += 1;
+                self.control.name_failure(
+                    1,
+                    format!(
+                        "{} 的文件名超过目标文件系统的 255 字节限制",
+                        a.effective.join("/")
+                    ),
+                );
+            }
             if let Some(point) = &a.point {
                 ensure!(
                     point.offset <= it.stat.size
@@ -358,6 +428,9 @@ impl Backend {
         for (it, a) in items.iter().zip(&accepted) {
             self.check_access(&p.root, p.sender)?;
             if a.skip {
+                if a.too_long {
+                    continue;
+                }
                 skipped += 1;
                 self.control.info.lock().unwrap().skipped += 1;
                 continue;
@@ -409,7 +482,7 @@ impl Backend {
             self.control.info.lock().unwrap().completed += 1;
         }
         self.check_access(&p.root, p.sender)?;
-        self.done(&p.job,ALL,json!({"kind":"TransferDone","scope":"job","size":bytes,"counts":{"files":files,"dirs":dirs.len(),"skipped":skipped,"failed":0,"cancelled":0}}),p.sender)
+        self.done(&p.job,ALL,json!({"kind":"TransferDone","scope":"job","size":bytes,"counts":{"files":files,"dirs":dirs.len(),"skipped":skipped,"failed":failed,"cancelled":0}}),p.sender)
     }
     fn decisions(&self, p: &Plan, items: &[Item]) -> Result<Vec<Accepted>> {
         let mut reaped = HashSet::new();
@@ -429,6 +502,8 @@ impl Backend {
                     .context("父目录缺失")?
             };
             effective.push(n.clone());
+            let mut too_long = !skip && exceeds_byte_limit(n, cfg!(target_os = "linux"));
+            skip |= too_long;
             let mut point = None;
             let mut replace = None;
             let mut exists = false;
@@ -517,11 +592,26 @@ impl Backend {
                         }
                         Decision::Rename(new) => {
                             ensure!(self.access().hidden || !new.starts_with('.'), "DENIED");
-                            d.check_target(&new)?;
+                            ensure!(storage::name(&new), "PATH_INVALID");
+                            too_long = exceeds_byte_limit(&new, cfg!(target_os = "linux"));
+                            if too_long {
+                                skip = true;
+                            } else {
+                                d.check_target(&new)?;
+                            }
                             *effective.last_mut().unwrap() = new;
                         }
                     }
                 }
+            }
+            if too_long && !p.name_errors {
+                self.control.name_failure(
+                    1,
+                    format!(
+                        "{} 的文件名超过目标文件系统的 255 字节限制",
+                        effective.join("/")
+                    ),
+                );
             }
             if !skip {
                 ensure!(used.insert(key(&effective)), "目标名称重复");
@@ -532,6 +622,7 @@ impl Backend {
             result.push(Accepted {
                 file_index: it.file_index,
                 skip,
+                too_long: too_long && p.name_errors,
                 effective,
                 point,
                 replace,
@@ -539,4 +630,27 @@ impl Backend {
         }
         Ok(result)
     }
+}
+
+#[test]
+fn legacy_manifest_items_round_trip_without_new_fields() -> Result<()> {
+    let item = json!({
+        "file_index": 0, "path": ["dir"],
+        "stat": {"dir": true, "size": 0, "mtime": 0, "hidden": false, "revision": "a".repeat(64)}
+    });
+    let accepted = json!({
+        "file_index": 0, "skip": false, "effective": ["dir"], "point": null
+    });
+    let offer: Item = serde_json::from_value(item.clone())?;
+    let decision: Accepted = serde_json::from_value(accepted.clone())?;
+    assert_eq!(serde_json::to_value(offer)?, item);
+    assert_eq!(serde_json::to_value(decision)?, accepted);
+    Ok(())
+}
+
+#[test]
+fn linux_byte_limit_is_destination_specific() {
+    assert!(!exceeds_byte_limit(&"文".repeat(85), true));
+    assert!(exceeds_byte_limit(&"文".repeat(86), true));
+    assert!(!exceeds_byte_limit(&"文".repeat(86), false));
 }

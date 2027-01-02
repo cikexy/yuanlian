@@ -63,6 +63,9 @@ fn ctrl(c: u8) -> Option<u8> {
 }
 impl Tab {
     pub fn paste(&mut self, text: &str) {
+        if !self.writable() {
+            return;
+        }
         if text.len() > MAX_PASTE
             || text
                 .chars()

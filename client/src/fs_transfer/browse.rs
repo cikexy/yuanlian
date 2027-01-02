@@ -87,11 +87,19 @@ impl Catalog {
             let mut issues = 0;
             let mut bytes = 0;
             let mut count = 0;
-            dir.names(|n| {
+            dir.visit_names(|n| {
                 ensure!(active(), "CANCELLED");
                 count += 1;
                 ensure!(count <= 100000, "DIR_LIMIT");
-                if !storage::name(&n) || !q.show_hidden && n.starts_with('.') {
+                let Some(n) = n else {
+                    issues += 1;
+                    return Ok(());
+                };
+                if !q.show_hidden && n.starts_with('.') {
+                    return Ok(());
+                }
+                if !storage::name(&n) {
+                    issues += 1;
                     return Ok(());
                 }
                 let key = folded(&n);

@@ -84,7 +84,7 @@ pub fn identity() -> Result<String> {
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut n,
         ))?;
-        ensure!(elevated.TokenIsElevated == 0, "请以普通用户打开远联");
+        ensure!(elevated.TokenIsElevated == 0, "{ELEVATED_NOTICE}");
         let mut stats = TOKEN_STATISTICS::default();
         check(GetTokenInformation(
             h,
