@@ -146,10 +146,6 @@ impl Manager {
             self.error = "对方未允许此方向的传输".into();
             return;
         }
-        if self.direct == Some(false) && self.access.is_some_and(|a| !a.relay) {
-            self.error = "对方未允许经中继传输，请等待直连后重试".into();
-            return;
-        }
         if self.jobs.len() >= 128 {
             self.error = "任务过多，请清除已结束项".into();
             return;
@@ -172,10 +168,13 @@ impl Manager {
                 Direction::Download
             },
         };
-        match Job::submit(&self.client, batch, label) {
+        match Job::submit(&self.client, batch, label, self.wait_for_direct()) {
             Ok(job) => self.jobs.push(job),
             Err(e) => self.error = e.to_string(),
         }
+    }
+    pub(super) fn wait_for_direct(&self) -> bool {
+        self.direct == Some(false) && self.access.is_some_and(|a| !a.relay)
     }
     fn selected(&mut self, side: usize) {
         let p = &self.panes[side];

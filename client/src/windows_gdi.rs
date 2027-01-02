@@ -139,12 +139,11 @@ impl Desktop {
             view.present(w, h, &self.painter.pixels);
         }
         view.next = Instant::now() + Duration::from_millis(120);
-        if id == ROOT {
-            self.views
-                .retain(|key, _| *key == ROOT || output.viewport_output.contains_key(key));
-        }
+        // egui reports all live viewports, including children of session windows.
+        self.views
+            .retain(|key, _| *key == ROOT || output.viewport_output.contains_key(key));
         for (key, out) in output.viewport_output {
-            if !self.views.contains_key(&key) && id != ROOT {
+            if !self.views.contains_key(&key) && id != ROOT && out.parent != id {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(entry) = self.views.entry(key) {

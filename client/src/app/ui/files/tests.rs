@@ -49,11 +49,16 @@ impl Harness {
         self.input(input);
     }
     fn input(&mut self, mut input: egui::RawInput) {
-        self.tick(true);
+        // Only the session polls a closed window. Visible windows must make
+        // progress from their own draw callback without any home/session frames.
+        if !self.b.visible {
+            self.tick(true);
+            return;
+        }
         self.time += 0.03;
         input.time = Some(self.time);
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
-        let _ = self.ctx.run(input, |ctx| self.b.draw_manager(ctx));
+        let _ = self.ctx.run(input, |ctx| self.b.draw_manager(ctx, true));
     }
     fn rect(&self, key: &str) -> Rect {
         self.ctx
@@ -181,6 +186,182 @@ fn narrow_and_wide_layout() {
     }
 }
 
+#[test]
+fn waiting_jobs_cancel_and_clear_without_a_backend() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_publisher, c) = fsx::channel("waiting-fixture");
+    let mut h = Harness::new(Manager::new(c, rt.handle().clone(), "测试设备".into()));
+    h.initial = None;
+    h.direct = Some(false);
+    h.access = Some(fsx::Access {
+        relay: false,
+        ..Default::default()
+    });
+    let local = Place::Local(std::env::temp_dir());
+    let remote = Place::Remote {
+        key: id(),
+        alias: "共享".into(),
+        parts: vec![],
+    };
+    h.submit(0, local.clone(), vec!["upload.txt".into()], remote.clone());
+    h.submit(1, remote, vec!["download.txt".into()], local);
+    assert!(h.error.is_empty(), "{}", h.error);
+    assert_eq!(h.jobs.len(), 2);
+    assert!(h.jobs.iter().all(|j| j.waiting && j.ticket.is_none()));
+
+    // No live backend: the queue must still render and allow cancellation.
+    // Rows are drawn newest first, so the hit marker selects the oldest row.
+    h.click("取消任务");
+    assert!(!h.jobs[0].waiting && h.jobs[0].progress.state == "已取消");
+    h.click("清除已结束");
+    assert_eq!(h.jobs.len(), 1);
+    assert!(h.jobs[0].waiting && h.jobs[0].batch.direction == fsx::Direction::Download);
+    h.click("取消任务");
+    h.direct = Some(true);
+    h.poll_jobs();
+    assert!(!h.jobs[0].waiting && h.jobs[0].ticket.is_none());
+    assert_eq!(h.jobs[0].progress.state, "已取消");
+}
+
+async fn waiting_without_relay(
+    h: &mut Harness,
+    state: &Arc<HostState>,
+    home: &Path,
+    remote: &Path,
+    direct: bool,
+) -> Result<()> {
+    let old_access = state.config_snapshot().file_access;
+    state.config.lock().unwrap().file_access.relay = false;
+    h.access.as_mut().unwrap().relay = false;
+    let upload = "WaitingUpload.txt";
+    let download = "Notes.txt";
+    fs::write(home.join(upload), b"waiting upload")?;
+    let downloads = home.join("WaitingDownloads");
+    fs::create_dir(&downloads)?;
+    let target = h.panes[1].at.clone();
+    h.jobs.clear();
+    for side in [0, 1] {
+        // Simulate the UI observing no direct path, then let the next tick
+        // observe the real fixture path. LAN/WAN exercise real file I/O;
+        // the relay fixture must remain queued without sending a batch.
+        h.direct = Some(false);
+        let (source, names, dest) = if side == 0 {
+            (
+                Place::Local(home.into()),
+                vec![upload.into()],
+                target.clone(),
+            )
+        } else {
+            (
+                target.clone(),
+                vec![download.into()],
+                Place::Local(downloads.clone()),
+            )
+        };
+        h.submit(side, source, names, dest);
+        ensure!(h.error.is_empty(), "{}", h.error);
+        ensure!(h.jobs.len() == 1);
+        ensure!(h.jobs[0].waiting && h.jobs[0].ticket.is_none());
+        ensure!(h.jobs[0].progress.state == "等待直连");
+        ensure!(!remote.join(upload).exists() || side == 1);
+        ensure!(!downloads.join(download).exists());
+        if direct {
+            h.b.visible = false;
+            h.until("waiting job completes in background", |m| {
+                !m.jobs[0].waiting && m.jobs[0].ticket.is_none()
+            })
+            .await?;
+            ensure!(
+                h.jobs[0].progress.state == "完成",
+                "{:?}",
+                h.jobs[0].progress
+            );
+            h.b.visible = true;
+            if side == 0 {
+                ensure!(fs::read(remote.join(upload))? == b"waiting upload");
+            } else {
+                ensure!(fs::read(downloads.join(download))? == fs::read(remote.join(download))?);
+            }
+        } else {
+            for _ in 0..10 {
+                h.frame(vec![]);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            ensure!(h.jobs[0].waiting && h.jobs[0].ticket.is_none());
+            ensure!(!remote.join(upload).exists() && !downloads.join(download).exists());
+            h.click("取消任务");
+            ensure!(!h.jobs[0].waiting && h.jobs[0].progress.state == "已取消");
+            h.click("重试");
+            ensure!(h.jobs[0].waiting && h.jobs[0].ticket.is_none());
+            h.click("取消任务");
+        }
+        h.jobs.clear();
+    }
+    state.config.lock().unwrap().file_access = old_access;
+    h.access = Some(old_access);
+    eprintln!(
+        "UI waiting without relay direct={direct}: upload/download, background or cancel/retry OK"
+    );
+    Ok(())
+}
+
+async fn open_from_session(
+    state: &Arc<HostState>,
+    client: fsx::Client,
+    home: &Path,
+) -> Result<Manager> {
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    crate::fonts::install(&ctx);
+    crate::app::ui::configure_style(&ctx);
+    let session = egui::ViewportId::from_hash_of("remote-session");
+    let mut ui = WindowUi::new(state.clone());
+    ui.files_open = true;
+    let mut input = egui::RawInput::default();
+    input.viewport_id = session;
+    input.viewports.entry(session).or_default();
+    let output = ctx.run(input, |ctx| {
+        ui.ui_files(
+            ctx,
+            None,
+            Some((client.clone(), tokio::runtime::Handle::current())),
+            true,
+            "Mac mini",
+        );
+    });
+    let files = egui::ViewportId::from_hash_of(("file-transfer", session));
+    let viewport = &output.viewport_output[&files];
+    ensure!(viewport.parent == session && !ui.files_open);
+    let draw = viewport.viewport_ui_cb.as_ref().unwrap();
+    {
+        let mut b = ui.browser.lock().unwrap();
+        let m = b.manager.as_mut().unwrap();
+        m.initial = None;
+        m.root_path = home.to_owned();
+        m.panes[0] = Pane::new(Place::Local(home.to_owned()));
+    }
+    // No redraw of the home or session window while the directory arrives.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut input = egui::RawInput::default();
+            input.viewport_id = files;
+            input.viewports.entry(files).or_default().parent = Some(session);
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1120., 720.)));
+            let _ = ctx.run(input, |ctx| draw(ctx));
+            if ui.browser.lock().unwrap().manager.as_ref().unwrap().panes[1]
+                .entries
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    Ok(ui.browser.lock().unwrap().manager.take().unwrap())
+}
+
 pub(crate) async fn exercise(
     dir: &Path,
     state: &Arc<HostState>,
@@ -214,10 +395,7 @@ pub(crate) async fn exercise(
         }
     })
     .await?;
-    let mut m = Manager::new(client, tokio::runtime::Handle::current(), "Mac mini".into());
-    m.initial = None;
-    m.root_path = home.clone();
-    m.panes[0] = Pane::new(Place::Local(home.clone()));
+    let m = open_from_session(state, client, &home).await?;
     let mut h = Harness::new(m);
     h.until("roots", |m| {
         m.panes[1].entries.len() == 1 && m.panes[0].entries.len() == 3
@@ -306,6 +484,7 @@ pub(crate) async fn exercise(
                 && fs::read(remote.join("renamed.txt"))? == b"new"
         );
         h.until("ready to manage", |m| m.panes[1].usable()).await?;
+        ensure!(h.panes[1].entries.iter().any(|e| e.name == "renamed.txt"));
         h.click("1-新建文件夹");
         h.click("输入名称");
         h.frame(vec![Event::Text("newfolder".into())]);
@@ -384,6 +563,7 @@ pub(crate) async fn exercise(
         ensure!(p.resumed > 0 && p.resumed + p.bytes == 2097152);
     }
     ensure!(fs::read(remote.join("Projects/External.txt"))? == fs::read(extra)?);
+    waiting_without_relay(&mut h, state, &home, &remote, direct).await?;
     eprintln!(
         "egui direct={direct}: double-click, drag both ways, viewport close, conflict, external drop OK"
     );

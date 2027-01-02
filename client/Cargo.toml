@@ -1,6 +1,6 @@
 [package]
 name = "yuanlian"
-version = "0.18.3"
+version = "0.18.4"
 edition = "2024"
 description = "YuanLian Remote desktop client: control another computer and let others control this one"
 

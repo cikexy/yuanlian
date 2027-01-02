@@ -13,7 +13,24 @@ pub(super) struct Job {
     pub dismissed: Option<String>,
 }
 impl Job {
-    pub fn submit(c: &Client, batch: Batch, label: String) -> anyhow::Result<Self> {
+    pub fn submit(c: &Client, batch: Batch, label: String, wait: bool) -> anyhow::Result<Self> {
+        // Keep the selection locally until a direct path is available. The
+        // backend still validates current permissions when it receives it.
+        if wait {
+            return Ok(Self {
+                batch,
+                label,
+                ticket: None,
+                progress: Progress {
+                    state: "等待直连".into(),
+                    ..Default::default()
+                },
+                waiting: true,
+                approved: false,
+                direct: false,
+                dismissed: None,
+            });
+        }
         let t = c.submit(batch)?;
         Ok(Self {
             batch: t.spec.clone(),
@@ -26,8 +43,8 @@ impl Job {
             dismissed: None,
         })
     }
-    fn retry(&mut self, c: &Client) {
-        match Self::submit(c, self.batch.clone(), self.label.clone()) {
+    fn retry(&mut self, c: &Client, wait: bool) {
+        match Self::submit(c, self.batch.clone(), self.label.clone(), wait) {
             Ok(new) => *self = new,
             Err(e) => {
                 self.progress.state = e.to_string();
@@ -45,10 +62,11 @@ impl Job {
 }
 impl Manager {
     pub fn poll_jobs(&mut self) {
+        let wait = self.wait_for_direct();
         for j in &mut self.jobs {
             let Some(t) = &mut j.ticket else {
                 if j.waiting && self.direct == Some(true) {
-                    j.retry(&self.client);
+                    j.retry(&self.client, wait);
                 }
                 continue;
             };
@@ -61,7 +79,7 @@ impl Manager {
                     Err(e) => {
                         j.progress.state = e.to_string();
                         if j.waiting && self.direct == Some(true) {
-                            j.retry(&self.client);
+                            j.retry(&self.client, wait);
                         }
                     }
                 }
@@ -71,6 +89,7 @@ impl Manager {
         }
     }
     pub fn queue(&mut self, ui: &mut Ui, h: f32) {
+        let wait = self.wait_for_direct();
         Frame::new()
             .fill(CARD)
             .corner_radius(10)
@@ -82,7 +101,11 @@ impl Manager {
                 ui.spacing_mut().interact_size.y = 24.;
                 ui.horizontal(|ui| {
                     ui.label(title("传输队列", 14.));
-                    let running = self.jobs.iter().filter(|j| j.ticket.is_some()).count();
+                    let running = self
+                        .jobs
+                        .iter()
+                        .filter(|j| j.ticket.is_some() || j.waiting)
+                        .count();
                     ui.label(
                         RichText::new(if self.jobs.is_empty() {
                             "暂无任务".into()
@@ -93,15 +116,15 @@ impl Manager {
                         .color(MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                running < self.jobs.len(),
-                                Button::new("清除已结束").frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.jobs
-                                .retain(|j| j.ticket.is_some() || j.progress.state == "已暂停")
+                        let clear = ui.add_enabled(
+                            running < self.jobs.len(),
+                            Button::new("清除已结束").frame(false),
+                        );
+                        mark(ui, "清除已结束", clear.rect);
+                        if clear.clicked() {
+                            self.jobs.retain(|j| {
+                                j.ticket.is_some() || j.waiting || j.progress.state == "已暂停"
+                            })
                         }
                         ui.label(
                             RichText::new("关闭文件窗口后继续传输")
@@ -120,7 +143,7 @@ impl Manager {
                         for j in self.jobs.iter_mut().rev() {
                             let retry = job_row(ui, j, &self.peer, self.online, &mut self.error);
                             if retry {
-                                j.retry(&self.client);
+                                j.retry(&self.client, wait);
                             }
                         }
                     });
@@ -130,6 +153,7 @@ impl Manager {
 
 fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut String) -> bool {
     let mut retry = false;
+    let mut cancel_waiting = false;
     ui.push_id(j.batch.key.clone(), |ui| {
         ui.separator();
         let up = j.target() == 1;
@@ -197,15 +221,15 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
             );
             ui.add_sized(
                 [w * 0.16, 22.],
-                Label::new(
-                    RichText::new(status).color(if p.relay || p.conflict.is_some() {
+                Label::new(RichText::new(status).color(
+                    if j.waiting || p.relay || p.conflict.is_some() {
                         WARN
                     } else if j.ticket.is_none() && status != "完成" {
                         DANGER
                     } else {
                         MUTED
-                    }),
-                )
+                    },
+                ))
                 .truncate(),
             )
             .on_hover_text(status);
@@ -240,6 +264,8 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
                     } else if p.state == "传输中" && button(ui, "暂停") {
                         t.pause();
                     }
+                } else if j.waiting {
+                    cancel_waiting = button(ui, "取消任务");
                 } else if online
                     && p.state != "完成"
                     && button(
@@ -287,5 +313,9 @@ fn job_row(ui: &mut Ui, j: &mut Job, peer: &str, online: bool, error: &mut Strin
         ui.add(Label::new(RichText::new(&stats).color(MUTED).size(12.)).truncate())
             .on_hover_text(stats);
     });
+    if cancel_waiting {
+        j.waiting = false;
+        j.progress.state = "已取消".into();
+    }
     retry
 }

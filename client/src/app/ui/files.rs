@@ -403,8 +403,9 @@ impl WindowUi {
         backend: Option<(fsx::Client, tokio::runtime::Handle)>,
         controller: bool,
         peer: &str,
-        parent: egui::ViewportId,
     ) {
+        let parent = ctx.viewport_id();
+        let viewport = egui::ViewportId::from_hash_of(("file-transfer", parent));
         if controller {
             let mut browser = self.browser.lock().unwrap_or_else(|e| e.into_inner());
             let legacy = endpoint.is_some_and(|e| {
@@ -427,11 +428,11 @@ impl WindowUi {
                         Some(Manager::new(client.clone(), rt.clone(), peer.to_owned()));
                 }
             }
-            if let Some(m) = browser.manager.as_mut() {
-                m.tick(backend.is_some());
+            let connected = backend.is_some();
+            if (!browser.visible || legacy) && let Some(m) = browser.manager.as_mut() {
+                m.tick(connected);
             }
             if browser.manager.is_some() && !legacy {
-                let viewport = egui::ViewportId::from_hash_of(("file-transfer", parent));
                 if std::mem::take(&mut self.files_open) {
                     if browser.visible {
                         ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
@@ -447,7 +448,7 @@ impl WindowUi {
                 let browser = self.browser.clone();
                 ctx.show_viewport_deferred(viewport, window(&name), move |ctx, _| {
                     let mut b = browser.lock().unwrap_or_else(|e| e.into_inner());
-                    b.draw_manager(ctx);
+                    b.draw_manager(ctx, connected);
                 });
                 return;
             }
@@ -462,7 +463,6 @@ impl WindowUi {
             return;
         };
         let pending = files.status().pending;
-        let viewport = egui::ViewportId::from_hash_of(("file-transfer", parent));
         let show = std::mem::take(&mut self.files_open);
         {
             let mut b = self.browser.lock().unwrap_or_else(|e| e.into_inner());
@@ -502,7 +502,7 @@ impl WindowUi {
                         files.cancel();
                     }
                     files.focus(false);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    ctx.request_repaint_of(parent);
                     return;
                 }
                 files.focus(!controller && ctx.input(|i| i.focused));
@@ -512,16 +512,18 @@ impl WindowUi {
     }
 }
 impl Browser {
-    fn draw_manager(&mut self, ctx: &Context) {
+    fn draw_manager(&mut self, ctx: &Context, connected: bool) {
         if !self.visible || ctx.input(|i| i.viewport().close_requested()) {
             self.visible = false;
             if let Some(m) = self.manager.as_mut() {
                 m.drag = None;
             }
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint_of(ctx.parent_viewport_id());
             return;
         }
         if let Some(m) = self.manager.as_mut() {
+            // The file viewport can repaint while both other windows are asleep.
+            m.tick(connected);
             m.draw(ctx);
         }
     }

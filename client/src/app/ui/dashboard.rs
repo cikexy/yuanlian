@@ -838,9 +838,6 @@ impl App {
                 if connected.microphone && small_secondary(ui,"停止本次麦克风共享").clicked(){
                     let _=self.ui.host.host_tx.try_send(crate::host_state::HostCommand::StopMicrophone);
                 }
-                if rt.files.is_some() && small_secondary(ui, "文件传输").clicked() {
-                    self.ui.files_open = true;
-                }
             },
         );
         if disconnect {

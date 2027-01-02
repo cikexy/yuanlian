@@ -823,7 +823,6 @@ impl SessionWindow {
                                         }
                                         if submenu_option_row(ui, "文件传输", if self.view_only {"仅观看"} else {"文件管理器"}, false, available).clicked() && available {
                                             self.ui.files_open = true;
-                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
                                             close_menu = true;
                                         }
                                         submenu_divider(ui);
